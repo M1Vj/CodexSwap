@@ -117,38 +117,45 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertEqual(keys.clientWrites, 0)
     }
 
-    func testOnlyServerChildReceivesLaunchSecretAndStderrRedactsIt() async throws {
+    func testOnlyServerChildReceivesLaunchSecretsAndStderrRedactsThem() async throws {
         let directory = try temporaryDirectory()
         let fixture = directory.appendingPathComponent("fixture")
+        let keys = TestGatewayKeys()
         let script = """
         #!/bin/sh
         if [ "$1" = hash-management-key ]; then
             [ "${CODEXSWAP_GATEWAY_INSTANCE_SECRET+x}" != x ] || exit 1
+            [ "${CODEXSWAP_GATEWAY_MANAGEMENT_KEY+x}" != x ] || exit 1
             /bin/cat >/dev/null
             printf '%s\\n' '\(Self.fakeHash)'
             exit 0
         fi
         [ -n "$CODEXSWAP_GATEWAY_INSTANCE_SECRET" ] || exit 2
+        [ -n "$CODEXSWAP_GATEWAY_MANAGEMENT_KEY" ] || exit 2
         printf 'launch %s\\n' "$CODEXSWAP_GATEWAY_INSTANCE_SECRET" >&2
-        unset CODEXSWAP_GATEWAY_INSTANCE_SECRET
+        printf 'management %s\\n' "$CODEXSWAP_GATEWAY_MANAGEMENT_KEY" >&2
+        unset CODEXSWAP_GATEWAY_INSTANCE_SECRET CODEXSWAP_GATEWAY_MANAGEMENT_KEY
         exec /bin/sleep 60
         """
         try Data(script.utf8).write(to: fixture)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
         let supervisor = GatewaySupervisor(
-            dataDirectory: directory, binary: fixture, keys: TestGatewayKeys(),
+            dataDirectory: directory, binary: fixture, keys: keys,
             probe: { _ in .init(status: .reachable) }
         )
         addTeardownBlock { await supervisor.stop() }
         await supervisor.configure(.init(embeddedGatewayEnabled: true, port: try freePort()))
         try await eventually { await supervisor.runtime.phase == .running }
         let instance = try JSONDecoder().decode(GatewayInstance.self, from: Data(contentsOf: GatewayInstance.file(in: directory)))
+        let key = try XCTUnwrap(keys.readEmbedded())
         let log = directory.appendingPathComponent("stderr.log")
         try await eventually {
-            (try? String(contentsOf: log, encoding: .utf8).contains("launch [redacted]")) == true
+            guard let text = try? String(contentsOf: log, encoding: .utf8) else { return false }
+            return text.contains("launch [redacted]") && text.contains("management [redacted]")
         }
         let text = try String(contentsOf: log, encoding: .utf8)
         XCTAssertFalse(text.contains(instance.secret))
+        XCTAssertFalse(text.contains(key))
         let runtime = await supervisor.runtime
         XCTAssertNil(runtime.lastError)
     }
@@ -209,6 +216,29 @@ final class GatewaySupervisorTests: XCTestCase {
                                                    "ProxyAutoDiscoveryEnable": 0]
         let session = URLSession(configuration: configuration)
         defer { session.invalidateAndCancel() }
+
+        let credentialsRoute = "/v8/management/credentials"
+        let credentials = settings.connection.endpoint + credentialsRoute
+        let rawRejected = try runCurl(directory: directory, arguments: [
+            "--header", "@-", "--output", "/dev/null", "--write-out", "%{http_code}", credentials,
+        ], input: Data("Authorization: Bearer \(key)\n".utf8))
+        XCTAssertEqual(String(decoding: rawRejected, as: UTF8.self), "401")
+
+        let health = try XCTUnwrap(URL(string: settings.connection.endpoint + "/healthz?nonce=" + GatewaySecret.generate()))
+        let (_, healthResponse) = try await session.data(from: health)
+        let healthHTTP = try XCTUnwrap(healthResponse as? HTTPURLResponse)
+        XCTAssertEqual(healthHTTP.statusCode, 200)
+        let challenge = try XCTUnwrap(healthHTTP.value(forHTTPHeaderField: "X-CodexSwap-Challenge"))
+        let signature = CLIProxyAPIClient.managementSignature(key: key, challenge: challenge, method: "GET",
+                                                             target: credentialsRoute, body: Data())
+        var signedRequest = URLRequest(url: try XCTUnwrap(URL(string: credentials)))
+        signedRequest.setValue(challenge, forHTTPHeaderField: "X-CodexSwap-Challenge")
+        signedRequest.setValue(signature, forHTTPHeaderField: "X-CodexSwap-Signature")
+        let (_, firstSigned) = try await session.data(for: signedRequest)
+        XCTAssertEqual((firstSigned as? HTTPURLResponse)?.statusCode, 200)
+        let (_, replayed) = try await session.data(for: signedRequest)
+        XCTAssertEqual((replayed as? HTTPURLResponse)?.statusCode, 401)
+
         let (_, deniedInference) = try await session.data(from: inference)
         XCTAssertEqual((deniedInference as? HTTPURLResponse)?.statusCode, 401)
         var inferenceRequest = URLRequest(url: inference)
@@ -229,19 +259,25 @@ final class GatewaySupervisorTests: XCTestCase {
         _ = try runCurl(directory: directory, arguments: ["--output", "/dev/null", catalogURL], expectedExit: 7)
         let afterStop = await GatewayConnection.snapshot(settings: store, dataDirectory: directory, keys: keys)
         XCTAssertEqual(afterStop.status, .unreachable)
-        print("Gateway integration: 127.0.0.1:\(port), CLIProxyAPI \(version), authenticated health and management, "
-              + "inference 401/200, catalog matched, forged Host 421, child reaped and port released")
+        print("Gateway integration: 127.0.0.1:\(port), CLIProxyAPI \(version), signed credentials 200, "
+              + "raw key 401, replay 401, inference 401/200, catalog matched, foreign Host 421, child reaped, port closed")
     }
 
-    private func runCurl(directory: URL, arguments: [String], expectedExit: Int32 = 0) throws -> Data {
+    private func runCurl(directory: URL, arguments: [String], expectedExit: Int32 = 0, input: Data? = nil) throws -> Data {
         let curl = Process()
         let response = Pipe()
+        let stdin = Pipe()
         curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
         curl.arguments = ["--disable", "--noproxy", "*", "--silent", "--show-error", "--max-time", "3"] + arguments
         curl.environment = ["HOME": directory.path]
+        curl.standardInput = input == nil ? FileHandle.nullDevice : stdin
         curl.standardOutput = response
         if expectedExit != 0 { curl.standardError = FileHandle.nullDevice }
         try curl.run()
+        if let input {
+            defer { try? stdin.fileHandleForWriting.close() }
+            try stdin.fileHandleForWriting.write(contentsOf: input)
+        }
         let body = response.fileHandleForReading.readDataToEndOfFile()
         curl.waitUntilExit()
         guard curl.terminationStatus == expectedExit else { throw TestError.unexpectedCurlExit(curl.terminationStatus) }

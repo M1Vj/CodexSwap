@@ -31,6 +31,7 @@ public actor GatewaySupervisor {
     typealias Hash = @Sendable (String, URL, URL) async throws -> String
     typealias Probe = @Sendable (CLIProxyAPIClient) async -> GatewaySnapshot
     static let instanceSecretEnvironmentVariable = "CODEXSWAP_GATEWAY_INSTANCE_SECRET"
+    static let managementKeyEnvironmentVariable = "CODEXSWAP_GATEWAY_MANAGEMENT_KEY"
 
     public static var defaultDataDirectory: URL {
         AppPaths.supportDir().appendingPathComponent("Gateway", isDirectory: true)
@@ -165,7 +166,7 @@ public actor GatewaySupervisor {
                 let client = try CLIProxyAPIClient(
                     configuration: settings.connection, managementKey: key, embeddedInstanceSecret: instance.secret
                 )
-                let child = try launch(instance, secrets: [key, hashed, clientKey, instance.secret])
+                let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
                 process = child
                 lastError = await monitor(child, settings: settings, client: client, instance: instance)
                 await Self.terminate(child)
@@ -182,13 +183,14 @@ public actor GatewaySupervisor {
         }
     }
 
-    private func launch(_ instance: GatewayInstance, secrets: [String]) throws -> Process {
+    private func launch(_ instance: GatewayInstance, managementKey: String, secrets: [String]) throws -> Process {
         let child = Process()
         child.executableURL = binary
         child.arguments = ["-config", configFile.path, "-models-catalog", catalogFile.path]
         child.currentDirectoryURL = dataDirectory
         var environment = Self.environment(in: dataDirectory)
         environment[Self.instanceSecretEnvironmentVariable] = instance.secret
+        environment[Self.managementKeyEnvironmentVariable] = managementKey
         child.environment = environment
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = FileHandle.nullDevice

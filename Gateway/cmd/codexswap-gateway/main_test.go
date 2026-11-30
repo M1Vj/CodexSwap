@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -84,13 +85,17 @@ func TestHealthProof(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router := gin.New()
-			router.Use(healthProof(tc.secret))
+			router.Use(healthProof(tc.secret, newManagementChallenges(time.Now)))
 			router.GET("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
 			router.HEAD("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest(tc.method, "/healthz"+tc.query, nil))
 			if response.Header().Get(proofHeader) != tc.want {
 				t.Fatal("unexpected proof result")
+			}
+			challenge := response.Header().Get(challengeHeader)
+			if (tc.want == "" && challenge != "") || (tc.want != "" && decodeSecret(challenge) == nil) {
+				t.Fatal("unexpected challenge result")
 			}
 		})
 	}
@@ -110,6 +115,7 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 	const key = "abababababababababababababababababababababababababababababababab"
 	clientKey := strings.Repeat("cd", 32)
 	t.Setenv(instanceSecretEnv, strings.Repeat("ef", 32))
+	t.Setenv(managementKeyEnv, key)
 	var hash bytes.Buffer
 	if err := run(t.Context(), []string{"hash-management-key"}, strings.NewReader(key), &hash); err != nil {
 		t.Fatal(err)
@@ -160,16 +166,24 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	if _, ok := os.LookupEnv(instanceSecretEnv); ok {
-		t.Fatal("gateway secret remained in the environment")
+	for _, name := range []string{instanceSecretEnv, managementKeyEnv} {
+		if _, ok := os.LookupEnv(name); ok {
+			t.Errorf("%s remained in the environment", name)
+		}
 	}
+	const credentialsRoute = "/v8/management/credentials"
+	const legacyCredentialsRoute = "/v0/management/auth-files"
 	for _, tc := range []struct {
 		name, path, key, host string
 		want                  int
 	}{
-		{"management without key", "/v8/management/credentials", "", "", http.StatusUnauthorized},
-		{"management with separate key", "/v8/management/credentials", key, "", http.StatusOK},
-		{"client key rejected by management", "/v8/management/credentials", clientKey, "", http.StatusUnauthorized},
+		{"management without key", credentialsRoute, "", "", http.StatusUnauthorized},
+		{"management rejects the raw key", credentialsRoute, key, "", http.StatusUnauthorized},
+		{"client key rejected by management", credentialsRoute, clientKey, "", http.StatusUnauthorized},
+		{"management accepts a signed request", credentialsRoute, "", "", http.StatusOK},
+		{"legacy management rejects the raw key", legacyCredentialsRoute, key, "", http.StatusUnauthorized},
+		{"legacy management accepts a signed request", legacyCredentialsRoute, "", "", http.StatusOK},
+		{"callback exception is exact", "/v8/management/oauth/callback/extra", "", "", http.StatusUnauthorized},
 		{"inference without key", "/v1/models", "", "", http.StatusUnauthorized},
 		{"inference with key", "/v1/models", clientKey, "", http.StatusOK},
 		{"inference POST without key", "/v1/responses/compact", "", "", http.StatusUnauthorized},
@@ -202,6 +216,20 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 			if tc.key != "" {
 				req.Header.Set("Authorization", "Bearer "+tc.key)
 			}
+			signed := (tc.path == credentialsRoute || tc.path == legacyCredentialsRoute) && tc.want == http.StatusOK
+			if signed {
+				res, err := client.Get(base + "/healthz?nonce=" + strings.Repeat("34", 32))
+				if err != nil {
+					t.Fatal(err)
+				}
+				res.Body.Close()
+				challenge := res.Header.Get(challengeHeader)
+				if res.StatusCode != http.StatusOK || decodeSecret(challenge) == nil {
+					t.Fatal("expected a fresh gateway challenge")
+				}
+				req.Header.Set(challengeHeader, challenge)
+				req.Header.Set(signatureHeader, hex.EncodeToString(managementMAC(key, challenge, method, tc.path, nil)))
+			}
 			res, err := client.Do(req)
 			if err != nil {
 				t.Fatal(err)
@@ -210,7 +238,7 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 			if res.StatusCode != tc.want {
 				t.Fatalf("got status %d, want %d", res.StatusCode, tc.want)
 			}
-			if tc.key == key {
+			if signed {
 				var credentials struct {
 					Files []json.RawMessage `json:"files"`
 				}
@@ -220,5 +248,25 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 				}
 			}
 		})
+	}
+	for _, path := range []string{"/v0/management/oauth-callback", "/v8/management/oauth/callback"} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			t.Run(method+" "+path, func(t *testing.T) {
+				req, err := http.NewRequest(method, base+path, strings.NewReader(`{}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				var body map[string]string
+				if err := json.NewDecoder(res.Body).Decode(&body); err != nil ||
+					res.StatusCode != http.StatusBadRequest || body["error"] != "state is required" {
+					t.Fatalf("expected upstream callback validation, got %d (%v)", res.StatusCode, body)
+				}
+			})
+		}
 	}
 }

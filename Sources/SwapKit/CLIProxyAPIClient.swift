@@ -143,7 +143,7 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
 
     public func snapshot(includeLatestRelease: Bool = false) async -> GatewaySnapshot {
         do {
-            guard let (body, response) = try await get(.credentials),
+            guard let (body, response) = try await request(.credentials),
                   let payload = try? JSONDecoder().decode(Credentials.self, from: body) else {
                 throw GatewayError.invalidResponse
             }
@@ -176,7 +176,7 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
             let version: String
             enum CodingKeys: String, CodingKey { case version = "latest-version" }
         }
-        guard let (body, _) = try? await get(.latestVersion),
+        guard let (body, _) = try? await request(.latestVersion),
               let release = try? JSONDecoder().decode(Release.self, from: body) else { return nil }
         return version(release.version)
     }
@@ -189,8 +189,8 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
         return value
     }
 
-    private func identifiesEmbeddedInstance(_ secret: String) async -> Bool {
-        guard let key = GatewaySecret.decodeHex(secret), let nonce = try? GatewaySecret.generate() else { return false }
+    private func embeddedChallenge(_ secret: String) async -> String? {
+        guard let key = GatewaySecret.decodeHex(secret), let nonce = try? GatewaySecret.generate() else { return nil }
         let session = Self.session(requestTimeout: 1)
         defer { session.invalidateAndCancel() }
         do {
@@ -198,13 +198,22 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
             let (_, response) = try await session.bytes(for: URLRequest(url: url))
             guard let http = response as? HTTPURLResponse, http.statusCode == 200,
                   let header = http.value(forHTTPHeaderField: "X-CodexSwap-Gateway-Proof"),
-                  let proof = GatewaySecret.decodeHex(header) else { return false }
-            return HMAC<SHA256>.isValidAuthenticationCode(
+                  let proof = GatewaySecret.decodeHex(header) else { return nil }
+            guard HMAC<SHA256>.isValidAuthenticationCode(
                 proof, authenticating: Data(nonce.utf8), using: SymmetricKey(data: key)
-            )
+            ), let challenge = http.value(forHTTPHeaderField: "X-CodexSwap-Challenge"),
+                  GatewaySecret.decodeHex(challenge) != nil else { return nil }
+            return challenge
         } catch {
-            return false
+            return nil
         }
+    }
+
+    static func managementSignature(key: String, challenge: String, method: String, target: String, body: Data) -> String {
+        let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        let message = Data("\(challenge)\n\(method)\n\(target)\n\(digest)".utf8)
+        let signature = HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: Data(key.utf8)))
+        return signature.map { String(format: "%02x", $0) }.joined()
     }
 
     private static func session(requestTimeout: TimeInterval = 5) -> URLSession {
@@ -222,17 +231,29 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
         return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }
 
-    private func get(_ route: Route) async throws -> (Data, HTTPURLResponse)? {
+    private func request(_ route: Route, method: String = "GET", body: Data? = nil) async throws -> (Data, HTTPURLResponse)? {
+        let url = endpoint.appending(path: "v8/management/\(route.rawValue)")
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if let secret = embeddedInstanceSecret {
-            guard await identifiesEmbeddedInstance(secret), !Task.isCancelled else { throw GatewayError.unavailable }
+            guard let challenge = await embeddedChallenge(secret), !Task.isCancelled else { throw GatewayError.unavailable }
+            guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  let method = request.httpMethod else { throw GatewayError.invalidEndpoint }
+            let target = components.percentEncodedPath + (components.percentEncodedQuery.map { "?" + $0 } ?? "")
+            request.setValue(challenge, forHTTPHeaderField: "X-CodexSwap-Challenge")
+            request.setValue(Self.managementSignature(key: managementKey, challenge: challenge, method: method,
+                                                      target: target, body: body ?? Data()),
+                             forHTTPHeaderField: "X-CodexSwap-Signature")
+        } else {
+            // The public initializer connects to independently managed CLIProxyAPI servers.
+            request.setValue("Bearer \(managementKey)", forHTTPHeaderField: "Authorization")
         }
         let session = Self.session()
         defer { session.invalidateAndCancel() }
 
-        var request = URLRequest(url: endpoint.appending(path: "v8/management/\(route.rawValue)"))
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(managementKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { throw GatewayError.invalidResponse }

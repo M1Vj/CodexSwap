@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api"
@@ -75,8 +76,14 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 
 func serve(ctx context.Context, configPath, catalogPath string) error {
 	secret := decodeSecret(os.Getenv(instanceSecretEnv))
-	if err := os.Unsetenv(instanceSecretEnv); err != nil || secret == nil {
+	key := os.Getenv(managementKeyEnv)
+	secretErr := os.Unsetenv(instanceSecretEnv)
+	keyErr := os.Unsetenv(managementKeyEnv)
+	if secretErr != nil || secret == nil {
 		return errors.New("gateway instance secret is unavailable")
+	}
+	if keyErr != nil || decodeSecret(key) == nil {
+		return errors.New("gateway management key is unavailable")
 	}
 	// The upstream environment password overrides the configured local-only policy.
 	if err := os.Unsetenv("MANAGEMENT_PASSWORD"); err != nil {
@@ -96,6 +103,7 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 	if len(cfg.APIKeys) != 1 || decodeSecret(cfg.APIKeys[0]) == nil || !cfg.WebsocketAuth {
 		return errors.New("gateway configuration requires client API key authentication")
 	}
+	challenges := newManagementChallenges(time.Now)
 	service, err := cliproxy.NewBuilder().
 		WithConfig(cfg).
 		WithConfigPath(configPath).
@@ -104,7 +112,7 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 				// Gin's automatic redirects bypass middleware.
 				router.RedirectTrailingSlash = false
 				router.RedirectFixedPath = false
-				router.Use(allowLoopbackHost(cfg.Port), healthProof(secret))
+				router.Use(allowLoopbackHost(cfg.Port), healthProof(secret, challenges), signedManagement(key, challenges))
 			}),
 			api.WithRouterConfigurator(func(router *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
 				router.GET(modelsRoute, modelsHandler(catalogPath))
@@ -147,7 +155,7 @@ func allowLoopbackHost(port int) gin.HandlerFunc {
 	}
 }
 
-func healthProof(secret []byte) gin.HandlerFunc {
+func healthProof(secret []byte, challenges *managementChallenges) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method != http.MethodGet || c.Request.URL.Path != "/healthz" {
 			return
@@ -157,9 +165,15 @@ func healthProof(secret []byte) gin.HandlerFunc {
 		if len(secret) != sha256.Size || decodeSecret(nonce) == nil {
 			return
 		}
+		challenge, err := challenges.issue()
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "gateway challenge unavailable"})
+			return
+		}
 		mac := hmac.New(sha256.New, secret)
 		_, _ = io.WriteString(mac, nonce)
 		c.Header(proofHeader, hex.EncodeToString(mac.Sum(nil)))
+		c.Header(challengeHeader, challenge)
 	}
 }
 
