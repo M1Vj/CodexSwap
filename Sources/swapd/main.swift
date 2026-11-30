@@ -16,6 +16,12 @@ func fmtCooldown(_ d: Date?) -> String {
 let args = Array(CommandLine.arguments.dropFirst())
 let command = args.first ?? "help"
 
+if let result = await GatewayAgentCLI.runIfRequested(args) {
+    FileHandle.standardOutput.write(result.encoded)
+    FileHandle.standardOutput.write(Data("\n".utf8))
+    exit(Int32(result.exitCode))
+}
+
 let store = AccountStore(url: AppPaths.storeFile(), strategy: loadSettings().rotationStrategy)
 let settingsStore = SettingsStore(url: AppPaths.settingsFile())
 // Reconcile local pause deadlines before commands that may perform account work.

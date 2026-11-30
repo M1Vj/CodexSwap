@@ -3,6 +3,7 @@ import SwiftUI
 enum SettingsPane: String, CaseIterable, Identifiable {
     case general
     case accounts
+    case gateway
     case quotaAndResets
     case taskBoard
     case diagnostics
@@ -23,6 +24,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .general: "gearshape"
         case .accounts: "person.2"
+        case .gateway: "network"
         case .quotaAndResets: "gauge.with.dots.needle.67percent"
         case .taskBoard: "rectangle.3.group"
         case .diagnostics: "waveform.path.ecg"
@@ -33,6 +35,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 
 struct SettingsView: View {
     @ObservedObject var model: SettingsViewModel
+    @ObservedObject var gateway: GatewayViewModel
     @State private var selection: SettingsPane = .general
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
@@ -48,6 +51,7 @@ struct SettingsView: View {
                 switch selection {
                 case .general: GeneralSettingsView(model: model)
                 case .accounts: AccountsSettingsView(model: model)
+                case .gateway: GatewaySettingsView(model: gateway)
                 case .quotaAndResets: QuotaResetsSettingsView(model: model)
                 case .taskBoard: TaskBoardSettingsView(model: model)
                 case .diagnostics: DiagnosticsView(onBackToSettings: { selection = .general })

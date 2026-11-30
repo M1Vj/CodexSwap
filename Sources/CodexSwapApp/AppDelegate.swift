@@ -68,6 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hasBundle: Bool { Bundle.main.bundleIdentifier != nil }
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
+    private let gateway = GatewayViewModel()
     private var latest = EngineSnapshot(accounts: [], activeAlias: nil, proxyURL: nil, strategy: .priority)
     private var settings = Settings.default
     private var settingsViewModel: SettingsViewModel!
@@ -95,6 +96,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings,
             actions: makeTaskBoardActions()
         )
+        gateway.start()
         rebuildMenu()
 
         if hasBundle {
@@ -139,6 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        gateway.stop()
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
         let sem = DispatchSemaphore(value: 0)
@@ -731,6 +734,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
+        GatewayMenuPresentation(gateway.snapshot).append(to: menu)
+        menu.addItem(.separator())
         let detailsItem = NSMenuItem(title: "Routing & Task Details", action: nil, keyEquivalent: "")
         detailsItem.submenu = details
         menu.addItem(detailsItem)
@@ -1059,7 +1064,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsViewModel.requestedPane = pane
         }
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController(viewModel: settingsViewModel)
+            settingsWindowController = SettingsWindowController(viewModel: settingsViewModel, gateway: gateway)
         }
         settingsWindowController?.show()
         Task { @MainActor in
