@@ -10,7 +10,7 @@ CLIProxyAPI provides the standard routes on the SDK listener. CodexSwap adds `GE
 
 ## Codex routing engine
 
-`gateway-settings.json` stores the `engine` value. Missing values default to `legacy`, so enabling the embedded preview alone leaves inference on the existing Swift engine. The credential-transfer cutover selects `gateway` and restarts CodexSwap. The Swift proxy still owns the native Codex port, `127.0.0.1:58432` by default.
+`gateway-settings.json` stores the `engine` value. Missing values default to `legacy`, so enabling the embedded preview alone leaves inference on the existing Swift engine. The [credential-transfer cutover](CUTOVER.md) selects `gateway` and restarts the Swift listener in the running app. The Swift proxy still owns the native Codex port, `127.0.0.1:58432` by default.
 
 - The existing Alpha and dispatcher branches resolve free models first. Ambiguous selections keep their existing error. Native Codex HTTP Responses, compact, search and models go to the embedded port. The supported `/v1` equivalents also go through the embedded listener. The Swift listener still returns 426 for Responses WebSocket upgrades so Codex can use HTTP fallback.
 - The native proxy already replaced caller authorization with the selected account bearer in legacy mode. In gateway mode it supplies the gateway client bearer and the gateway's loopback Host. It removes caller credentials, the caller's ChatGPT account ID, hop-by-hop headers and the local task/warm-up headers. CLIProxyAPI selects and authenticates the inference account. The relay streams responses as they arrive, closes the upstream request when the client disconnects and returns 502 before response headers if the gateway is unavailable. Alpha model detection still uses the existing bounded request aggregation.
@@ -61,7 +61,7 @@ The version 1 agent envelope contains a `data` object with `schemaVersion: 1`, `
 
 The CodexSwap source reads the saved account roster directly and maps eligible OAuth credentials into the flat Codex auth-file schema. It reads the recorded owner’s credential file when one is required and checks the credential account ID. Archived accounts, accounts awaiting login, and missing or mismatched credentials are skipped. The external source defaults to `~/.cli-proxy-api` and reads top-level provider JSON files. It retains the original bytes for eligible files. Provider validation accepts built-ins and the SDK’s Gemini and Vertex file types. A caller can supply registered plugin provider IDs to the importer.
 
-Refresh tokens rotate. Only one process should refresh a credential. The dry-run command performs no writes and has no apply mode. A later cutover caller must stop every source refresher and the embedded gateway, supply a matching cutover context, and keep the refreshers stopped until ownership has transferred. Apply revalidates the plan and publishes each file atomically at mode `0600`. Existing files are preserved. A repeated apply with the same source bytes skips copies already present. If apply is interrupted, generate a fresh plan before retrying.
+Refresh tokens rotate. Only one process should refresh a credential. The dry-run command performs no writes. The [cutover](CUTOVER.md) stops the configured source jobs and the embedded gateway before applying a fresh import plan. Apply revalidates the plan and publishes each file atomically at mode `0600`. Existing files are preserved. Resume the cutover through its journal after an interruption.
 
 ### Startup network requests
 

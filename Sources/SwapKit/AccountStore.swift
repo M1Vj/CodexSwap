@@ -97,6 +97,7 @@ enum ConditionalNeedsLoginResult: Sendable {
 
 public actor AccountStore {
     private let url: URL
+    nonisolated var credentialSupportDirectory: URL { url.deletingLastPathComponent() }
     private let clock: @Sendable () -> Date
     private let persistenceWriter: AccountStorePersistenceWriter
     private let beforeReserveBestEligibleTouch: (@Sendable (String) async -> Void)?

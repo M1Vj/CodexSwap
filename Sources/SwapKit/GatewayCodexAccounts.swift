@@ -5,9 +5,11 @@ import Foundation
 /// Read-only credential source for the quota/reset clients and pinned warm-up.
 /// CLIProxyAPI remains the sole writer and refresher of these files.
 public actor GatewayCodexAccounts {
-    public nonisolated let isSelected: Bool
-    private let configuration: EmbeddedGatewaySettings?
-    private let settingsStore: GatewaySettingsStore
+    private nonisolated let settingsStore: GatewaySettingsStore
+    public nonisolated var isSelected: Bool {
+        do { return try settingsStore.load()?.engine == .gateway }
+        catch { return true }
+    }
     private let dataDirectory: URL
     private let legacyStore: AccountStore
     private var windows: [UUID: [UsageWindow]] = [:]
@@ -17,14 +19,6 @@ public actor GatewayCodexAccounts {
         self.settingsStore = settingsStore
         self.dataDirectory = supportDirectory.appendingPathComponent("Gateway", isDirectory: true)
         self.legacyStore = legacyStore
-        do {
-            let configuration = try settingsStore.load()
-            self.configuration = configuration
-            isSelected = configuration?.engine == .gateway
-        } catch {
-            configuration = nil
-            isSelected = true
-        }
     }
 
     public func all() async -> [Account] { await entries().map(\.account) }
@@ -94,8 +88,7 @@ public actor GatewayCodexAccounts {
     }
 
     private func entries() async -> [Entry] {
-        guard isSelected, configuration?.embeddedGatewayEnabled == true,
-              let live = try? settingsStore.load(), live.engine == .gateway, live.embeddedGatewayEnabled else { return [] }
+        guard let live = try? settingsStore.load(), live.engine == .gateway, live.embeddedGatewayEnabled else { return [] }
         let previous = await legacyStore.all()
         let auth = dataDirectory.appendingPathComponent("auth", isDirectory: true)
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC

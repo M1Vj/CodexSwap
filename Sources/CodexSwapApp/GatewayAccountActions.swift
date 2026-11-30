@@ -53,6 +53,7 @@ struct GatewaySignInPresentation {
 
 extension GatewayViewModel {
     @objc func addGatewayAccount(_ sender: NSMenuItem) {
+        guard !cutoverSettingsLocked else { return }
         guard signInTask == nil, let provider = sender.representedObject as? GatewayOAuthProvider else { return }
         updateSignIn(GatewaySignInPresentation(provider: provider.name))
         showGatewaySignIn()
@@ -113,6 +114,7 @@ extension GatewayViewModel {
     }
 
     @objc func manageGatewayAccount(_ sender: NSMenuItem) {
+        guard !cutoverSettingsLocked else { return }
         guard credentialTask == nil, let command = sender.representedObject as? GatewayMenuAccountCommand else { return }
         credentialTask = Task { [weak self, supervisor] in
             guard let self else { return }

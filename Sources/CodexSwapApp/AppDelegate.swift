@@ -58,6 +58,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private lazy var engine = AppEngine(settingsStore: SettingsStoreBridge.shared, gatewaySupervisor: gateway.supervisor)
+    private lazy var cutover = CutoverOrchestrator.production(engine: engine, gateway: gateway.supervisor)
+    private var cutoverCommands: Task<Void, Never>?
+    private var cutoverActive = false
+    private var preparingToTerminate = false
     /// The engine owns the live store internally. This app-side handle uses the
     /// same default persistence path for settings-only writes until the engine
     /// exposes a dedicated usage-limit action. AccountStore serializes the
@@ -96,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings,
             actions: makeTaskBoardActions()
         )
-        gateway.start()
+        gateway.start(allowsGatewayStartup: cutover.allowsGatewayStartup())
         rebuildMenu()
 
         if hasBundle {
@@ -137,7 +141,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 await self.refreshSettingsSnapshot()
             }
+            do { try await self.cutover.restoreAppliedLocalProxy() }
+            catch { self.notify(title: "Embedded engine", body: "The bundled local proxy could not be restored. Check the cutover plan before retrying.") }
+            self.startCutoverCommands()
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !cutoverActive else { return .terminateCancel }
+        if preparingToTerminate { return .terminateLater }
+        preparingToTerminate = true
+        cutoverCommands?.cancel()
+        Task { @MainActor in
+            await cutover.shutdownLocalProxy()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -177,6 +196,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings = await SettingsStoreBridge.current()
         latest = await engine.settingsSnapshot()
         publishSnapshot()
+    }
+
+    private func startCutoverCommands() {
+        guard !preparingToTerminate else { return }
+        let command = CutoverCommand()
+        cutoverCommands = Task { [weak self] in
+            while !Task.isCancelled, let self {
+                await command.receive { await self.runCutover($0) }
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+            }
+        }
+    }
+
+    private func runCutover(_ operation: CutoverOperation) async -> CutoverPlan {
+        if operation == .plan { return await cutover.run(operation) }
+        if cutoverActive || preparingToTerminate { return .busy(operation) }
+        cutoverActive = true
+        defer { cutoverActive = false }
+        await gateway.pauseForCutover()
+        let result = await cutover.run(operation)
+        gateway.reloadAfterCutover(allowsGatewayStartup: cutover.allowsGatewayStartup())
+        await refreshSnapshot()
+        return result
+    }
+
+    @objc private func showCutoverConfirmation() {
+        Task { @MainActor in
+            let plan = await cutover.run(.plan)
+            presentSettings(pane: .gateway)
+            guard let window = settingsWindowController?.window, window.attachedSheet == nil else { return }
+            let alert = NSAlert()
+            alert.messageText = "Switch to embedded engine?"
+            if let failure = plan.failureCode {
+                alert.informativeText = "The cutover needs attention (\(failure)). Use swapd agent cutover plan for details."
+                alert.addButton(withTitle: "OK")
+                _ = await alert.beginSheetModal(for: window)
+                return
+            }
+            if plan.status == .planned, plan.accounts.conflict > 0 || plan.accounts.alreadyPresent > 0 || plan.accounts.ready == 0 {
+                alert.informativeText = "Resolve existing gateway credentials and import conflicts first. Use swapd agent cutover plan to inspect the counts."
+                alert.addButton(withTitle: "OK")
+                _ = await alert.beginSheetModal(for: window)
+                return
+            }
+            guard plan.status == .planned || plan.status == .applying else { return }
+            let steps = plan.steps.map { "• \($0.title)" }.joined(separator: "\n")
+            alert.informativeText = steps + "\n\n" + CutoverPlan.rotationNotice
+            alert.addButton(withTitle: "Switch Engine")
+            alert.addButton(withTitle: "Cancel")
+            guard await alert.beginSheetModal(for: window) == .alertFirstButtonReturn else { return }
+            let result = await runCutover(.apply)
+            let outcome = NSAlert()
+            outcome.messageText = result.status == .applied ? "Embedded engine enabled" : "Cutover needs attention"
+            outcome.informativeText = "State: \(result.status.rawValue)" + (result.failureCode.map { " (\($0))" } ?? "")
+            outcome.addButton(withTitle: "OK")
+            _ = await outcome.beginSheetModal(for: window)
+        }
     }
 
     // MARK: - Subagent policy
@@ -737,6 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
         GatewayMenuPresentation(gateway.snapshot).append(to: menu, model: gateway)
+        if latest.routingEngine == .legacy { addAction("Switch to embedded engine…", #selector(showCutoverConfirmation)) }
         menu.addItem(.separator())
         let detailsItem = NSMenuItem(title: "Routing & Task Details", action: nil, keyEquivalent: "")
         detailsItem.submenu = details

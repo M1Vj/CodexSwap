@@ -39,7 +39,10 @@ public actor QuotaResetCoordinator {
     }
 
     private let accountStore: AccountStore
-    private let gatewayAccounts: GatewayCodexAccounts?
+    private let gatewaySource: GatewayCodexAccounts?
+    private var gatewayAccounts: GatewayCodexAccounts? {
+        gatewaySource?.isSelected == true ? gatewaySource : nil
+    }
     private let settings: @Sendable () async -> Settings
     private let resetService: any QuotaResetServing
     private let usageService: any UsageFetching
@@ -70,7 +73,7 @@ public actor QuotaResetCoordinator {
         gatewayAccounts: GatewayCodexAccounts? = nil
     ) {
         self.accountStore = accountStore
-        self.gatewayAccounts = gatewayAccounts?.isSelected == true ? gatewayAccounts : nil
+        self.gatewaySource = gatewayAccounts
         self.settings = settings
         self.resetService = resetService
         self.usageService = usageService
