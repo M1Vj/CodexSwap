@@ -1,6 +1,5 @@
 import Darwin
 import Foundation
-import Security
 
 public struct GatewayRuntime: Equatable, Sendable {
     public enum Phase: String, Sendable {
@@ -20,7 +19,7 @@ public struct GatewayRuntime: Equatable, Sendable {
 }
 
 struct GatewayInstance: Codable {
-    let id: UUID
+    let secret: String
     let port: Int
 
     static func file(in directory: URL) -> URL {
@@ -30,7 +29,8 @@ struct GatewayInstance: Codable {
 
 public actor GatewaySupervisor {
     typealias Hash = @Sendable (String, URL, URL) async throws -> String
-    typealias Probe = @Sendable (CLIProxyAPIClient, UUID) async -> GatewaySnapshot
+    typealias Probe = @Sendable (CLIProxyAPIClient) async -> GatewaySnapshot
+    static let instanceSecretEnvironmentVariable = "CODEXSWAP_GATEWAY_INSTANCE_SECRET"
 
     public static var defaultDataDirectory: URL {
         AppPaths.supportDir().appendingPathComponent("Gateway", isDirectory: true)
@@ -57,7 +57,7 @@ public actor GatewaySupervisor {
 
     init(dataDirectory: URL, binary: URL, keys: any EmbeddedGatewayKeyStore,
          hash: @escaping Hash = GatewaySupervisor.hashKey,
-         probe: @escaping Probe = GatewaySupervisor.probeInstance,
+         probe: @escaping Probe = { await $0.snapshot() },
          initialBackoff: Duration = .seconds(1)) {
         self.dataDirectory = dataDirectory
         self.binary = binary
@@ -75,6 +75,12 @@ public actor GatewaySupervisor {
 
     public func stop() async {
         await transition(nil).value
+    }
+
+    /// The managed inference credential for configuring local harness clients.
+    public func embeddedClientAPIKey() throws -> String {
+        if let existing = try keys.readEmbeddedClient() { return existing }
+        return try keys.saveEmbeddedClient(GatewaySecret.generate())
     }
 
     private func transition(_ settings: EmbeddedGatewaySettings?) -> Task<Void, Never> {
@@ -123,7 +129,7 @@ public actor GatewaySupervisor {
         publish(GatewayRuntime(.starting))
         let key: String
         let hashed: String
-        let client: CLIProxyAPIClient
+        let clientKey: String
         do {
             try Self.createPrivateDirectory(dataDirectory)
             let auth = dataDirectory.appendingPathComponent("auth", isDirectory: true)
@@ -131,14 +137,14 @@ public actor GatewaySupervisor {
             if let existing = try keys.readEmbedded() {
                 key = existing
             } else {
-                key = try Self.makeKey()
+                key = try GatewaySecret.generate()
                 try keys.saveEmbedded(key)
             }
+            clientKey = try embeddedClientAPIKey()
             hashed = try await hash(key, binary, dataDirectory)
             try Task.checkCancellation()
-            let yaml = try Self.yaml(port: settings.port, auth: auth, hashedKey: hashed)
+            let yaml = try Self.yaml(port: settings.port, auth: auth, hashedKey: hashed, clientKey: clientKey)
             try Self.writePrivate(Data(yaml.utf8), to: configFile)
-            client = try CLIProxyAPIClient(configuration: settings.connection, managementKey: key)
         } catch is CancellationError {
             return
         } catch GatewayError.keychainUnavailable {
@@ -153,10 +159,13 @@ public actor GatewaySupervisor {
         var lastError: String?
         while !Task.isCancelled {
             publish(GatewayRuntime(.starting, lastError: lastError))
-            let instance = GatewayInstance(id: UUID(), port: settings.port)
             let started = ContinuousClock.now
             do {
-                let child = try launch(instance, secrets: [key, hashed])
+                let instance = GatewayInstance(secret: try GatewaySecret.generate(), port: settings.port)
+                let client = try CLIProxyAPIClient(
+                    configuration: settings.connection, managementKey: key, embeddedInstanceSecret: instance.secret
+                )
+                let child = try launch(instance, secrets: [key, hashed, clientKey, instance.secret])
                 process = child
                 lastError = await monitor(child, settings: settings, client: client, instance: instance)
                 await Self.terminate(child)
@@ -178,9 +187,9 @@ public actor GatewaySupervisor {
         child.executableURL = binary
         child.arguments = ["-config", configFile.path, "-models-catalog", catalogFile.path]
         child.currentDirectoryURL = dataDirectory
-        child.environment = Self.environment(in: dataDirectory).merging(
-            ["CODEXSWAP_GATEWAY_INSTANCE": instance.id.uuidString], uniquingKeysWith: { _, new in new }
-        )
+        var environment = Self.environment(in: dataDirectory)
+        environment[Self.instanceSecretEnvironmentVariable] = instance.secret
+        child.environment = environment
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = FileHandle.nullDevice
         let pipe = Pipe()
@@ -212,7 +221,7 @@ public actor GatewaySupervisor {
         var schedule = GatewayPollSchedule(interval: settings.connection.pollingInterval)
         while child.isRunning && !Task.isCancelled {
             if .now >= nextProbe {
-                let snapshot = await probe(client, instance.id)
+                let snapshot = await probe(client)
                 guard child.isRunning, !Task.isCancelled else { break }
                 if snapshot.status == .reachable {
                     if !identified {
@@ -248,23 +257,8 @@ public actor GatewaySupervisor {
         }.value
     }
 
-    private static func probeInstance(_ client: CLIProxyAPIClient, _ instance: UUID) async -> GatewaySnapshot {
-        guard await client.identifiesEmbeddedInstance(instance), !Task.isCancelled else {
-            return GatewaySnapshot(status: .unreachable)
-        }
-        return await client.snapshot()
-    }
-
     private static func environment(in directory: URL) -> [String: String] {
         ["HOME": directory.path, "TMPDIR": directory.path]
-    }
-
-    private static func makeKey() throws -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            throw GatewayError.keychainUnavailable
-        }
-        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
     private static func hashKey(_ key: String, _ binary: URL, _ directory: URL) async throws -> String {
@@ -295,10 +289,11 @@ public actor GatewaySupervisor {
         }
     }
 
-    static func yaml(port: Int, auth: URL, hashedKey: String) throws -> String {
+    static func yaml(port: Int, auth: URL, hashedKey: String, clientKey: String) throws -> String {
         guard hashedKey.range(of: #"^\$2[aby]\$[0-9]{2}\$[./a-zA-Z0-9]{53}$"#, options: .regularExpression) != nil else {
             throw GatewayError.invalidManagementKey
         }
+        guard GatewaySecret.decodeHex(clientKey) != nil else { throw GatewayError.keychainUnavailable }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         let authPath = String(decoding: try encoder.encode(auth.path), as: UTF8.self)
@@ -310,6 +305,12 @@ public actor GatewaySupervisor {
           commercial-mode: true
         oauth:
           auth-dir: \(authPath)
+          providers:
+            aistudio:
+              ws-auth: true
+        access:
+          api-keys:
+            - "\(clientKey)"
         management:
           allow-remote: false
           secret-key: "\(hashedKey)"

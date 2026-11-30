@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import NIO
 import NIOHTTP1
@@ -71,6 +72,56 @@ final class GatewayTests: XCTestCase {
                 String(decoding: output.encoded, as: UTF8.self),
             ] + [GatewayError.managementKeyRejected, .invalidManagementKey, .unavailable].map(\.localizedDescription)
             XCTAssertFalse(text.joined().contains(Self.key))
+        }
+    }
+
+    func testEmbeddedMonitoringRejectsMissingAndWrongProofBeforeSendingManagementKey() async throws {
+        for proof in [nil, String(repeating: "0", count: 64)] {
+            let requests = ProbeRequests()
+            let secret = String(repeating: "ab", count: 32)
+            try await withStub([:], respond: { request in
+                requests.record(request)
+                return StubResponse(status: .ok, body: #"{"files":[]}"#, proof: proof)
+            }) { endpoint in
+                let client = try CLIProxyAPIClient(configuration: .init(endpoint: endpoint), managementKey: Self.key,
+                                                   embeddedInstanceSecret: secret)
+                let snapshot = await client.snapshot(includeLatestRelease: true)
+                XCTAssertEqual(snapshot.status, .unreachable)
+                XCTAssertEqual(requests.paths, ["/healthz"])
+                XCTAssertEqual(requests.authorizationPresent, [false])
+                XCTAssertFalse(String(reflecting: snapshot).contains(Self.key))
+                XCTAssertFalse(String(reflecting: client).contains(secret))
+            }
+        }
+    }
+
+    func testEmbeddedMonitoringRequiresFreshProofBeforeEveryManagementRequest() async throws {
+        for replay in [false, true] {
+            let requests = ProbeRequests()
+            let secret = String(repeating: "ab", count: 32)
+            let key = SymmetricKey(data: [UInt8](repeating: 0xab, count: 32))
+            try await withStub([
+                Self.credentials: .ok(#"{"files":[]}"#),
+                Self.latest: .ok(#"{"latest-version":"v8.1.8"}"#),
+            ], respond: { request in
+                requests.record(request)
+                guard let nonce = requests.nonces.last,
+                      URLComponents(string: request.uri)?.path == "/healthz" else { return nil }
+                let mac = HMAC<SHA256>.authenticationCode(
+                    for: Data((replay ? requests.nonces.first ?? nonce : nonce).utf8), using: key
+                )
+                return StubResponse(status: .ok, body: "{}", proof: mac.map { String(format: "%02x", $0) }.joined())
+            }) { endpoint in
+                let client = try CLIProxyAPIClient(configuration: .init(endpoint: endpoint), managementKey: Self.key,
+                                                   embeddedInstanceSecret: secret)
+                let snapshot = await client.snapshot(includeLatestRelease: true)
+                XCTAssertEqual(snapshot.status, .reachable)
+                XCTAssertEqual(snapshot.latestVersion, replay ? nil : "v8.1.8")
+                XCTAssertEqual(requests.paths, ["/healthz", Self.credentials, "/healthz"] + (replay ? [] : [Self.latest]))
+                XCTAssertEqual(requests.authorizationPresent, [false, true, false] + (replay ? [] : [true]))
+                XCTAssertEqual(Set(requests.nonces).count, 2)
+                XCTAssertTrue(requests.nonces.allSatisfy { GatewaySecret.decodeHex($0) != nil })
+            }
         }
     }
 
@@ -177,13 +228,15 @@ final class GatewayTests: XCTestCase {
     }
 
     private func withStub(
-        _ responses: [String: StubResponse], requireAuthorization: Bool = true, run: (String) async throws -> Void
+        _ responses: [String: StubResponse], requireAuthorization: Bool = true,
+        respond: (@Sendable (HTTPRequestHead) -> StubResponse?)? = nil, run: (String) async throws -> Void
     ) async throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         let listener = try await ServerBootstrap(group: group)
             .childChannelInitializer { child in
                 child.pipeline.configureHTTPServerPipeline().flatMap {
-                    child.pipeline.addHandler(StubHandler(responses: responses, key: requireAuthorization ? Self.key : nil))
+                    child.pipeline.addHandler(StubHandler(responses: responses, key: requireAuthorization ? Self.key : nil,
+                                                          respond: respond))
                 }
             }
             .bind(host: "127.0.0.1", port: 0).get()
@@ -208,6 +261,7 @@ private struct StubResponse: Sendable {
     let status: HTTPResponseStatus
     let body: String
     var location: String?
+    var proof: String?
 
     static func ok(_ body: String) -> Self { Self(status: .ok, body: body) }
 }
@@ -218,17 +272,21 @@ private final class StubHandler: ChannelInboundHandler, RemovableChannelHandler,
 
     private let responses: [String: StubResponse]
     private let key: String?
+    private let respond: (@Sendable (HTTPRequestHead) -> StubResponse?)?
 
-    init(responses: [String: StubResponse], key: String?) {
+    init(responses: [String: StubResponse], key: String?, respond: (@Sendable (HTTPRequestHead) -> StubResponse?)?) {
         self.responses = responses
         self.key = key
+        self.respond = respond
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         guard case .head(let request) = unwrapInboundIn(data) else { return }
         let response: StubResponse
         let authorized = key.map { request.headers.first(name: "Authorization") == "Bearer \($0)" } ?? true
-        if request.method != .GET || !authorized {
+        if let custom = respond?(request) {
+            response = custom
+        } else if request.method != .GET || !authorized {
             response = StubResponse(status: .badRequest, body: "")
         } else {
             response = responses[request.uri] ?? StubResponse(status: .notFound, body: "")
@@ -238,8 +296,24 @@ private final class StubHandler: ChannelInboundHandler, RemovableChannelHandler,
             ("X-CPA-VERSION", "8.0.4"), ("Connection", "close"),
         ])
         if let location = response.location { headers.add(name: "Location", value: location) }
+        if let proof = response.proof { headers.add(name: "X-CodexSwap-Gateway-Proof", value: proof) }
         context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: response.status, headers: headers))), promise: nil)
         context.write(wrapOutboundOut(.body(.byteBuffer(ByteBuffer(string: response.body)))), promise: nil)
         context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+    }
+}
+
+private final class ProbeRequests: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requests: [(path: String, nonce: String?, authorized: Bool)] = []
+
+    var paths: [String] { lock.withLock { requests.map { $0.path } } }
+    var nonces: [String] { lock.withLock { requests.compactMap { $0.nonce } } }
+    var authorizationPresent: [Bool] { lock.withLock { requests.map { $0.authorized } } }
+
+    func record(_ request: HTTPRequestHead) {
+        guard let url = URLComponents(string: request.uri) else { return }
+        let nonce = url.queryItems?.first(where: { $0.name == "nonce" })?.value
+        lock.withLock { requests.append((url.path, nonce, request.headers.contains(name: "Authorization"))) }
     }
 }
