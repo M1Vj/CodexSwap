@@ -1290,13 +1290,19 @@ public actor ProxyServer {
 
     private func performStart() async throws {
         let channel: NIOAsyncChannel<NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>, Never>
+        // The pipelining handler pauses reads until the response ends. Keep reads enabled
+        // so a client disconnect can cancel a pending gateway response on older macOS.
+        // The async channel provides inbound backpressure and requests are handled serially.
+        let withPipeliningAssistance = gatewayRoute == nil
         do {
             channel = try await ServerBootstrap(group: group)
                 .serverChannelOption(.backlog, value: 256)
                 .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
                 .bind(host: config.host, port: config.port) { childChannel in
                     childChannel.eventLoop.makeCompletedFuture {
-                        try childChannel.pipeline.syncOperations.configureHTTPServerPipeline()
+                        try childChannel.pipeline.syncOperations.configureHTTPServerPipeline(
+                            withPipeliningAssistance: withPipeliningAssistance
+                        )
                         return try NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>(
                             wrappingChannelSynchronously: childChannel
                         )

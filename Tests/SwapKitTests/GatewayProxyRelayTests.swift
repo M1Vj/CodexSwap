@@ -72,7 +72,9 @@ final class GatewayProxyRelayTests: XCTestCase {
     }
 
     func testDownstreamCancellationClosesGatewayConnectionBeforeResponseHeaders() async throws {
-        let gateway = try await stub()
+        let received = expectation(description: "gateway received the complete request")
+        let closed = expectation(description: "gateway connection closed without response headers")
+        let gateway = try await stub(cancellationProbe: .init(received: received, closed: closed))
         let proxy = try await proxy(gatewayPort: gateway.port)
         let client = HTTPClient(eventLoopGroupProvider: .singleton)
         addTeardownBlock { try await client.shutdown() }
@@ -80,16 +82,22 @@ final class GatewayProxyRelayTests: XCTestCase {
             var request = HTTPClientRequest(url: "\(proxy)/backend-api/codex/responses")
             request.method = .POST
             request.headers.add(name: "X-Test-Stream", value: "cancel")
-            return try await client.execute(request, timeout: .seconds(5))
+            return try await client.execute(request, timeout: .seconds(30))
         }
         defer { response.cancel() }
-        try await waitUntil { await gateway.server.requests.count == 1 }
+        guard await XCTWaiter.fulfillment(of: [received], timeout: 20) == .completed else {
+            return XCTFail("gateway did not receive the request")
+        }
         response.cancel()
+        guard await XCTWaiter.fulfillment(of: [closed], timeout: 20) == .completed else {
+            return XCTFail("gateway connection stayed open after downstream cancellation")
+        }
         do {
             _ = try await response.value
             XCTFail("cancelled client received a response")
-        } catch {}
-        try await waitUntil { await gateway.server.cancelledConnection }
+        } catch {
+            XCTAssertTrue(error is CancellationError, "unexpected client error: \(error)")
+        }
     }
 
     func testGatewayDownReturnsAnExplicitErrorWithoutLegacyFallback() async throws {
@@ -178,21 +186,13 @@ final class GatewayProxyRelayTests: XCTestCase {
         return "http://127.0.0.1:\(address)"
     }
 
-    private func stub() async throws -> (server: GatewayStub, port: Int) {
-        let server = GatewayStub()
+    private func stub(cancellationProbe: GatewayStub.CancellationProbe? = nil)
+        async throws -> (server: GatewayStub, port: Int) {
+        let server = GatewayStub(cancellationProbe: cancellationProbe)
         addTeardownBlock { await server.stop() }
         let port = try await server.start()
         XCTAssertFalse([58432, 8317, URL(string: DispatcherUpstream.defaultBaseURL)!.port!].contains(port))
         return (server, port)
-    }
-
-    private func waitUntil(_ condition: () async -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
-        repeat {
-            if await condition() { return }
-            try await Task.sleep(for: .milliseconds(20))
-        } while .now < deadline
-        throw POSIXError(.ETIMEDOUT)
     }
 }
 
@@ -202,6 +202,11 @@ private actor GatewayStub {
         let body: Data
     }
 
+    struct CancellationProbe: Sendable {
+        let received: XCTestExpectation
+        let closed: XCTestExpectation
+    }
+
     static let catalog = Data(#"{"models":[{"slug":"synthetic-native"}]}"#.utf8)
     static let payload = Data(#"{"detail":"synthetic error preserved"}"#.utf8)
     static let firstEvent = "data: first\n\n"
@@ -209,17 +214,25 @@ private actor GatewayStub {
 
     private let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     private let hold = AsyncStream<Void>.makeStream()
+    private let cancellationProbe: CancellationProbe?
     private var listener: Channel?
     private var connections: [Channel] = []
     private var tasks: [Task<Void, Never>] = []
     private var stopped = false
     private(set) var requests: [Request] = []
-    private(set) var cancelledConnection = false
+
+    init(cancellationProbe: CancellationProbe?) {
+        self.cancellationProbe = cancellationProbe
+    }
 
     func start() async throws -> Int {
+        // Keep reading for the peer's FIN while the cancellation probe withholds its response.
+        let withPipeliningAssistance = cancellationProbe == nil
         let listener = try await ServerBootstrap(group: group).bind(host: "127.0.0.1", port: 0) { channel in
             channel.eventLoop.makeCompletedFuture {
-                try channel.pipeline.syncOperations.configureHTTPServerPipeline()
+                try channel.pipeline.syncOperations.configureHTTPServerPipeline(
+                    withPipeliningAssistance: withPipeliningAssistance
+                )
                 return try NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>(wrappingChannelSynchronously: channel)
             }
         }
@@ -273,8 +286,9 @@ private actor GatewayStub {
         do {
             switch head.headers.first(name: "X-Test-Stream") {
             case "cancel":
+                cancellationProbe?.received.fulfill()
                 try await channel.closeFuture.get()
-                cancelledConnection = true
+                cancellationProbe?.closed.fulfill()
                 return
             case "hold":
                 let headers: HTTPHeaders = ["Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"]
