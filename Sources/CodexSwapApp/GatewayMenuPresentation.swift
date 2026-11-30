@@ -29,13 +29,12 @@ struct GatewayMenuPresentation {
     }
 
     static func providerName(_ provider: String) -> String {
+        if let builtIn = GatewayOAuthProvider.builtIn.first(where: { $0.id == provider }) { return builtIn.name }
         switch provider {
-        case "codex": "Codex"
-        case "claude": "Claude"
-        case "antigravity": "Antigravity"
-        case "gemini", "gemini-cli": "Gemini"
-        case "unknown": "Unknown provider"
-        default: provider
+        case "anthropic": return "Claude"
+        case "gemini", "gemini-cli": return "Gemini"
+        case "unknown": return "Unknown provider"
+        default: return provider
         }
     }
 
@@ -55,7 +54,7 @@ struct GatewayMenuPresentation {
     }
 
     @MainActor
-    func append(to menu: NSMenu) {
+    func append(to menu: NSMenu, model: GatewayViewModel? = nil) {
         let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         menu.addItem(header)
         let list: NSMenu
@@ -65,6 +64,25 @@ struct GatewayMenuPresentation {
         } else {
             list = menu
             header.isEnabled = false
+        }
+        if let model, let signIn = model.signIn {
+            let progress = NSMenuItem(title: signIn.title, action: #selector(GatewayViewModel.showGatewaySignIn), keyEquivalent: "")
+            progress.target = model
+            let cancel = NSMenuItem(title: "Cancel Sign-in", action: #selector(GatewayViewModel.cancelGatewaySignIn), keyEquivalent: "")
+            cancel.target = model
+            list.addItem(progress)
+            list.addItem(cancel)
+        } else if let model, model.snapshot.status == .reachable {
+            let item = NSMenuItem(title: "Add Account", action: nil, keyEquivalent: "")
+            let providers = NSMenu()
+            for provider in GatewayOAuthProvider.builtIn + model.snapshot.pluginOAuthProviders {
+                let entry = NSMenuItem(title: provider.name, action: #selector(GatewayViewModel.addGatewayAccount(_:)), keyEquivalent: "")
+                entry.target = model
+                entry.representedObject = provider
+                providers.addItem(entry)
+            }
+            item.submenu = providers
+            list.addItem(item)
         }
         for group in groups {
             let provider = Self.providerName(group.provider)
@@ -78,7 +96,25 @@ struct GatewayMenuPresentation {
                 view.frame = NSRect(origin: .zero, size: view.fittingSize)
                 let item = NSMenuItem(title: account.email ?? provider, action: nil, keyEquivalent: "")
                 item.view = view
-                list.addItem(item)
+                guard let model, account.canManage else {
+                    list.addItem(item)
+                    continue
+                }
+                let manage = NSMenuItem(title: account.email ?? "\(provider) account", action: nil, keyEquivalent: "")
+                manage.indentationLevel = 1
+                let actions = NSMenu()
+                actions.autoenablesItems = false
+                actions.addItem(item)
+                actions.addItem(.separator())
+                for action in GatewayMenuAccountAction.available(for: account) {
+                    let command = NSMenuItem(title: action.title, action: #selector(GatewayViewModel.manageGatewayAccount(_:)), keyEquivalent: "")
+                    command.target = model
+                    command.representedObject = GatewayMenuAccountCommand(action: action, account: account)
+                    command.isEnabled = model.credentialTask == nil
+                    actions.addItem(command)
+                }
+                manage.submenu = actions
+                list.addItem(manage)
             }
         }
     }

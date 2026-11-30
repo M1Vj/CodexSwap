@@ -54,12 +54,14 @@ public enum GatewayConnection {
 
 public enum GatewayAgentCLI {
     /// Run these commands before constructing the existing account/engine stores.
-    public static func runIfRequested(_ arguments: [String]) async -> AgentCLIResult? {
+    public static func runIfRequested(
+        _ arguments: [String], supportDirectory: URL = AppPaths.supportDir()
+    ) async -> AgentCLIResult? {
         guard arguments.first == "agent", arguments.dropFirst().first(where: { !$0.hasPrefix("-") }) == "gateway" else {
             return nil
         }
         do {
-            return await run(try AgentCLIParser.parse(arguments))
+            return await run(try AgentCLIParser.parse(arguments), supportDirectory: supportDirectory)
         } catch {
             return AgentCLIResult(
                 envelope: .failure(command: "agent", code: "usage", message: "invalid agent gateway command"),
@@ -68,7 +70,29 @@ public enum GatewayAgentCLI {
         }
     }
 
-    static func run(_ command: AgentCLICommand) async -> AgentCLIResult {
+    static func run(_ command: AgentCLICommand, supportDirectory: URL = AppPaths.supportDir()) async -> AgentCLIResult {
+        if case .gatewayImport(let source) = command.operation {
+            guard command.options.dryRun else {
+                return AgentCLIResult(
+                    envelope: .failure(command: command.canonicalName, code: "usage", message: "--dry-run is required"),
+                    exitCode: .usage
+                )
+            }
+            do {
+                let importer = GatewayAccountImporter(
+                    accountStoreFile: supportDirectory.appendingPathComponent("accounts.json"),
+                    gatewayDataDirectory: supportDirectory.appendingPathComponent("Gateway", isDirectory: true)
+                )
+                let data = try AgentCLIJSONValue.fromEncodable(importer.plan(source).report)
+                return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
+            } catch {
+                let message = (error as? GatewayImportError)?.localizedDescription ?? "The import plan could not be created."
+                return AgentCLIResult(
+                    envelope: .failure(command: command.canonicalName, code: "gateway_import_unavailable", message: message),
+                    exitCode: .unavailable
+                )
+            }
+        }
         let snapshot = await GatewayConnection.snapshot(includeLatestRelease: command.operation == .gatewayStatus)
         return result(for: command, snapshot: snapshot)
     }

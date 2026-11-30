@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/gin-gonic/gin"
@@ -73,6 +74,8 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 		return errors.New("could not clear the inherited management password")
 	}
 	log.SetLevel(log.WarnLevel)
+	// Provider errors can contain raw response bodies. The supervisor discards stdout.
+	log.SetOutput(os.Stdout)
 	gin.SetMode(gin.ReleaseMode)
 
 	cfg, err := config.LoadConfig(configPath)
@@ -84,16 +87,26 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 		return errors.New("gateway configuration requires a loopback listener and a local auth directory")
 	}
 	instance := os.Getenv("CODEXSWAP_GATEWAY_INSTANCE")
+	callbacks := newOAuthCallbacks(ctx)
 	service, err := cliproxy.NewBuilder().
 		WithConfig(cfg).
 		WithConfigPath(configPath).
 		WithServerOptions(
 			api.WithMiddleware(func(c *gin.Context) {
+				const instanceHeader = "X-CodexSwap-Gateway-Instance"
+				if strings.HasPrefix(c.Request.URL.Path, "/v8/management/") {
+					if expected := c.GetHeader(instanceHeader); expected != "" && expected != instance {
+						c.AbortWithStatus(http.StatusConflict)
+						return
+					}
+				}
 				if instance != "" && c.Request.Method == http.MethodGet && c.Request.URL.Path == "/healthz" {
-					c.Header("X-CodexSwap-Gateway-Instance", instance)
+					c.Header(instanceHeader, instance)
 				}
 			}),
+			api.WithMiddleware(callbacks.middleware(instance)),
 			api.WithRouterConfigurator(func(router *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
+				callbacks.router = router
 				router.GET(modelsRoute, modelsHandler(catalogPath))
 			}),
 		).

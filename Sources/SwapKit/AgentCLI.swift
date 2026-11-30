@@ -251,6 +251,7 @@ public enum AgentCLIOperation: Sendable, Equatable {
     case status
     case gatewayStatus
     case gatewayAccounts
+    case gatewayImport(GatewayAccountImporter.Source)
     case diagnostics
     case accountsList
     case accountsShow(String)
@@ -293,6 +294,7 @@ public struct AgentCLICommand: Sendable, Equatable {
         case .status: return "agent status"
         case .gatewayStatus: return "agent gateway status"
         case .gatewayAccounts: return "agent gateway accounts"
+        case .gatewayImport: return "agent gateway import"
         case .diagnostics: return "agent diagnostics"
         case .accountsList: return "agent accounts list"
         case .accountsShow: return "agent accounts show"
@@ -354,6 +356,7 @@ public enum AgentCLIParser {
         var accountMode: Bool?
         var fiveHourPercent: Int?
         var weeklyPercent: Int?
+        var importSource: GatewayAccountImporter.Source?
         var seenFlags = Set<String>()
         var usageLimitModeAliasUsed = false
 
@@ -371,6 +374,14 @@ public enum AgentCLIParser {
             case "--dry-run":
                 guard seenFlags.insert(argument).inserted else { throw AgentCLIParseError.invalidFlag }
                 dryRun = true
+            case "--source":
+                guard seenFlags.insert(argument).inserted else { throw AgentCLIParseError.invalidFlag }
+                guard index < arguments.count else { throw AgentCLIParseError.missingArgument }
+                guard let source = GatewayAccountImporter.Source.parse(arguments[index]) else {
+                    throw AgentCLIParseError.invalidArgument
+                }
+                importSource = source
+                index += 1
             case "--enable", "--on":
                 guard seenFlags.insert(argument).inserted else { throw AgentCLIParseError.invalidFlag }
                 guard accountMode == nil else { throw AgentCLIParseError.invalidFlag }
@@ -423,6 +434,9 @@ public enum AgentCLIParser {
             switch subcommand {
             case "status": operation = .gatewayStatus
             case "accounts": operation = .gatewayAccounts
+            case "import":
+                guard dryRun, let importSource else { throw AgentCLIParseError.missingArgument }
+                operation = .gatewayImport(importSource)
             default: throw AgentCLIParseError.unknownCommand
             }
         case "diagnostics":
@@ -560,6 +574,9 @@ public enum AgentCLIParser {
         }
 
         let options = AgentCLIOptions(json: json, confirm: confirm, dryRun: dryRun, accountMode: accountMode)
+        if importSource != nil {
+            guard case .gatewayImport = operation else { throw AgentCLIParseError.unsupportedFlag }
+        }
         if fiveHourPercent != nil || weeklyPercent != nil {
             guard case .accountUsageLimitSet = operation else {
                 throw AgentCLIParseError.unsupportedFlag
@@ -585,7 +602,7 @@ public enum AgentCLIParser {
             supportsConfirm = true
             supportsDryRun = true
         case .accountSwitch, .accountSticky, .accountRouting, .accountRank, .accountRestore,
-             .routingEnable, .routingDisable, .routingRepair, .settingsSet:
+             .routingEnable, .routingDisable, .routingRepair, .settingsSet, .gatewayImport:
             supportsConfirm = false
             supportsDryRun = true
         default:
@@ -779,6 +796,7 @@ public struct AgentCLI: Sendable {
     agent — safe machine-readable CodexSwap control
       status --json
       gateway status|accounts --json
+      gateway import --dry-run --source codexswap|external[:PATH] --json
       accounts list|show <alias-or-ref>|import|reconcile --json
       account switch|sticky|routing|usage-limit|rank|archive|restore|remove ... [--json]
       account usage-limit show <alias-or-ref> --json
@@ -798,8 +816,8 @@ public struct AgentCLI: Sendable {
             return AgentCLIResult(envelope: .success(command: command.canonicalName), exitCode: .ok)
         case .status:
             return await status(command)
-        case .gatewayStatus, .gatewayAccounts:
-            return await GatewayAgentCLI.run(command)
+        case .gatewayStatus, .gatewayAccounts, .gatewayImport:
+            return await GatewayAgentCLI.run(command, supportDirectory: supportDir)
         case .diagnostics:
             let log = DiagnosticsLog(url: supportDir.appendingPathComponent("diagnostics-v1.jsonl"))
             let data = try JSONDecoder().decode(AgentCLIJSONValue.self, from: log.exportData(limit: 500))

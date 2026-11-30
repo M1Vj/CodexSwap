@@ -5,6 +5,30 @@ import XCTest
 
 @MainActor
 final class GatewayMenuPresentationTests: XCTestCase {
+    func testGivenRemoveActionWhenConfirmationIsDeclinedThenNoMutationRuns() async {
+        let account = GatewayAccount(id: "fixture", provider: "codex", email: "sample@example.test")
+        let command = GatewayMenuAccountCommand(action: .remove, account: account)
+        var confirmation: String?
+        var calls = 0
+        await command.run(confirmRemoval: { confirmation = $0; return false }) { _, _ in calls += 1 }
+        XCTAssertEqual(confirmation, "Codex · sample@example.test")
+        XCTAssertEqual(calls, 0)
+
+        await command.run(confirmRemoval: { _ in true }) { action, target in
+            XCTAssertEqual(action, .remove)
+            XCTAssertEqual(target, account)
+            calls += 1
+        }
+        XCTAssertEqual(calls, 1)
+    }
+
+    func testGivenAccountStatusWhenBuildingControlsThenEnableOrDisableMatchesState() {
+        XCTAssertEqual(GatewayMenuAccountAction.available(for: .init(id: "a", provider: "codex", disabled: false)),
+                       [.setDisabled(true), .refresh, .remove])
+        XCTAssertEqual(GatewayMenuAccountAction.available(for: .init(id: "b", provider: "codex", disabled: true)),
+                       [.setDisabled(false), .refresh, .remove])
+    }
+
     func testUnconfiguredAndUnreachableEachShowASingleQuietLine() {
         for (status, title) in [
             (GatewayStatus.notConfigured, "Providers · Not configured"),

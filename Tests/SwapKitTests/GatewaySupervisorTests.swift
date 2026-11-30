@@ -112,6 +112,11 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertTrue(sanitized.contains("Bearer [redacted]"))
         XCTAssertFalse(sanitized.contains("planted-secret"))
         XCTAssertFalse(sanitized.contains("synthetic-token"))
+        log.consume(Data(#"{"id_token":"synthetic-id-secret","refresh_token":"synthetic-refresh-secret"}"#.utf8) + Data("\n".utf8))
+        log.finish()
+        let tokenLine = try String(contentsOf: logPath, encoding: .utf8)
+        XCTAssertFalse(tokenLine.contains("synthetic-id-secret"))
+        XCTAssertFalse(tokenLine.contains("synthetic-refresh-secret"))
         log.consume(Data(String(repeating: "x", count: 256).utf8))
         log.consume(Data("\n".utf8))
         for _ in 0..<8 { log.consume(Data("another safe diagnostic line\n".utf8)) }
@@ -164,6 +169,73 @@ final class GatewaySupervisorTests: XCTestCase {
         let afterStop = await unauthenticated.identifiesEmbeddedInstance(UUID())
         XCTAssertFalse(afterStop)
         print("Gateway integration: 127.0.0.1:\(port), CLIProxyAPI \(version), 0 credentials, catalog matched, child reaped")
+    }
+
+    func testGivenIsolatedBuiltGatewayWhenManagingAccountsThenOAuthCancelsAndFileControlsRoundTrip() async throws {
+        guard let binaryPath = ProcessInfo.processInfo.environment["CODEXSWAP_GATEWAY_TEST_BINARY"] else {
+            throw XCTSkip("Build the gateway and set CODEXSWAP_GATEWAY_TEST_BINARY to run the SDK integration.")
+        }
+        guard canBindLoopback(port: 1455) else { throw XCTSkip("Codex’s registered callback port is already in use.") }
+        let directory = try temporaryDirectory()
+        let keys = TestGatewayKeys()
+        let supervisor = GatewaySupervisor(dataDirectory: directory, binary: URL(fileURLWithPath: binaryPath), keys: keys)
+        addTeardownBlock { await supervisor.stop() }
+        let port = try freePort()
+        let settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port)
+        await supervisor.configure(settings)
+        try await eventually(timeout: .seconds(16)) { await supervisor.runtime.phase == .running }
+        let pid = await supervisor.processIdentifier
+        let management = try await supervisor.accountManagement()
+
+        let codex = try XCTUnwrap(GatewayOAuthProvider.builtIn.first { $0.id == "codex" })
+        let session = try await management.startOAuth(codex)
+        XCTAssertEqual(session.url.scheme, "https")
+        XCTAssertEqual(session.url.host(), "auth.openai.com")
+        XCTAssertFalse(session.state.isEmpty)
+        XCTAssertFalse(canBindLoopback(port: 1455))
+        let pending = try await management.status(session)
+        XCTAssertEqual(pending, "wait")
+        let cancelled = try await management.cancelOAuth(session)
+        XCTAssertTrue(cancelled)
+        let cancelledStatus = try await management.status(session)
+        XCTAssertEqual(cancelledStatus, "error")
+        try await eventually { self.canBindLoopback(port: 1455) }
+        print("Gateway G2 integration: Codex HTTPS URL and state validated, pending session cancelled, callback port closed")
+
+        let email = "synthetic-gateway@example.test"
+        let authFile = directory.appendingPathComponent("auth/synthetic+gateway.json")
+        let credential = Data(#"{"type":"codex","email":"\#(email)","access_token":"fake-access-for-g2","refresh_token":"fake-refresh-for-g2","id_token":"fake-id-for-g2","expired":"2099-01-01T00:00:00Z","last_refresh":"2026-01-01T00:00:00Z"}"#.utf8)
+        try credential.write(to: authFile, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: authFile.path)
+        try await eventually(timeout: .seconds(8)) {
+            await supervisor.refreshAccounts()
+            return await supervisor.runtime.connection.accounts.contains { $0.email == email && $0.canManage }
+        }
+        let accounts = await supervisor.runtime.connection.accounts
+        let account = try XCTUnwrap(accounts.first)
+        XCTAssertEqual(account.provider, "codex")
+        try await management.setDisabled(true, for: account)
+        await supervisor.refreshAccounts()
+        let disabled = await supervisor.runtime.connection.accounts.first?.disabled
+        XCTAssertEqual(disabled, true)
+        try await management.setDisabled(false, for: account)
+        await supervisor.refreshAccounts()
+        let enabled = await supervisor.runtime.connection.accounts.first?.disabled
+        XCTAssertEqual(enabled, false)
+        try await management.remove(account)
+        await supervisor.refreshAccounts()
+        let remaining = await supervisor.runtime.connection.accounts
+        XCTAssertTrue(remaining.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: authFile.path))
+        let log = try String(contentsOf: directory.appendingPathComponent("stderr.log"), encoding: .utf8)
+        for secret in ["fake-access-for-g2", "fake-refresh-for-g2", "fake-id-for-g2", session.state] {
+            XCTAssertFalse(log.contains(secret))
+        }
+        await supervisor.stop()
+        XCTAssertEqual(kill(try XCTUnwrap(pid), 0), -1)
+        XCTAssertFalse(canConnectLoopback(port: port))
+        XCTAssertTrue(canBindLoopback(port: 1455))
+        print("Gateway G2 integration: isolated port \(port), synthetic credential disabled, enabled, and removed; redaction and shutdown checked")
     }
 
     private func fixtureSupervisor(_ directory: URL, keys: TestGatewayKeys,
@@ -219,6 +291,30 @@ final class GatewaySupervisorTests: XCTestCase {
             }
         }
         return Int(UInt16(bigEndian: address.sin_port))
+    }
+
+    private func canBindLoopback(port: Int) -> Bool {
+        loopbackSocket(port: port) { Darwin.bind($0, $1, $2) == 0 }
+    }
+
+    private func canConnectLoopback(port: Int) -> Bool {
+        loopbackSocket(port: port) { Darwin.connect($0, $1, $2) == 0 }
+    }
+
+    private func loopbackSocket(port: Int, operation: (Int32, UnsafePointer<sockaddr>, socklen_t) -> Bool) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(port).bigEndian
+        address.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+        return withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                operation(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
     }
 
     private enum TestError: Error { case timedOut }

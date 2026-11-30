@@ -11,6 +11,11 @@ public enum GatewayError: String, LocalizedError, Sendable {
     case invalidResponse
     case keychainUnavailable
     case settingsUnavailable
+    case accountNotFound
+    case accountConflict
+    case oauthCallbackUnavailable
+    case oauthFailed
+    case oauthTimedOut
 
     public var errorDescription: String? {
         switch self {
@@ -23,6 +28,11 @@ public enum GatewayError: String, LocalizedError, Sendable {
         case .invalidResponse: "Gateway returned an invalid response"
         case .keychainUnavailable: "The gateway key could not be accessed in Keychain."
         case .settingsUnavailable: "The gateway settings could not be accessed."
+        case .accountNotFound: "The gateway could not find that account or provider."
+        case .accountConflict: "The gateway reported a conflict. Refresh the Providers menu and try again."
+        case .oauthCallbackUnavailable: "The local sign-in callback could not start. Check whether its port is already in use."
+        case .oauthFailed: "The provider sign-in failed or expired. Start a new sign-in to try again."
+        case .oauthTimedOut: "Sign-in time expired. Start a new sign-in to try again."
         }
     }
 }
@@ -72,7 +82,7 @@ public struct GatewayRequestBucket: Codable, Equatable, Sendable {
     public let failed: Int?
 }
 
-public struct GatewayAccount: Equatable, Identifiable, Sendable {
+public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectable {
     public let id: String
     public let provider: String
     public let email: String?
@@ -82,11 +92,28 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable {
     public let recentRequests: [GatewayRequestBucket]
     public let quota: GatewayQuota?
     public let modelQuotas: [String: GatewayQuota]
+    let credentialName: String?
+    let authIndex: String?
+    public var canManage: Bool { credentialName != nil }
+    public var customMirror: Mirror {
+        Mirror(self, children: ["id": id, "provider": provider, "email": email as Any,
+                                "disabled": disabled as Any, "canManage": canManage])
+    }
 
     public init(
         id: String, provider: String, email: String? = nil, disabled: Bool? = nil, success: Int? = nil,
         failed: Int? = nil, recentRequests: [GatewayRequestBucket] = [],
         quota: GatewayQuota? = nil, modelQuotas: [String: GatewayQuota] = [:]
+    ) {
+        self.init(id: id, provider: provider, email: email, disabled: disabled, success: success, failed: failed,
+                  recentRequests: recentRequests, quota: quota, modelQuotas: modelQuotas,
+                  credentialName: nil, authIndex: nil)
+    }
+
+    init(
+        id: String, provider: String, email: String?, disabled: Bool?, success: Int?, failed: Int?,
+        recentRequests: [GatewayRequestBucket], quota: GatewayQuota?, modelQuotas: [String: GatewayQuota],
+        credentialName: String?, authIndex: String?
     ) {
         self.id = id
         self.provider = provider
@@ -97,6 +124,8 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable {
         self.recentRequests = recentRequests
         self.quota = quota
         self.modelQuotas = modelQuotas
+        self.credentialName = credentialName
+        self.authIndex = authIndex
     }
 }
 
@@ -105,14 +134,17 @@ public struct GatewaySnapshot: Equatable, Sendable {
     public let version: String?
     public let latestVersion: String?
     public let accounts: [GatewayAccount]
+    public let pluginOAuthProviders: [GatewayOAuthProvider]
 
     public init(
-        status: GatewayStatus, version: String? = nil, latestVersion: String? = nil, accounts: [GatewayAccount] = []
+        status: GatewayStatus, version: String? = nil, latestVersion: String? = nil, accounts: [GatewayAccount] = [],
+        pluginOAuthProviders: [GatewayOAuthProvider] = []
     ) {
         self.status = status
         self.version = version
         self.latestVersion = latestVersion
         self.accounts = accounts
+        self.pluginOAuthProviders = pluginOAuthProviders
     }
 }
 
@@ -136,6 +168,10 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
     }
 
     public func snapshot(includeLatestRelease: Bool = false) async -> GatewaySnapshot {
+        await snapshot(includeLatestRelease: includeLatestRelease, includePlugins: false)
+    }
+
+    func snapshot(includeLatestRelease: Bool = false, includePlugins: Bool) async -> GatewaySnapshot {
         do {
             guard let (body, response) = try await get(.credentials),
                   let payload = try? JSONDecoder().decode(Credentials.self, from: body) else {
@@ -146,7 +182,9 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
             let accounts = payload.files.enumerated().compactMap { index, entry in
                 entry?.account(index: index, excluding: managementKey)
             }
-            return GatewaySnapshot(status: .reachable, version: version, latestVersion: latestVersion, accounts: accounts)
+            let plugins = includePlugins ? await installedOAuthProviders() : []
+            return GatewaySnapshot(status: .reachable, version: version, latestVersion: latestVersion,
+                                   accounts: accounts, pluginOAuthProviders: plugins)
         } catch GatewayError.managementKeyRejected {
             return GatewaySnapshot(status: .managementKeyRejected)
         } catch GatewayError.managementAccessDenied {
@@ -163,6 +201,7 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
     private enum Route: String {
         case credentials = "credentials"
         case latestVersion = "server/latest-version"
+        case plugins
     }
 
     private func latestRelease() async -> String? {
@@ -212,37 +251,81 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
     }
 
     private func get(_ route: Route) async throws -> (Data, HTTPURLResponse)? {
-        let session = Self.session()
-        defer { session.invalidateAndCancel() }
+        let request = makeRequest(path: route.rawValue, method: "GET", query: [], body: nil)
+        do {
+            return try await Self.send(request)
+        } catch GatewayError.unsupported where route == .latestVersion {
+            return nil
+        }
+    }
 
-        var request = URLRequest(url: endpoint.appending(path: "v8/management/\(route.rawValue)"))
-        request.httpMethod = "GET"
+    func accountManagement(instance: UUID) -> GatewayAccountManagement {
+        GatewayAccountManagement { method, path, query, body in
+            try Task.checkCancellation()
+            guard await identifiesEmbeddedInstance(instance) else { throw GatewayError.unavailable }
+            var request = makeRequest(path: path, method: method, query: query, body: body)
+            request.setValue(instance.uuidString, forHTTPHeaderField: "X-CodexSwap-Gateway-Instance")
+            let (data, _) = try await Self.send(request, accountOperation: true)
+            return data
+        }
+    }
+
+    private func makeRequest(path: String, method: String, query: [URLQueryItem], body: Data?) -> URLRequest {
+        let route = endpoint.appending(path: "v8/management/\(path)")
+        var components = URLComponents(url: route, resolvingAgainstBaseURL: false)
+        if !query.isEmpty {
+            components?.queryItems = query
+            // Go's query parser treats a bare plus as a space.
+            let encoded = components?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+            components?.percentEncodedQuery = encoded
+        }
+        var request = URLRequest(url: components?.url ?? route)
+        request.httpMethod = method
         request.setValue("Bearer \(managementKey)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
+        return request
+    }
+
+    static func checkStatus(_ code: Int, accountOperation: Bool) throws {
+        switch code {
+        case 200: break
+        case 401: throw GatewayError.managementKeyRejected
+        case 403: throw GatewayError.managementAccessDenied
+        case 404: throw accountOperation ? GatewayError.accountNotFound : GatewayError.unsupported
+        case 409 where accountOperation: throw GatewayError.accountConflict
+        default: throw GatewayError.unavailable
+        }
+    }
+
+    private static func send(_ request: URLRequest, accountOperation: Bool = false) async throws -> (Data, HTTPURLResponse) {
+        let session = Self.session()
+        defer { session.invalidateAndCancel() }
         do {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { throw GatewayError.invalidResponse }
-            switch http.statusCode {
-            case 200:
-                var body = Data()
-                for try await byte in bytes {
-                    guard body.count < 4 * 1024 * 1024 else { throw GatewayError.invalidResponse }
-                    body.append(byte)
-                }
-                return (body, http)
-            case 401: throw GatewayError.managementKeyRejected
-            case 403: throw GatewayError.managementAccessDenied
-            case 404:
-                if route == .latestVersion { return nil }
-                throw GatewayError.unsupported
-            default: throw GatewayError.unavailable
+            try checkStatus(http.statusCode, accountOperation: accountOperation)
+            var body = Data()
+            for try await byte in bytes {
+                guard body.count < 4 * 1024 * 1024 else { throw GatewayError.invalidResponse }
+                body.append(byte)
             }
+            return (body, http)
         } catch let error as GatewayError {
             throw error
         } catch {
+            try Task.checkCancellation()
             // Foundation errors can include request metadata. Keep them inside this boundary.
             throw GatewayError.unavailable
         }
+    }
+
+    private func installedOAuthProviders() async -> [GatewayOAuthProvider] {
+        guard let (body, _) = try? await get(.plugins) else { return [] }
+        return GatewayOAuthProvider.installed(in: body, excluding: managementKey)
     }
 
     private final class NoRedirects: NSObject, URLSessionTaskDelegate {
@@ -273,6 +356,10 @@ private struct Credentials: Decodable {
 
 private struct Credential: Decodable {
     let id: String?
+    let name: String?
+    let authIndex: String?
+    let source: String?
+    let runtimeOnly: Bool?
     let provider: String?
     let email: String?
     let disabled: Bool?
@@ -283,15 +370,20 @@ private struct Credential: Decodable {
     let modelQuotas: [String: Observation]
 
     private enum CodingKeys: String, CodingKey {
-        case id, provider, type, email, disabled, success, failed, quota
+        case id, name, source, provider, type, email, disabled, success, failed, quota
         case authIndex = "auth_index"
+        case runtimeOnly = "runtime_only"
         case recentRequests = "recent_requests"
         case modelQuotas = "model_quotas"
     }
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
-        id = (try? fields.decode(String.self, forKey: .authIndex)) ?? (try? fields.decode(String.self, forKey: .id))
+        authIndex = try? fields.decode(String.self, forKey: .authIndex)
+        id = authIndex ?? (try? fields.decode(String.self, forKey: .id))
+        name = try? fields.decode(String.self, forKey: .name)
+        source = try? fields.decode(String.self, forKey: .source)
+        runtimeOnly = try? fields.decode(Bool.self, forKey: .runtimeOnly)
         provider = (try? fields.decode(String.self, forKey: .provider)) ?? (try? fields.decode(String.self, forKey: .type))
         email = try? fields.decode(String.self, forKey: .email)
         disabled = try? fields.decode(Bool.self, forKey: .disabled)
@@ -319,10 +411,13 @@ private struct Credential: Decodable {
                 result[name] = entry.value.projected
             }
         }
+        let file = source == "file" && runtimeOnly != true
+            ? name.flatMap { GatewayAccountManagement.safeCredentialName($0, excluding: key) } : nil
         return GatewayAccount(
             id: accountID, provider: provider, email: safeEmail, disabled: disabled,
             success: nonnegative(success), failed: nonnegative(failed), recentRequests: buckets,
-            quota: quota?.projected, modelQuotas: models
+            quota: quota?.projected, modelQuotas: models, credentialName: file,
+            authIndex: safe(authIndex, limit: 128, excluding: key, pattern: #"^[a-zA-Z0-9_-]+$"#)
         )
     }
 

@@ -54,8 +54,12 @@ final class GatewayProcessLog: @unchecked Sendable {
         droppingLine = false
         for secret in secrets { text = text.replacingOccurrences(of: secret, with: "[redacted]") }
         text = text.replacingOccurrences(
-            of: #"(?i)(\bBearer\s+|\b(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|secret[-_ ]?key|password)["']?\s*[:=]\s*["']?)[^\s"',;]+"#,
+            of: #"(?i)(\bBearer\s+|\b(?:(?:api|secret)[-_ ]?key|(?:access|refresh|id|device)[-_ ]?token|user[-_ ]?code|password)["']?\s*[:=]\s*["']?)[^\s"',;]+"#,
             with: "$1[redacted]", options: .regularExpression
+        )
+        text = text.replacingOccurrences(
+            of: #"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"#,
+            with: "[redacted]", options: .regularExpression
         )
         let data = Data((text + "\n").utf8)
         guard data.count <= maxBytes else { return }
