@@ -56,6 +56,20 @@ UPSTREAM_SOURCE="$(cd "$ROOT/Gateway" && "${GO:-go}" list -mod=readonly -m -f '{
 [[ -n "$UPSTREAM_SOURCE" ]] || { echo "missing gateway upstream sources for license notice" >&2; exit 1; }
 cp "$UPSTREAM_SOURCE/LICENSE" "$CONTENTS/Resources/CLIProxyAPI-LICENSE"
 
+if [[ "${CODEXSWAP_BUNDLE_OPENCODE_PROXY:-0}" == 1 ]]; then
+  if [[ ! -e "$ROOT/Vendor/opencode-proxy.local.lock" && ! -L "$ROOT/Vendor/opencode-proxy.local.lock" ]]; then
+    echo "› local OpenCode proxy bundle unavailable; continuing without it"
+  else
+    CONFIG="$ROOT/Vendor/opencode-proxy.local.json"
+    [[ -f "$CONFIG" && ! -L "$CONFIG" ]] || { echo "missing local proxy configuration" >&2; exit 1; }
+    python3 -m json.tool "$CONFIG" >/dev/null
+    "$ROOT/Scripts/sync-opencode-proxy.sh" --check
+    cp -Rp "$ROOT/Vendor/opencode-proxy" "$CONTENTS/Resources/opencode-proxy"
+    "$ROOT/Scripts/sync-opencode-proxy.sh" --check "$CONTENTS/Resources/opencode-proxy"
+    cp "$CONFIG" "$CONTENTS/Resources/opencode-proxy.json"
+  fi
+fi
+
 [[ -f "$ROOT/Assets/AppIcon.icns" ]] || {
   echo "missing app icon: $ROOT/Assets/AppIcon.icns" >&2
   exit 1

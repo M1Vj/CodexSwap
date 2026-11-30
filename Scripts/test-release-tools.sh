@@ -22,10 +22,14 @@ version="$(bash Scripts/version.sh VERSION)"
 [[ "$version" == "0.2.0" ]] || fail "expected VERSION 0.2.0, got $version"
 
 bash Scripts/test-version.sh
+python3 Scripts/check-release-privacy.py
+bash Scripts/test-opencode-proxy-blob-allowlist.sh
 
-DIST_DIR="$TMP/dist" BUILD_NUMBER=42 Scripts/build-app.sh >/dev/null || {
+bundle=0
+if [[ ! -e Vendor/opencode-proxy.local.lock ]]; then bundle=1; fi
+CODEXSWAP_BUNDLE_OPENCODE_PROXY="$bundle" DIST_DIR="$TMP/dist" BUILD_NUMBER=42 Scripts/build-app.sh >/dev/null || {
   echo "build-app.sh failed; retrying with full output:" >&2
-  DIST_DIR="$TMP/dist" BUILD_NUMBER=42 Scripts/build-app.sh
+  CODEXSWAP_BUNDLE_OPENCODE_PROXY="$bundle" DIST_DIR="$TMP/dist" BUILD_NUMBER=42 Scripts/build-app.sh
 }
 plist="$TMP/dist/CodexSwap.app/Contents/Info.plist"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "0.2.0" ]] || fail "bundle short version does not match VERSION"
@@ -37,6 +41,23 @@ for binary in CodexSwap swapd codexswap-alpha-mcp codexswap-gateway; do
 done
 cmp Gateway/UPSTREAM.lock "$TMP/dist/CodexSwap.app/Contents/Resources/UPSTREAM.lock" \
   || fail "bundle has incorrect gateway upstream lock"
+[[ ! -e "$TMP/dist/CodexSwap.app/Contents/Resources/opencode-proxy" &&
+   ! -e "$TMP/dist/CodexSwap.app/Contents/Resources/opencode-proxy.json" ]] \
+  || fail "build without local configuration included the proxy"
+
+blocked="$TMP/blocked/CodexSwap.app/Contents/Resources"
+mkdir -p "$blocked/opencode-proxy"
+gate_message="Public releases cannot contain the local OpenCode proxy bundle"
+if package_log="$(DIST_DIR="$TMP/blocked" bash Scripts/package-release.sh 2>&1)"; then
+  fail "packaged an app with local proxy resources"
+fi
+[[ "$package_log" == "$gate_message" ]] || fail "app did not reach the local proxy release gate"
+ditto -c -k --keepParent "$TMP/blocked/CodexSwap.app" "$TMP/blocked.zip"
+shasum -a 256 "$TMP/blocked.zip" > "$TMP/blocked.zip.sha256"
+if verify_log="$(bash Scripts/verify-release.sh "$TMP/blocked.zip" 2>&1)"; then
+  fail "verified an archive with local proxy resources"
+fi
+[[ "$verify_log" == "$gate_message" ]] || fail "archive did not reach the local proxy release gate"
 
 bash Scripts/verify-release.sh --mcp-smoke \
   "$TMP/dist/CodexSwap.app/Contents/MacOS/codexswap-alpha-mcp" >/dev/null \

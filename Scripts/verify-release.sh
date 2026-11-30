@@ -114,6 +114,8 @@ ditto -x -k "$ZIP" "$TMP"
 APP="$TMP/CodexSwap.app"
 PLIST="$APP/Contents/Info.plist"
 [[ -d "$APP" ]] || { echo "archive does not contain CodexSwap.app" >&2; exit 1; }
+RESOURCES="$APP/Contents/Resources"
+python3 "$ROOT/Scripts/check-release-privacy.py" --release-resources "$RESOURCES"
 
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")" == "com.codexswap.app" ]] || { echo "bundle identifier mismatch" >&2; exit 1; }
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")" == "$VERSION" ]] || { echo "bundle version mismatch" >&2; exit 1; }

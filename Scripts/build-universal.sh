@@ -4,6 +4,7 @@ set -euo pipefail
 usage() {
   echo "Usage: Scripts/build-universal.sh"
   echo "Builds arm64 and x86_64 release products, combines them, and assembles dist/CodexSwap.app."
+  echo "Set CODEXSWAP_BUNDLE_OPENCODE_PROXY=1 for local builds with a configured proxy bundle."
 }
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
