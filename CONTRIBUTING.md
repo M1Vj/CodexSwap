@@ -6,6 +6,7 @@ Contributions are welcome through GitHub issues and pull requests.
 
 - macOS 14 or newer
 - Xcode Command Line Tools with a Swift 6-compatible toolchain
+- Go as specified in [Gateway/go.mod](Gateway/go.mod) for app bundle builds
 - Git
 
 ## Development setup
@@ -24,6 +25,8 @@ Build the packaged app with:
 ./Scripts/build-app.sh
 open dist/CodexSwap.app
 ```
+
+For gateway changes, run the Go and Swift integration gates in the [upstream sync guide](docs/UPSTREAM-SYNC.md).
 
 ## Pull requests
 

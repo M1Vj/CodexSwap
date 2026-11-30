@@ -3,8 +3,8 @@ import SwiftUI
 
 @MainActor
 final class SettingsWindowController: NSWindowController, NSWindowDelegate {
-    init(viewModel: SettingsViewModel) {
-        let hostingController = NSHostingController(rootView: SettingsView(model: viewModel))
+    init(viewModel: SettingsViewModel, gateway: GatewayViewModel) {
+        let hostingController = NSHostingController(rootView: SettingsView(model: viewModel, gateway: gateway))
         let window = NSWindow(contentViewController: hostingController)
         window.title = "CodexSwap Settings"
         window.styleMask = [.titled, .closable, .resizable]

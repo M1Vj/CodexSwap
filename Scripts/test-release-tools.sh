@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/codexswap-release-tools.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 fail() {
@@ -31,28 +31,34 @@ plist="$TMP/dist/CodexSwap.app/Contents/Info.plist"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "0.2.0" ]] || fail "bundle short version does not match VERSION"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" == "42" ]] || fail "bundle build number does not match BUILD_NUMBER"
 
-for binary in CodexSwap swapd codexswap-alpha-mcp; do
+for binary in CodexSwap swapd codexswap-alpha-mcp codexswap-gateway; do
   [[ -x "$TMP/dist/CodexSwap.app/Contents/MacOS/$binary" ]] \
     || fail "bundle is missing executable product: $binary"
 done
+cmp Gateway/UPSTREAM.lock "$TMP/dist/CodexSwap.app/Contents/Resources/UPSTREAM.lock" \
+  || fail "bundle has incorrect gateway upstream lock"
 
 bash Scripts/verify-release.sh --mcp-smoke \
   "$TMP/dist/CodexSwap.app/Contents/MacOS/codexswap-alpha-mcp" >/dev/null \
   || fail "packaged Alpha MCP protocol smoke failed"
 
-for script in build-universal.sh package-release.sh notarize-release.sh verify-release.sh render-cask.sh verify-cask.sh; do
+for script in build-app.sh build-universal.sh package-release.sh notarize-release.sh verify-release.sh render-cask.sh verify-cask.sh; do
   bash "Scripts/$script" --help >/dev/null || fail "$script --help failed"
 done
 
-grep -Fq 'lipo "$PRODUCTS/$product" -verify_arch arm64 x86_64' Scripts/build-universal.sh \
-  || fail "build-universal.sh must pass the universal binary before lipo -verify_arch"
-grep -Fq 'lipo "$binary" -verify_arch arm64 x86_64' Scripts/verify-release.sh \
-  || fail "verify-release.sh must pass the universal binary before lipo -verify_arch"
-for product in CodexSwapApp swapd codexswap-alpha-mcp; do
+for arch in arm64 x86_64; do
+  grep -Fxq "  lipo \"\$PRODUCTS/\$product\" -verify_arch $arch" Scripts/build-universal.sh \
+    || fail "build-universal.sh must verify the $arch slice"
+  grep -Fxq "lipo \"\$APP/Contents/MacOS/codexswap-gateway\" -verify_arch $arch" Scripts/package-release.sh \
+    || fail "package-release.sh must verify the $arch gateway slice"
+  grep -Fxq "  lipo \"\$binary\" -verify_arch $arch" Scripts/verify-release.sh \
+    || fail "verify-release.sh must verify the $arch slice"
+done
+for product in CodexSwapApp swapd codexswap-alpha-mcp codexswap-gateway; do
   grep -Fq "$product" Scripts/build-universal.sh \
     || fail "build-universal.sh must include product: $product"
 done
-for binary in CodexSwap swapd codexswap-alpha-mcp; do
+for binary in CodexSwap swapd codexswap-alpha-mcp codexswap-gateway; do
   grep -Fq "$binary" Scripts/verify-release.sh \
     || fail "verify-release.sh must include executable: $binary"
 done

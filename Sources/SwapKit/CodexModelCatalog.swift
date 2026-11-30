@@ -158,6 +158,12 @@ public struct CodexModelCatalogService: Sendable {
         try Self.parseSlugs(try await runCatalogCommand())
     }
 
+    public func loadGatewayCatalog() async throws -> Data {
+        let catalog = try await runCatalogCommand()
+        _ = try Self.parseSlugs(catalog)
+        return catalog
+    }
+
     public static func parseSlugs(_ data: Data) throws -> Set<String> {
         let raw: RawCatalog
         do {

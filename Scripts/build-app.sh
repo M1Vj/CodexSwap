@@ -2,6 +2,13 @@
 # Builds and signs the CodexSwap menu-bar application bundle in ./dist.
 set -euo pipefail
 
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  echo "Usage: Scripts/build-app.sh"
+  echo "Builds and signs CodexSwap.app in DIST_DIR or ./dist."
+  exit 0
+fi
+[[ $# -eq 0 ]] || { echo "Usage: Scripts/build-app.sh" >&2; exit 2; }
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
@@ -25,9 +32,10 @@ if [[ -z "${BUILD_PRODUCTS_DIR:-}" ]]; then
   swift build -c release --product swapd
   swift build -c release --product codexswap-alpha-mcp
   BUILD_PRODUCTS_DIR="$ROOT/.build/release"
+  "$ROOT/Scripts/build-gateway.sh" "$BUILD_PRODUCTS_DIR/codexswap-gateway"
 fi
 
-for product in CodexSwapApp swapd codexswap-alpha-mcp; do
+for product in CodexSwapApp swapd codexswap-alpha-mcp codexswap-gateway; do
   [[ -x "$BUILD_PRODUCTS_DIR/$product" ]] || {
     echo "missing release product: $BUILD_PRODUCTS_DIR/$product" >&2
     exit 1
@@ -38,9 +46,15 @@ echo "› assembling $APP_NAME $VERSION ($BUILD_NUMBER)…"
 rm -rf "$APP"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
 cp "$BUILD_PRODUCTS_DIR/CodexSwapApp" "$CONTENTS/MacOS/$APP_NAME"
-cp "$BUILD_PRODUCTS_DIR/swapd" "$CONTENTS/MacOS/swapd"
-cp "$BUILD_PRODUCTS_DIR/codexswap-alpha-mcp" "$CONTENTS/MacOS/codexswap-alpha-mcp"
-chmod 755 "$CONTENTS/MacOS/$APP_NAME" "$CONTENTS/MacOS/swapd" "$CONTENTS/MacOS/codexswap-alpha-mcp"
+HELPERS=(swapd codexswap-alpha-mcp codexswap-gateway)
+for product in "${HELPERS[@]}"; do
+  install -m 755 "$BUILD_PRODUCTS_DIR/$product" "$CONTENTS/MacOS/$product"
+done
+chmod 755 "$CONTENTS/MacOS/$APP_NAME"
+cp "$ROOT/Gateway/UPSTREAM.lock" "$CONTENTS/Resources/UPSTREAM.lock"
+UPSTREAM_SOURCE="$(cd "$ROOT/Gateway" && "${GO:-go}" list -mod=readonly -m -f '{{.Dir}}' github.com/router-for-me/CLIProxyAPI/v8)"
+[[ -n "$UPSTREAM_SOURCE" ]] || { echo "missing gateway upstream sources for license notice" >&2; exit 1; }
+cp "$UPSTREAM_SOURCE/LICENSE" "$CONTENTS/Resources/CLIProxyAPI-LICENSE"
 
 [[ -f "$ROOT/Assets/AppIcon.icns" ]] || {
   echo "missing app icon: $ROOT/Assets/AppIcon.icns" >&2
@@ -81,11 +95,12 @@ else
   echo "› Developer ID signing with hardened runtime…"
 fi
 
-codesign "${SIGN_ARGS[@]}" "$CONTENTS/MacOS/swapd"
-codesign "${SIGN_ARGS[@]}" "$CONTENTS/MacOS/codexswap-alpha-mcp"
+for binary in "${HELPERS[@]}"; do
+  codesign "${SIGN_ARGS[@]}" "$CONTENTS/MacOS/$binary"
+done
 codesign "${SIGN_ARGS[@]}" "$CONTENTS/MacOS/$APP_NAME"
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP"
-for binary in "$APP_NAME" swapd codexswap-alpha-mcp; do
+for binary in "$APP_NAME" "${HELPERS[@]}"; do
   codesign --verify --strict "$CONTENTS/MacOS/$binary"
 done
 codesign --verify --deep --strict "$APP"

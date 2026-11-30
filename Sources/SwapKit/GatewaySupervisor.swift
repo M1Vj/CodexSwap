@@ -1,0 +1,345 @@
+import Darwin
+import Foundation
+
+public struct GatewayRuntime: Equatable, Sendable {
+    public enum Phase: String, Sendable {
+        case stopped, starting, running, crashed
+    }
+
+    public let phase: Phase
+    public let connection: GatewaySnapshot
+    public let lastError: String?
+
+    public init(_ phase: Phase = .stopped, connection: GatewaySnapshot = .init(status: .notConfigured),
+                lastError: String? = nil) {
+        self.phase = phase
+        self.connection = connection
+        self.lastError = lastError
+    }
+}
+
+struct GatewayInstance: Codable {
+    let secret: String
+    let port: Int
+
+    static func file(in directory: URL) -> URL {
+        directory.appendingPathComponent("instance.json")
+    }
+}
+
+public actor GatewaySupervisor {
+    typealias Hash = @Sendable (String, URL, URL) async throws -> String
+    typealias Probe = @Sendable (CLIProxyAPIClient) async -> GatewaySnapshot
+    static let instanceSecretEnvironmentVariable = "CODEXSWAP_GATEWAY_INSTANCE_SECRET"
+    static let managementKeyEnvironmentVariable = "CODEXSWAP_GATEWAY_MANAGEMENT_KEY"
+
+    public static var defaultDataDirectory: URL {
+        AppPaths.supportDir().appendingPathComponent("Gateway", isDirectory: true)
+    }
+
+    public nonisolated let dataDirectory: URL
+    public nonisolated let updates: AsyncStream<GatewayRuntime>
+    public private(set) var runtime = GatewayRuntime()
+    var processIdentifier: Int32? { process?.processIdentifier }
+
+    private let continuation: AsyncStream<GatewayRuntime>.Continuation
+    private let binary: URL
+    private let keys: any EmbeddedGatewayKeyStore
+    private let hash: Hash
+    private let probe: Probe
+    private let initialBackoff: Duration
+    private var lifecycle: Task<Void, Never>?
+    private var process: Process?
+
+    public init(dataDirectory: URL = GatewaySupervisor.defaultDataDirectory, binary: URL? = nil) {
+        self.init(dataDirectory: dataDirectory, binary: binary ?? Bundle.main.bundleURL
+            .appendingPathComponent("Contents/MacOS/codexswap-gateway"), keys: GatewayKeychain())
+    }
+
+    init(dataDirectory: URL, binary: URL, keys: any EmbeddedGatewayKeyStore,
+         hash: @escaping Hash = GatewaySupervisor.hashKey,
+         probe: @escaping Probe = { await $0.snapshot() },
+         initialBackoff: Duration = .seconds(1)) {
+        self.dataDirectory = dataDirectory
+        self.binary = binary
+        self.keys = keys
+        self.hash = hash
+        self.probe = probe
+        self.initialBackoff = initialBackoff
+        (updates, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+    }
+
+    public func configure(_ settings: EmbeddedGatewaySettings) {
+        guard !Task.isCancelled else { return }
+        _ = transition(settings.embeddedGatewayEnabled ? settings : nil)
+    }
+
+    public func stop() async {
+        await transition(nil).value
+    }
+
+    /// The managed inference credential for configuring local harness clients.
+    public func embeddedClientAPIKey() throws -> String {
+        if let existing = try keys.readEmbeddedClient() { return existing }
+        return try keys.saveEmbeddedClient(GatewaySecret.generate())
+    }
+
+    private func transition(_ settings: EmbeddedGatewaySettings?) -> Task<Void, Never> {
+        let previous = lifecycle
+        previous?.cancel()
+        let next = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            if let settings {
+                await supervise(settings)
+            } else {
+                publish(GatewayRuntime())
+            }
+        }
+        lifecycle = next
+        return next
+    }
+
+    public func writeModelCatalog(_ data: Data) throws {
+        try Task.checkCancellation()
+        guard data.count <= CodexModelCatalogService.maximumOutputBytes,
+              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["models"] is [Any] else { throw GatewayError.invalidResponse }
+        try Self.createPrivateDirectory(dataDirectory)
+        try Self.writePrivate(data, to: catalogFile)
+    }
+
+    private var configFile: URL { dataDirectory.appendingPathComponent("config.yaml") }
+    private var catalogFile: URL { dataDirectory.appendingPathComponent("models.json") }
+
+    private func publish(_ value: GatewayRuntime) {
+        guard runtime != value else { return }
+        runtime = value
+        continuation.yield(value)
+    }
+
+    private func supervise(_ settings: EmbeddedGatewaySettings) async {
+        guard FileManager.default.isExecutableFile(atPath: binary.path) else {
+            publish(GatewayRuntime(.crashed, lastError: "The bundled gateway executable is missing or unavailable."))
+            return
+        }
+        guard EmbeddedGatewaySettings.portRange.contains(settings.port) else {
+            publish(GatewayRuntime(.crashed, lastError: "The gateway port is invalid."))
+            return
+        }
+        publish(GatewayRuntime(.starting))
+        let key: String
+        let hashed: String
+        let clientKey: String
+        do {
+            try Self.createPrivateDirectory(dataDirectory)
+            let auth = dataDirectory.appendingPathComponent("auth", isDirectory: true)
+            try Self.createPrivateDirectory(auth)
+            if let existing = try keys.readEmbedded() {
+                key = existing
+            } else {
+                key = try GatewaySecret.generate()
+                try keys.saveEmbedded(key)
+            }
+            clientKey = try embeddedClientAPIKey()
+            hashed = try await hash(key, binary, dataDirectory)
+            try Task.checkCancellation()
+            let yaml = try Self.yaml(port: settings.port, auth: auth, hashedKey: hashed, clientKey: clientKey)
+            try Self.writePrivate(Data(yaml.utf8), to: configFile)
+        } catch is CancellationError {
+            return
+        } catch GatewayError.keychainUnavailable {
+            publish(GatewayRuntime(.crashed, lastError: GatewayError.keychainUnavailable.localizedDescription))
+            return
+        } catch {
+            publish(GatewayRuntime(.crashed, lastError: "The gateway configuration could not be prepared."))
+            return
+        }
+
+        var delay = initialBackoff
+        var lastError: String?
+        while !Task.isCancelled {
+            publish(GatewayRuntime(.starting, lastError: lastError))
+            let started = ContinuousClock.now
+            do {
+                let instance = GatewayInstance(secret: try GatewaySecret.generate(), port: settings.port)
+                let client = try CLIProxyAPIClient(
+                    configuration: settings.connection, managementKey: key, embeddedInstanceSecret: instance.secret
+                )
+                let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
+                process = child
+                lastError = await monitor(child, settings: settings, client: client, instance: instance)
+                await Self.terminate(child)
+                process = nil
+                try? FileManager.default.removeItem(at: GatewayInstance.file(in: dataDirectory))
+            } catch {
+                lastError = "The bundled gateway could not be started."
+            }
+            guard !Task.isCancelled else { return }
+            publish(GatewayRuntime(.crashed, lastError: lastError))
+            if started.duration(to: .now) >= .seconds(30) { delay = initialBackoff }
+            do { try await Task.sleep(for: delay) } catch { return }
+            delay = min(delay * 2, .seconds(30))
+        }
+    }
+
+    private func launch(_ instance: GatewayInstance, managementKey: String, secrets: [String]) throws -> Process {
+        let child = Process()
+        child.executableURL = binary
+        child.arguments = ["-config", configFile.path, "-models-catalog", catalogFile.path]
+        child.currentDirectoryURL = dataDirectory
+        var environment = Self.environment(in: dataDirectory)
+        environment[Self.instanceSecretEnvironmentVariable] = instance.secret
+        environment[Self.managementKeyEnvironmentVariable] = managementKey
+        child.environment = environment
+        child.standardInput = FileHandle.nullDevice
+        child.standardOutput = FileHandle.nullDevice
+        let pipe = Pipe()
+        let log = try GatewayProcessLog(url: dataDirectory.appendingPathComponent("stderr.log"), secrets: secrets)
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let bytes = handle.availableData
+            if bytes.isEmpty {
+                handle.readabilityHandler = nil
+                log.finish()
+            } else {
+                log.consume(bytes)
+            }
+        }
+        child.standardError = pipe
+        do {
+            try child.run()
+        } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            throw error
+        }
+        return child
+    }
+
+    private func monitor(_ child: Process, settings: EmbeddedGatewaySettings, client: CLIProxyAPIClient,
+                         instance: GatewayInstance) async -> String? {
+        let deadline = ContinuousClock.now + .seconds(12)
+        var identified = false
+        var nextProbe = ContinuousClock.now
+        var schedule = GatewayPollSchedule(interval: settings.connection.pollingInterval)
+        while child.isRunning && !Task.isCancelled {
+            if .now >= nextProbe {
+                let snapshot = await probe(client)
+                guard child.isRunning, !Task.isCancelled else { break }
+                if snapshot.status == .reachable {
+                    if !identified {
+                        do {
+                            try Self.writePrivate(try JSONEncoder().encode(instance), to: GatewayInstance.file(in: dataDirectory))
+                        } catch {
+                            return "The gateway status could not be saved."
+                        }
+                        identified = true
+                    }
+                    publish(GatewayRuntime(.running, connection: snapshot))
+                } else if identified {
+                    publish(GatewayRuntime(.running, connection: snapshot, lastError: snapshot.status.message))
+                }
+                nextProbe = .now + (identified ? schedule.nextDelay(after: snapshot.status) : .milliseconds(150))
+            }
+            if !identified && .now >= deadline { return "The gateway did not pass its startup health check." }
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return nil }
+        }
+        if Task.isCancelled { return nil }
+        return "The gateway exited (status \(child.terminationStatus))."
+    }
+
+    private static func terminate(_ child: Process) async {
+        guard child.isRunning else { return }
+        child.terminate()
+        // A cancelled supervisor still has to reap its child before a replacement can bind.
+        await Task.detached {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while child.isRunning && .now < deadline { try? await Task.sleep(for: .milliseconds(25)) }
+            if child.isRunning { _ = kill(child.processIdentifier, SIGKILL) }
+            child.waitUntilExit()
+        }.value
+    }
+
+    private static func environment(in directory: URL) -> [String: String] {
+        ["HOME": directory.path, "TMPDIR": directory.path]
+    }
+
+    private static func hashKey(_ key: String, _ binary: URL, _ directory: URL) async throws -> String {
+        let child = Process()
+        let input = Pipe()
+        let output = Pipe()
+        child.executableURL = binary
+        child.arguments = ["hash-management-key"]
+        child.currentDirectoryURL = directory
+        child.environment = environment(in: directory)
+        child.standardInput = input
+        child.standardOutput = output
+        child.standardError = FileHandle.nullDevice
+        try child.run()
+        do {
+            try input.fileHandleForWriting.write(contentsOf: Data(key.utf8))
+            try input.fileHandleForWriting.close()
+            let deadline = ContinuousClock.now + .seconds(3)
+            while child.isRunning && .now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+            guard !child.isRunning, child.terminationStatus == 0,
+                  let data = try output.fileHandleForReading.read(upToCount: 62),
+                  let result = String(data: data, encoding: .utf8) else { throw GatewayError.invalidResponse }
+            return result.trimmingCharacters(in: .newlines)
+        } catch {
+            try? input.fileHandleForWriting.close()
+            await terminate(child)
+            throw error
+        }
+    }
+
+    static func yaml(port: Int, auth: URL, hashedKey: String, clientKey: String) throws -> String {
+        guard hashedKey.range(of: #"^\$2[aby]\$[0-9]{2}\$[./a-zA-Z0-9]{53}$"#, options: .regularExpression) != nil else {
+            throw GatewayError.invalidManagementKey
+        }
+        guard GatewaySecret.decodeHex(clientKey) != nil else { throw GatewayError.keychainUnavailable }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let authPath = String(decoding: try encoder.encode(auth.path), as: UTF8.self)
+        return """
+        config-version: 8
+        server:
+          host: "127.0.0.1"
+          port: \(port)
+          commercial-mode: true
+        oauth:
+          auth-dir: \(authPath)
+          providers:
+            aistudio:
+              ws-auth: true
+        access:
+          api-keys:
+            - "\(clientKey)"
+        management:
+          allow-remote: false
+          secret-key: "\(hashedKey)"
+          disable-control-panel: true
+          disable-auto-update-panel: true
+        observability:
+          logs:
+            debug: false
+            logging-to-file: false
+            request-log: false
+          usage:
+            usage-statistics-enabled: false
+
+        """
+    }
+
+    private static func createPrivateDirectory(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        guard try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
+            throw GatewayError.settingsUnavailable
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    private static func writePrivate(_ data: Data, to url: URL) throws {
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}

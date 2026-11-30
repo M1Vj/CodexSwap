@@ -249,6 +249,8 @@ public struct AgentCLIOptions: Sendable, Equatable {
 public enum AgentCLIOperation: Sendable, Equatable {
     case help
     case status
+    case gatewayStatus
+    case gatewayAccounts
     case diagnostics
     case accountsList
     case accountsShow(String)
@@ -289,6 +291,8 @@ public struct AgentCLICommand: Sendable, Equatable {
         switch operation {
         case .help: return "agent help"
         case .status: return "agent status"
+        case .gatewayStatus: return "agent gateway status"
+        case .gatewayAccounts: return "agent gateway accounts"
         case .diagnostics: return "agent diagnostics"
         case .accountsList: return "agent accounts list"
         case .accountsShow: return "agent accounts show"
@@ -413,6 +417,14 @@ public enum AgentCLIParser {
         case "status":
             guard tail.isEmpty else { throw AgentCLIParseError.invalidArgument }
             operation = .status
+        case "gateway":
+            guard let subcommand = tail.first else { throw AgentCLIParseError.missingArgument }
+            guard tail.count == 1 else { throw AgentCLIParseError.invalidArgument }
+            switch subcommand {
+            case "status": operation = .gatewayStatus
+            case "accounts": operation = .gatewayAccounts
+            default: throw AgentCLIParseError.unknownCommand
+            }
         case "diagnostics":
             guard tail.isEmpty else { throw AgentCLIParseError.invalidArgument }
             operation = .diagnostics
@@ -766,6 +778,7 @@ public struct AgentCLI: Sendable {
     public static let helpText = """
     agent — safe machine-readable CodexSwap control
       status --json
+      gateway status|accounts --json
       accounts list|show <alias-or-ref>|import|reconcile --json
       account switch|sticky|routing|usage-limit|rank|archive|restore|remove ... [--json]
       account usage-limit show <alias-or-ref> --json
@@ -785,6 +798,8 @@ public struct AgentCLI: Sendable {
             return AgentCLIResult(envelope: .success(command: command.canonicalName), exitCode: .ok)
         case .status:
             return await status(command)
+        case .gatewayStatus, .gatewayAccounts:
+            return await GatewayAgentCLI.run(command)
         case .diagnostics:
             let log = DiagnosticsLog(url: supportDir.appendingPathComponent("diagnostics-v1.jsonl"))
             let data = try JSONDecoder().decode(AgentCLIJSONValue.self, from: log.exportData(limit: 500))

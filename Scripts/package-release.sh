@@ -34,6 +34,9 @@ fi
 
 APP="$ROOT/dist/CodexSwap.app"
 [[ -d "$APP" ]] || { echo "missing app bundle: $APP" >&2; exit 1; }
+[[ -r "$APP/Contents/Resources/UPSTREAM.lock" ]] || { echo "missing bundled gateway lock" >&2; exit 1; }
+lipo "$APP/Contents/MacOS/codexswap-gateway" -verify_arch arm64
+lipo "$APP/Contents/MacOS/codexswap-gateway" -verify_arch x86_64
 
 rm -f "$ARCHIVE" "$CHECKSUM"
 ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE"
