@@ -28,21 +28,30 @@ public enum GatewayConnection {
         settings: GatewaySettingsStore = GatewaySettingsStore(),
         includeLatestRelease: Bool = false
     ) async -> GatewaySnapshot {
+        await snapshot(settings: settings, dataDirectory: GatewaySupervisor.defaultDataDirectory,
+                       keys: GatewayKeychain(), includeLatestRelease: includeLatestRelease)
+    }
+
+    static func snapshot(
+        settings: GatewaySettingsStore, dataDirectory: URL, keys: any EmbeddedGatewayKeyStore,
+        includeLatestRelease: Bool = false
+    ) async -> GatewaySnapshot {
         do {
             guard let configuration = try settings.load(), configuration.embeddedGatewayEnabled else {
                 return GatewaySnapshot(status: .notConfigured)
             }
-            let instanceFile = GatewayInstance.file(in: GatewaySupervisor.defaultDataDirectory)
+            let instanceFile = GatewayInstance.file(in: dataDirectory)
             guard let data = try? Data(contentsOf: instanceFile),
                   let instance = try? JSONDecoder().decode(GatewayInstance.self, from: data),
                   instance.port == configuration.port else {
                 return GatewaySnapshot(status: .unreachable)
             }
-            guard let key = try GatewayKeychain().readEmbedded() else {
+            guard let key = try keys.readEmbedded() else {
                 return GatewaySnapshot(status: .managementKeyMissing)
             }
-            let client = try CLIProxyAPIClient(configuration: configuration.connection, managementKey: key)
-            guard await client.identifiesEmbeddedInstance(instance.id) else { return GatewaySnapshot(status: .unreachable) }
+            let client = try CLIProxyAPIClient(
+                configuration: configuration.connection, managementKey: key, embeddedInstanceSecret: instance.secret
+            )
             return await client.snapshot(includeLatestRelease: includeLatestRelease)
         } catch GatewayError.keychainUnavailable {
             return GatewaySnapshot(status: .keychainUnavailable)

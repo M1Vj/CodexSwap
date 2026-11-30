@@ -19,7 +19,7 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertEqual(migrated.connection.endpoint, "http://127.0.0.1:58433")
     }
 
-    func testGeneratedConfigUsesPrivatePathsAndOnlyAHashedKey() async throws {
+    func testGeneratedConfigUsesPrivatePathsAndSeparateClientKeyAndManagementHash() async throws {
         let directory = try temporaryDirectory().appendingPathComponent("synthetic auth # group")
         let keys = TestGatewayKeys()
         let supervisor = try fixtureSupervisor(directory, keys: keys)
@@ -31,17 +31,22 @@ final class GatewaySupervisorTests: XCTestCase {
         let config = directory.appendingPathComponent("config.yaml")
         let contents = try String(contentsOf: config, encoding: .utf8)
         let generated = try XCTUnwrap(keys.readEmbedded())
+        let clientKey = try await supervisor.embeddedClientAPIKey()
         XCTAssertEqual(generated.utf8.count, 64)
         XCTAssertTrue(generated.allSatisfy(\.isHexDigit))
+        XCTAssertTrue(GatewaySecret.decodeHex(clientKey) != nil && clientKey != generated)
         XCTAssertTrue(contents.contains(#"host: "127.0.0.1""#))
         XCTAssertTrue(contents.contains("port: \(settings.port)"))
         XCTAssertTrue(contents.contains("allow-remote: false"))
         XCTAssertTrue(contents.contains("request-log: false"))
         XCTAssertTrue(contents.contains("usage-statistics-enabled: false"))
         XCTAssertTrue(contents.contains("secret-key: \"\(Self.fakeHash)\""))
+        XCTAssertTrue(contents.contains("access:\n  api-keys:\n    - \"\(clientKey)\""))
+        XCTAssertTrue(contents.contains("ws-auth: true"))
         XCTAssertTrue(contents.contains(directory.appendingPathComponent("auth").path))
         XCTAssertEqual(try permissions(config), 0o600)
         XCTAssertEqual(try permissions(directory.appendingPathComponent("auth")), 0o700)
+        XCTAssertEqual(try permissions(GatewayInstance.file(in: directory)), 0o600)
         for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) {
             if try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true {
                 XCTAssertFalse(try Data(contentsOf: file).range(of: Data(generated.utf8)) != nil)
@@ -58,6 +63,9 @@ final class GatewaySupervisorTests: XCTestCase {
         await supervisor.configure(settings)
         try await eventually { await supervisor.runtime.phase == .running }
         let first = await supervisor.processIdentifier
+        let instanceFile = GatewayInstance.file(in: directory)
+        let firstInstance = try JSONDecoder().decode(GatewayInstance.self, from: Data(contentsOf: instanceFile))
+        let initialKey = try await supervisor.embeddedClientAPIKey()
         let pid = try XCTUnwrap(first)
         XCTAssertEqual(kill(pid, SIGKILL), 0)
         try await eventually { await supervisor.runtime.phase == .crashed }
@@ -69,8 +77,11 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertNil(waiting, "A crashed process must back off before relaunching")
         try await eventually { await supervisor.runtime.phase == .running }
         let relaunched = await supervisor.processIdentifier
+        let secondInstance = try JSONDecoder().decode(GatewayInstance.self, from: Data(contentsOf: instanceFile))
         XCTAssertNotEqual(relaunched, first)
+        XCTAssertTrue(firstInstance.secret != secondInstance.secret)
         XCTAssertEqual(keys.writes, 1)
+        XCTAssertEqual(keys.clientWrites, 1)
 
         await supervisor.stop()
         let stopped = await supervisor.runtime
@@ -81,6 +92,9 @@ final class GatewaySupervisorTests: XCTestCase {
         await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: try freePort()))
         try await eventually { await supervisor.runtime.phase == .running }
         XCTAssertEqual(keys.writes, 1)
+        XCTAssertEqual(keys.clientWrites, 1)
+        let newKey = try await supervisor.embeddedClientAPIKey()
+        XCTAssertTrue(initialKey == newKey)
         await supervisor.stop()
     }
 
@@ -100,6 +114,50 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertTrue(later.lastError?.contains("executable is missing") == true)
         XCTAssertNil(pid)
         XCTAssertEqual(keys.writes, 0)
+        XCTAssertEqual(keys.clientWrites, 0)
+    }
+
+    func testOnlyServerChildReceivesLaunchSecretsAndStderrRedactsThem() async throws {
+        let directory = try temporaryDirectory()
+        let fixture = directory.appendingPathComponent("fixture")
+        let keys = TestGatewayKeys()
+        let script = """
+        #!/bin/sh
+        if [ "$1" = hash-management-key ]; then
+            [ "${CODEXSWAP_GATEWAY_INSTANCE_SECRET+x}" != x ] || exit 1
+            [ "${CODEXSWAP_GATEWAY_MANAGEMENT_KEY+x}" != x ] || exit 1
+            /bin/cat >/dev/null
+            printf '%s\\n' '\(Self.fakeHash)'
+            exit 0
+        fi
+        [ -n "$CODEXSWAP_GATEWAY_INSTANCE_SECRET" ] || exit 2
+        [ -n "$CODEXSWAP_GATEWAY_MANAGEMENT_KEY" ] || exit 2
+        printf 'launch %s\\n' "$CODEXSWAP_GATEWAY_INSTANCE_SECRET" >&2
+        printf 'management %s\\n' "$CODEXSWAP_GATEWAY_MANAGEMENT_KEY" >&2
+        unset CODEXSWAP_GATEWAY_INSTANCE_SECRET CODEXSWAP_GATEWAY_MANAGEMENT_KEY
+        exec /bin/sleep 60
+        """
+        try Data(script.utf8).write(to: fixture)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
+        let supervisor = GatewaySupervisor(
+            dataDirectory: directory, binary: fixture, keys: keys,
+            probe: { _ in .init(status: .reachable) }
+        )
+        addTeardownBlock { await supervisor.stop() }
+        await supervisor.configure(.init(embeddedGatewayEnabled: true, port: try freePort()))
+        try await eventually { await supervisor.runtime.phase == .running }
+        let instance = try JSONDecoder().decode(GatewayInstance.self, from: Data(contentsOf: GatewayInstance.file(in: directory)))
+        let key = try XCTUnwrap(keys.readEmbedded())
+        let log = directory.appendingPathComponent("stderr.log")
+        try await eventually {
+            guard let text = try? String(contentsOf: log, encoding: .utf8) else { return false }
+            return text.contains("launch [redacted]") && text.contains("management [redacted]")
+        }
+        let text = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertFalse(text.contains(instance.secret))
+        XCTAssertFalse(text.contains(key))
+        let runtime = await supervisor.runtime
+        XCTAssertNil(runtime.lastError)
     }
 
     func testStderrRedactsSplitSecretsAndStaysCapped() throws {
@@ -146,29 +204,89 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertEqual(runtime.connection.accounts, [])
         let version = try XCTUnwrap(runtime.connection.version)
         let key = try XCTUnwrap(keys.readEmbedded())
+        let clientKey = try await supervisor.embeddedClientAPIKey()
         let config = try String(contentsOf: directory.appendingPathComponent("config.yaml"), encoding: .utf8)
         XCTAssertFalse(config.contains(key))
         XCTAssertTrue(config.contains("secret-key: \"$2"))
+        XCTAssertTrue(config.contains("access:\n  api-keys:\n    - \"\(clientKey)\""))
         let pid = await supervisor.processIdentifier
 
-        let curl = Process()
-        let response = Pipe()
-        curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        curl.arguments = ["--noproxy", "*", "--silent", "--show-error", "--fail", "--max-time", "3",
-                          settings.connection.endpoint + "/backend-api/codex/models"]
-        curl.environment = ["HOME": directory.path]
-        curl.standardOutput = response
-        try curl.run()
-        let body = response.fileHandleForReading.readDataToEndOfFile()
-        curl.waitUntilExit()
-        XCTAssertEqual(curl.terminationStatus, 0)
+        let store = GatewaySettingsStore(url: directory.appendingPathComponent("settings.json"))
+        try store.save(settings)
+        let monitored = await GatewayConnection.snapshot(settings: store, dataDirectory: directory, keys: keys)
+        XCTAssertEqual(monitored.status, .reachable)
+        let inference = try XCTUnwrap(URL(string: settings.connection.endpoint + "/v1/models"))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = ["HTTPEnable": 0, "SOCKSEnable": 0, "ProxyAutoConfigEnable": 0,
+                                                   "ProxyAutoDiscoveryEnable": 0]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+
+        let credentialsRoute = "/v8/management/credentials"
+        let credentials = settings.connection.endpoint + credentialsRoute
+        let rawRejected = try runCurl(directory: directory, arguments: [
+            "--header", "@-", "--output", "/dev/null", "--write-out", "%{http_code}", credentials,
+        ], input: Data("Authorization: Bearer \(key)\n".utf8))
+        XCTAssertEqual(String(decoding: rawRejected, as: UTF8.self), "401")
+
+        let health = try XCTUnwrap(URL(string: settings.connection.endpoint + "/healthz?nonce=" + GatewaySecret.generate()))
+        let (_, healthResponse) = try await session.data(from: health)
+        let healthHTTP = try XCTUnwrap(healthResponse as? HTTPURLResponse)
+        XCTAssertEqual(healthHTTP.statusCode, 200)
+        let challenge = try XCTUnwrap(healthHTTP.value(forHTTPHeaderField: "X-CodexSwap-Challenge"))
+        let signature = CLIProxyAPIClient.managementSignature(key: key, challenge: challenge, method: "GET",
+                                                             target: credentialsRoute, body: Data())
+        var signedRequest = URLRequest(url: try XCTUnwrap(URL(string: credentials)))
+        signedRequest.setValue(challenge, forHTTPHeaderField: "X-CodexSwap-Challenge")
+        signedRequest.setValue(signature, forHTTPHeaderField: "X-CodexSwap-Signature")
+        let (_, firstSigned) = try await session.data(for: signedRequest)
+        XCTAssertEqual((firstSigned as? HTTPURLResponse)?.statusCode, 200)
+        let (_, replayed) = try await session.data(for: signedRequest)
+        XCTAssertEqual((replayed as? HTTPURLResponse)?.statusCode, 401)
+
+        let (_, deniedInference) = try await session.data(from: inference)
+        XCTAssertEqual((deniedInference as? HTTPURLResponse)?.statusCode, 401)
+        var inferenceRequest = URLRequest(url: inference)
+        inferenceRequest.setValue("Bearer \(clientKey)", forHTTPHeaderField: "Authorization")
+        let (_, allowedInference) = try await session.data(for: inferenceRequest)
+        XCTAssertEqual((allowedInference as? HTTPURLResponse)?.statusCode, 200)
+
+        let catalogURL = settings.connection.endpoint + "/backend-api/codex/models"
+        let body = try runCurl(directory: directory, arguments: ["--fail", catalogURL])
         XCTAssertEqual(body, syntheticCatalog)
+        let rejected = try runCurl(directory: directory, arguments: [
+            "--header", "Host: foreign.invalid:\(port)", "--output", "/dev/null", "--write-out", "%{http_code}", catalogURL,
+        ])
+        XCTAssertEqual(String(decoding: rejected, as: UTF8.self), "421")
+        session.invalidateAndCancel()
         await supervisor.stop()
         XCTAssertEqual(kill(try XCTUnwrap(pid), 0), -1)
-        let unauthenticated = try CLIProxyAPIClient(configuration: settings.connection, managementKey: key)
-        let afterStop = await unauthenticated.identifiesEmbeddedInstance(UUID())
-        XCTAssertFalse(afterStop)
-        print("Gateway integration: 127.0.0.1:\(port), CLIProxyAPI \(version), 0 credentials, catalog matched, child reaped")
+        _ = try runCurl(directory: directory, arguments: ["--output", "/dev/null", catalogURL], expectedExit: 7)
+        let afterStop = await GatewayConnection.snapshot(settings: store, dataDirectory: directory, keys: keys)
+        XCTAssertEqual(afterStop.status, .unreachable)
+        print("Gateway integration: 127.0.0.1:\(port), CLIProxyAPI \(version), signed credentials 200, "
+              + "raw key 401, replay 401, inference 401/200, catalog matched, foreign Host 421, child reaped, port closed")
+    }
+
+    private func runCurl(directory: URL, arguments: [String], expectedExit: Int32 = 0, input: Data? = nil) throws -> Data {
+        let curl = Process()
+        let response = Pipe()
+        let stdin = Pipe()
+        curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        curl.arguments = ["--disable", "--noproxy", "*", "--silent", "--show-error", "--max-time", "3"] + arguments
+        curl.environment = ["HOME": directory.path]
+        curl.standardInput = input == nil ? FileHandle.nullDevice : stdin
+        curl.standardOutput = response
+        if expectedExit != 0 { curl.standardError = FileHandle.nullDevice }
+        try curl.run()
+        if let input {
+            defer { try? stdin.fileHandleForWriting.close() }
+            try stdin.fileHandleForWriting.write(contentsOf: input)
+        }
+        let body = response.fileHandleForReading.readDataToEndOfFile()
+        curl.waitUntilExit()
+        guard curl.terminationStatus == expectedExit else { throw TestError.unexpectedCurlExit(curl.terminationStatus) }
+        return body
     }
 
     func testGivenIsolatedBuiltGatewayWhenManagingAccountsThenOAuthCancelsAndFileControlsRoundTrip() async throws {
@@ -201,6 +319,24 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertEqual(cancelledStatus, "error")
         try await eventually { self.canBindLoopback(port: 1455) }
         print("Gateway G2 integration: Codex HTTPS URL and state validated, pending session cancelled, callback port closed")
+
+        let callbackSession = try await management.startOAuth(codex)
+        var callbackURL = try XCTUnwrap(URLComponents(string: "http://localhost:1455/auth/callback"))
+        callbackURL.queryItems = [
+            .init(name: "state", value: callbackSession.state), .init(name: "error", value: "access_denied"),
+        ]
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = ["HTTPEnable": 0, "SOCKSEnable": 0, "ProxyAutoConfigEnable": 0,
+                                                   "ProxyAutoDiscoveryEnable": 0]
+        let callbackClient = URLSession(configuration: configuration)
+        defer { callbackClient.invalidateAndCancel() }
+        let (_, callbackResponse) = try await callbackClient.data(
+            for: URLRequest(url: try XCTUnwrap(callbackURL.url), timeoutInterval: 3)
+        )
+        XCTAssertEqual((callbackResponse as? HTTPURLResponse)?.statusCode, 200)
+        try await eventually { self.canBindLoopback(port: 1455) }
+        try await eventually { (try? await management.status(callbackSession)) == "error" }
+        print("Gateway G2 integration: synthetic browser callback accepted by the SDK, callback port closed")
 
         let email = "synthetic-gateway@example.test"
         let authFile = directory.appendingPathComponent("auth/synthetic+gateway.json")
@@ -246,7 +382,7 @@ final class GatewaySupervisorTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
         return GatewaySupervisor(dataDirectory: directory, binary: fixture, keys: keys,
                                  hash: { _, _, _ in Self.fakeHash },
-                                 probe: { _, _ in GatewaySnapshot(status: .reachable, version: "v8.1.8") },
+                                 probe: { _ in GatewaySnapshot(status: .reachable, version: "v8.1.8") },
                                  initialBackoff: backoff)
     }
 
@@ -317,20 +453,36 @@ final class GatewaySupervisorTests: XCTestCase {
         }
     }
 
-    private enum TestError: Error { case timedOut }
+    private enum TestError: Error {
+        case timedOut
+        case unexpectedCurlExit(Int32)
+    }
 }
 
 private final class TestGatewayKeys: EmbeddedGatewayKeyStore, @unchecked Sendable {
     private let lock = NSLock()
     private var key: String?
+    private var clientKey: String?
     private var saveCount = 0
+    private var clientSaveCount = 0
 
     var writes: Int { lock.withLock { saveCount } }
+    var clientWrites: Int { lock.withLock { clientSaveCount } }
     func readEmbedded() -> String? { lock.withLock { key } }
     func saveEmbedded(_ key: String) {
         lock.withLock {
             self.key = key
             saveCount += 1
+        }
+    }
+
+    func readEmbeddedClient() -> String? { lock.withLock { clientKey } }
+    func saveEmbeddedClient(_ key: String) -> String {
+        lock.withLock {
+            if let clientKey { return clientKey }
+            clientKey = key
+            clientSaveCount += 1
+            return key
         }
     }
 }

@@ -4,11 +4,21 @@ CodexSwap bundles and supervises `codexswap-gateway`, a Go executable built agai
 
 The Gateway pane shows the port, process state, last error, the bundled upstream version, and the version reported by the running engine. Use **Restart** to replace the process or **Reveal in Finder** to open its data directory at `~/Library/Application Support/CodexSwap/Gateway`.
 
-The management key is a random 32-byte value stored as hex in Keychain. CodexSwap writes its bcrypt hash to the private gateway configuration. Credentials live under the gateway's own `auth` directory. The supervisor discards SDK stdout, where provider errors can include raw response bodies. Request logs and usage statistics are disabled. The wrapper keeps a capped, redacted `stderr.log`.
-
 The **Providers** menu and `swapd agent gateway status|accounts --json` read the supervised instance using the management API. The credential view projects selected account metadata.
 
 CLIProxyAPI provides the standard routes on the SDK listener. CodexSwap adds `GET /backend-api/codex/models` on that listener. The app copies the local Codex catalog to `models.json` when the preview starts or restarts. The route returns a JSON 404 while the file is absent.
+
+## Security
+
+CodexSwap keeps separate random 32-byte client and management keys in Keychain. The owner-only `config.yaml` contains the client key in `access.api-keys` and the management key's bcrypt hash. The SDK requires client authentication for inference, including Codex Responses WebSockets. Local harness setup can read the client key through `GatewaySupervisor.embeddedClientAPIKey()`. Credentials live under the gateway's own `auth` directory. Request logs and usage statistics are disabled. The supervisor discards SDK stdout and keeps a capped, redacted `stderr.log`.
+
+All HTTP routes on the main listener require a loopback Host header for the configured port. The model catalog requires only that Host check. The wrapper's short-lived OAuth listeners forward matching callbacks to the SDK router with Host `127.0.0.1:<gateway port>`. The exact upstream OAuth callback routes retain their pending-state checks.
+
+Before each embedded management request, CodexSwap sends a fresh random nonce to `GET /healthz` and verifies the gateway's HMAC-SHA256 proof. The response also supplies a random single-use challenge. CodexSwap signs the challenge, HTTP method, raw path and query, and SHA-256 digest of the request body with the management key. The gateway consumes each challenge atomically, expires it after 60 seconds, and retains up to 256 outstanding challenges. It buffers signed request bodies up to 4 MiB.
+
+The raw management key travels to the bundled child through its launch environment. The child clears the key and per-launch proof secret from its environment at startup. For signed requests, the gateway removes inbound credential headers and supplies the raw key to the SDK's bcrypt check inside the same process. The loopback management requests carry only the challenge and signature as credentials.
+
+The supervisor publishes the proof secret in owner-only `instance.json` after the first verified snapshot so `swapd` can verify the same instance. The protocol assumes the bundled executable, the owner-only `0700` data directory, and Keychain can be trusted. Same-user processes that can read the data directory or Keychain or inspect either process are outside this threat model. On loopback HTTP, an intermediary can see management payloads and responses or relay the exact signed request before its first use.
 
 ## G2 account management
 
@@ -16,7 +26,7 @@ Open **Providers → Add Account** to begin sign-in. Codex, Claude, Antigravity,
 
 CodexSwap starts OAuth with `POST /v8/management/oauth/auth-url` and polls `GET /v8/management/oauth/status?state=…`. The window stays open until sign-in completes, fails, times out, or is cancelled. Cancel sends `DELETE /v8/management/oauth/session?state=…`. Codex, Claude, and Antigravity callbacks use short-lived IPv4 and IPv6 loopback listeners on their registered ports (1455, 54545, and 51121). A busy callback port prevents sign-in. Devin receives its callback on the main embedded listener. CLIProxyAPI v8.1.8 implements Codex device sign-in in its SDK and command-line entrypoint. Its v8 management start route exposes the browser flow. [Pinned v8 API](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/docs/management-api-v8.md#oauth) · [Codex SDK device login](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/sdk/auth/codex_device.go)
 
-Open a file-backed account submenu to enable, disable, refresh, or remove it. Removal asks for confirmation with the provider and the email when available. These actions use the supervisor’s embedded management key and running-instance identity. Refresh acts on one credential and can contact its provider. The Providers list refreshes after an account action or a sign-in attempt.
+Open a file-backed account submenu to enable, disable, refresh, or remove it. Removal asks for confirmation with the provider and the email when available. These actions use the signed management protocol for the running instance. Refresh acts on one credential and can contact its provider. The Providers list refreshes after an account action or a sign-in attempt.
 
 ### Import and credential ownership
 

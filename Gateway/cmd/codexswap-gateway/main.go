@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,8 +14,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api"
@@ -25,8 +29,10 @@ import (
 )
 
 const (
-	modelsRoute  = "/backend-api/codex/models"
-	catalogLimit = 32 << 20
+	modelsRoute       = "/backend-api/codex/models"
+	catalogLimit      = 32 << 20
+	instanceSecretEnv = "CODEXSWAP_GATEWAY_INSTANCE_SECRET"
+	proofHeader       = "X-CodexSwap-Gateway-Proof"
 )
 
 func main() {
@@ -69,6 +75,16 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 }
 
 func serve(ctx context.Context, configPath, catalogPath string) error {
+	secret := decodeSecret(os.Getenv(instanceSecretEnv))
+	key := os.Getenv(managementKeyEnv)
+	secretErr := os.Unsetenv(instanceSecretEnv)
+	keyErr := os.Unsetenv(managementKeyEnv)
+	if secretErr != nil || secret == nil {
+		return errors.New("gateway instance secret is unavailable")
+	}
+	if keyErr != nil || decodeSecret(key) == nil {
+		return errors.New("gateway management key is unavailable")
+	}
 	// The upstream environment password overrides the configured local-only policy.
 	if err := os.Unsetenv("MANAGEMENT_PASSWORD"); err != nil {
 		return errors.New("could not clear the inherited management password")
@@ -86,25 +102,22 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 		cfg.Home.Enabled || !filepath.IsAbs(cfg.AuthDir) {
 		return errors.New("gateway configuration requires a loopback listener and a local auth directory")
 	}
-	instance := os.Getenv("CODEXSWAP_GATEWAY_INSTANCE")
-	callbacks := newOAuthCallbacks(ctx)
+	if len(cfg.APIKeys) != 1 || decodeSecret(cfg.APIKeys[0]) == nil || !cfg.WebsocketAuth {
+		return errors.New("gateway configuration requires client API key authentication")
+	}
+	challenges := newManagementChallenges(time.Now)
+	callbacks := newOAuthCallbacks(ctx, cfg.Port, key, challenges)
 	service, err := cliproxy.NewBuilder().
 		WithConfig(cfg).
 		WithConfigPath(configPath).
 		WithServerOptions(
-			api.WithMiddleware(func(c *gin.Context) {
-				const instanceHeader = "X-CodexSwap-Gateway-Instance"
-				if strings.HasPrefix(c.Request.URL.Path, "/v8/management/") {
-					if expected := c.GetHeader(instanceHeader); expected != "" && expected != instance {
-						c.AbortWithStatus(http.StatusConflict)
-						return
-					}
-				}
-				if instance != "" && c.Request.Method == http.MethodGet && c.Request.URL.Path == "/healthz" {
-					c.Header(instanceHeader, instance)
-				}
+			api.WithEngineConfigurator(func(router *gin.Engine) {
+				// Gin's automatic redirects bypass middleware.
+				router.RedirectTrailingSlash = false
+				router.RedirectFixedPath = false
+				router.Use(allowLoopbackHost(cfg.Port), healthProof(secret, challenges),
+					signedManagement(key, challenges), callbacks.middleware())
 			}),
-			api.WithMiddleware(callbacks.middleware(instance)),
 			api.WithRouterConfigurator(func(router *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
 				callbacks.router = router
 				router.GET(modelsRoute, modelsHandler(catalogPath))
@@ -115,6 +128,58 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 		return errors.New("could not configure the gateway service")
 	}
 	return service.Run(ctx)
+}
+
+func decodeSecret(value string) []byte {
+	if len(value) != sha256.Size*2 {
+		return nil
+	}
+	decoded, err := hex.DecodeString(value)
+	if err != nil {
+		return nil
+	}
+	return decoded
+}
+
+func allowLoopbackHost(port int) gin.HandlerFunc {
+	suffix := ":" + strconv.Itoa(port)
+	return func(c *gin.Context) {
+		host := strings.ToLower(c.Request.Host)
+		if port == 80 {
+			switch host {
+			case "127.0.0.1", "localhost", "[::1]":
+				return
+			}
+		}
+		switch host {
+		case "127.0.0.1" + suffix, "localhost" + suffix, "[::1]" + suffix:
+			return
+		default:
+			c.AbortWithStatusJSON(http.StatusMisdirectedRequest, gin.H{"error": "invalid gateway host"})
+		}
+	}
+}
+
+func healthProof(secret []byte, challenges *managementChallenges) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Method != http.MethodGet || c.Request.URL.Path != "/healthz" {
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		nonce := c.Query("nonce")
+		if len(secret) != sha256.Size || decodeSecret(nonce) == nil {
+			return
+		}
+		challenge, err := challenges.issue()
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "gateway challenge unavailable"})
+			return
+		}
+		mac := hmac.New(sha256.New, secret)
+		_, _ = io.WriteString(mac, nonce)
+		c.Header(proofHeader, hex.EncodeToString(mac.Sum(nil)))
+		c.Header(challengeHeader, challenge)
+	}
 }
 
 func modelsHandler(path string) gin.HandlerFunc {

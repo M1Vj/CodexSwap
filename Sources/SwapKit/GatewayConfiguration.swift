@@ -122,9 +122,43 @@ public struct GatewaySettingsStore: Sendable {
 protocol EmbeddedGatewayKeyStore: Sendable {
     func readEmbedded() throws -> String?
     func saveEmbedded(_ key: String) throws
+    func readEmbeddedClient() throws -> String?
+    func saveEmbeddedClient(_ key: String) throws -> String
+}
+
+enum GatewaySecret {
+    static func generate() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw GatewayError.keychainUnavailable
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func decodeHex(_ value: String) -> [UInt8]? {
+        let hex = Array(value.utf8)
+        guard hex.count == 64 else { return nil }
+        var bytes: [UInt8] = []
+        for index in stride(from: 0, to: hex.count, by: 2) {
+            guard let high = nibble(hex[index]), let low = nibble(hex[index + 1]) else { return nil }
+            bytes.append(high << 4 | low)
+        }
+        return bytes
+    }
+
+    private static func nibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 48...57: byte - 48
+        case 65...70: byte - 55
+        case 97...102: byte - 87
+        default: nil
+        }
+    }
 }
 
 public struct GatewayKeychain: Sendable, EmbeddedGatewayKeyStore {
+    private static let embeddedClientAccount = "embedded-gateway-client"
+
     public init() {}
 
     private func query(account: String) -> [String: Any] {
@@ -141,6 +175,22 @@ public struct GatewayKeychain: Sendable, EmbeddedGatewayKeyStore {
 
     func readEmbedded() throws -> String? {
         try read(account: "embedded-gateway")
+    }
+
+    func readEmbeddedClient() throws -> String? {
+        guard let key = try read(account: Self.embeddedClientAccount) else { return nil }
+        guard GatewaySecret.decodeHex(key) != nil else { throw GatewayError.keychainUnavailable }
+        return key
+    }
+
+    func saveEmbeddedClient(_ key: String) throws -> String {
+        guard GatewaySecret.decodeHex(key) != nil else { throw GatewayError.keychainUnavailable }
+        var item = query(account: Self.embeddedClientAccount)
+        item[kSecValueData as String] = Data(key.utf8)
+        let status = SecItemAdd(item as CFDictionary, nil)
+        if status == errSecSuccess { return key }
+        if status == errSecDuplicateItem, let existing = try readEmbeddedClient() { return existing }
+        throw GatewayError.keychainUnavailable
     }
 
     private func read(account: String) throws -> String? {

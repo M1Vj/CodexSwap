@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,21 +35,25 @@ var callbackLocations = map[string]callbackLocation{
 }
 
 type oauthCallbacks struct {
-	ctx    context.Context
-	router http.Handler
-	mu     sync.Mutex
-	active map[string]context.CancelFunc
+	ctx           context.Context
+	gatewayHost   string
+	managementKey string
+	challenges    *managementChallenges
+	router        http.Handler
+	mu            sync.Mutex
+	active        map[string]context.CancelFunc
 }
 
-func newOAuthCallbacks(ctx context.Context) *oauthCallbacks {
-	return &oauthCallbacks{ctx: ctx, active: make(map[string]context.CancelFunc)}
+func newOAuthCallbacks(ctx context.Context, port int, key string, challenges *managementChallenges) *oauthCallbacks {
+	return &oauthCallbacks{
+		ctx: ctx, gatewayHost: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+		managementKey: key, challenges: challenges, active: make(map[string]context.CancelFunc),
+	}
 }
 
-func (b *oauthCallbacks) middleware(instance string) gin.HandlerFunc {
+// Management routes reach this middleware after their signature is verified.
+func (b *oauthCallbacks) middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if instance == "" || c.GetHeader("X-CodexSwap-Gateway-Instance") != instance {
-			return
-		}
 		r := c.Request
 		if r.Method == http.MethodDelete && r.URL.Path == oauthSession {
 			c.Next()
@@ -99,11 +105,7 @@ func (b *oauthCallbacks) middleware(instance string) gin.HandlerFunc {
 				return
 			}
 			if !location.matches(response.URL) || !b.listen(location, response.State) {
-				cleanup := httptest.NewRequest(http.MethodDelete,
-					oauthSession+"?"+url.Values{"state": {response.State}}.Encode(), nil)
-				cleanup.RemoteAddr = "127.0.0.1:0"
-				cleanup.Header.Set("Authorization", r.Header.Get("Authorization"))
-				b.router.ServeHTTP(httptest.NewRecorder(), cleanup)
+				b.cancelUpstream(response.State)
 				c.AbortWithStatus(http.StatusConflict)
 				return
 			}
@@ -111,6 +113,25 @@ func (b *oauthCallbacks) middleware(instance string) gin.HandlerFunc {
 		c.Status(buffer.status)
 		_, _ = c.Writer.Write(buffer.body.Bytes())
 	}
+}
+
+func (b *oauthCallbacks) cancelUpstream(state string) {
+	challenge, err := b.challenges.issue()
+	if err != nil {
+		return
+	}
+	target := oauthSession + "?" + url.Values{"state": {state}}.Encode()
+	request := b.gatewayRequest(http.MethodDelete, target)
+	request.Header.Set(challengeHeader, challenge)
+	request.Header.Set(signatureHeader, hex.EncodeToString(managementMAC(b.managementKey, challenge, request.Method, target, nil)))
+	b.router.ServeHTTP(httptest.NewRecorder(), request)
+}
+
+func (b *oauthCallbacks) gatewayRequest(method, target string) *http.Request {
+	request := httptest.NewRequest(method, target, nil)
+	request.Host = b.gatewayHost
+	request.RemoteAddr = "127.0.0.1:0"
+	return request
 }
 
 type bufferedOAuthResponse struct {
@@ -200,8 +221,7 @@ func (b *oauthCallbacks) callback(w http.ResponseWriter, r *http.Request, locati
 	}
 	payload := url.Values{"state": {state}, "code": {query.Get("code")}, "error": {query.Get("error")}}
 	response := httptest.NewRecorder()
-	callback := httptest.NewRequest(http.MethodGet, oauthReturn+"?"+payload.Encode(), nil)
-	callback.RemoteAddr = "127.0.0.1:0"
+	callback := b.gatewayRequest(http.MethodGet, oauthReturn+"?"+payload.Encode())
 	b.router.ServeHTTP(response, callback)
 	if response.Code != http.StatusOK {
 		http.Error(w, "The gateway could not accept this callback.", http.StatusBadRequest)

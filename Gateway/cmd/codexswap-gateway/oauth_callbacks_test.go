@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -33,17 +35,22 @@ func TestGivenPinnedBrowserRedirectWhenCheckingLocationThenOnlyExactLoopbackMatc
 }
 
 func TestGivenCallbackListenerWhenStateOrHostDiffersThenSDKReceivesOnlyMatchingCallback(t *testing.T) {
-	callbacks := newOAuthCallbacks(context.Background())
+	const gatewayPort = 58433
+	callbacks := newOAuthCallbacks(context.Background(), gatewayPort, "", nil)
 	location := callbackLocations["codex"]
 	calls := 0
-	callbacks.router = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	router := gin.New()
+	router.Use(allowLoopbackHost(gatewayPort), signedManagement("", nil))
+	router.GET(oauthReturn, func(c *gin.Context) {
+		r := c.Request
 		calls++
-		if r.URL.Path != oauthReturn || r.URL.Query().Get("state") != "synthetic-state" ||
+		if r.Host != "127.0.0.1:58433" || r.URL.Query().Get("state") != "synthetic-state" ||
 			r.URL.Query().Get("code") != "synthetic-code" || r.URL.Query().Has("provider") {
 			t.Error("callback forwarding changed the expected request")
 		}
-		w.WriteHeader(http.StatusOK)
+		c.Status(http.StatusOK)
 	})
+	callbacks.router = router
 	for _, test := range []struct {
 		host, state string
 		want        int
@@ -69,19 +76,48 @@ func TestGivenCallbackListenerWhenStateOrHostDiffersThenSDKReceivesOnlyMatchingC
 
 func TestGivenWebUIOverrideWhenStartingBrowserFlowThenWildcardListenerIsRejected(t *testing.T) {
 	router := gin.New()
-	callbacks := newOAuthCallbacks(context.Background())
-	router.Use(callbacks.middleware("test-instance"))
+	callbacks := newOAuthCallbacks(context.Background(), 58433, "", nil)
+	router.Use(callbacks.middleware())
 	router.POST(oauthStart, func(*gin.Context) { t.Error("wildcard option reached SDK handler") })
 	for _, test := range []struct{ suffix, body string }{
 		{"", `{"provider":"codex","is_webui":true}`},
 		{"?is_webui=1", `{"provider":"codex","is_webui":false}`},
 	} {
 		request := httptest.NewRequest(http.MethodPost, oauthStart+test.suffix, strings.NewReader(test.body))
-		request.Header.Set("X-CodexSwap-Gateway-Instance", "test-instance")
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, request)
 		if response.Code != http.StatusBadRequest {
 			t.Errorf("status = %d, want 400", response.Code)
 		}
+	}
+}
+
+func TestGivenInvalidBrowserRedirectWhenStartingOAuthThenSessionCleanupIsSigned(t *testing.T) {
+	const gatewayPort = 58433
+	const state = "synthetic-state"
+	const body = `{"provider":"codex","is_webui":false}`
+	key := strings.Repeat("ab", 32)
+	challenges := newManagementChallenges(time.Now)
+	callbacks := newOAuthCallbacks(context.Background(), gatewayPort, key, challenges)
+	router := gin.New()
+	router.Use(allowLoopbackHost(gatewayPort), signedManagement(key, challenges), callbacks.middleware())
+	callbacks.router = router
+	router.POST(oauthStart, func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"url": "https://provider.example.test/", "state": state})
+	})
+	cancelled := false
+	router.DELETE(oauthSession, func(c *gin.Context) {
+		cancelled = c.Query("state") == state && c.Request.Host == "127.0.0.1:58433"
+		c.Status(http.StatusOK)
+	})
+	request := httptest.NewRequest(http.MethodPost, oauthStart, strings.NewReader(body))
+	request.Host = "127.0.0.1:58433"
+	challenge := issueTestChallenge(t, challenges)
+	request.Header.Set(challengeHeader, challenge)
+	request.Header.Set(signatureHeader, hex.EncodeToString(managementMAC(key, challenge, request.Method, request.RequestURI, []byte(body))))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusConflict || !cancelled {
+		t.Fatalf("start returned %d, session cleanup reached the SDK: %t", response.Code, cancelled)
 	}
 }
