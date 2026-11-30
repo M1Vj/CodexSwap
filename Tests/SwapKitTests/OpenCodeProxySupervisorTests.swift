@@ -56,8 +56,9 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         let port = try freeLoopbackPort()
         let launch = try productionLaunch(state: state, port: port, program: """
         import os, pathlib, sys
-        state = pathlib.Path(os.environ["TEST_PROXY_STATE"])
-        assert pathlib.Path.cwd() == state and os.environ["TMPDIR"] == str(state)
+        state = pathlib.Path(os.environ["TEST_PROXY_STATE"]).resolve(strict=True)
+        assert pathlib.Path.cwd().resolve(strict=True) == state
+        assert pathlib.Path(os.environ["TMPDIR"]).resolve(strict=True) == state
         assert len(sys.argv) == 1 and "CODEXSWAP_PROXY_TEST_PORT" not in os.environ
         (state / "records").mkdir(exist_ok=True)
         (state / "records" / "capture").write_text("fixture")
@@ -71,6 +72,9 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         let deadline = ContinuousClock.now + .seconds(5)
         while !FileManager.default.fileExists(atPath: capture.path) && .now < deadline {
             try await Task.sleep(for: .milliseconds(25))
+        }
+        guard FileManager.default.fileExists(atPath: capture.path) else {
+            return XCTFail("The production fixture did not write its capture within 5 seconds")
         }
         await supervisor.stop()
         for path in [state.path, directory.path] {
@@ -92,9 +96,41 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(FileManager.default.fileExists(atPath: state.appendingPathComponent("status.json").path))
     }
 
+    func testStartRejectsUserOwnedIntermediateLinkButAllowsRootOwnedSystemLink() async throws {
+        let base = try temporaryState()
+        let real = base.appendingPathComponent("real", isDirectory: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        let link = base.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let throughUserLink = link.appendingPathComponent("state", isDirectory: true)
+        let port = try freeLoopbackPort()
+        do {
+            try await OpenCodeProxySupervisor(dataDirectory: throughUserLink, launch: stub)
+                .start(.init(bundledOpenCodeProxyEnabled: true, port: port),
+                       cutover: .init(liveInstanceStopped: true, dataDirectory: throughUserLink, port: port))
+            XCTFail("Start accepted a user-owned link in the path")
+        } catch { XCTAssertEqual(error as? OpenCodeProxyError, .unsafeDataDirectory) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: real.appendingPathComponent("state").path))
+
+        var info = stat()
+        guard lstat("/tmp", &info) == 0, info.st_mode & S_IFMT == S_IFLNK, info.st_uid == 0 else {
+            throw XCTSkip("/tmp is not a root-owned link on this host")
+        }
+        let throughSystemLink = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("codexswap-proxy-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: throughSystemLink) }
+        let supervisor = OpenCodeProxySupervisor(dataDirectory: throughSystemLink, launch: stub)
+        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port),
+                                   cutover: .init(liveInstanceStopped: true, dataDirectory: throughSystemLink, port: port))
+        await supervisor.stop()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: throughSystemLink.path))
+    }
+
     func testRestartsStubThenStopsAndClosesThePort() async throws {
         let state = try temporaryState()
-        let supervisor = OpenCodeProxySupervisor(dataDirectory: state, launch: stub, initialBackoff: .milliseconds(40))
+        let supervisor = OpenCodeProxySupervisor(dataDirectory: state, launch: stub,
+                                                 initialBackoff: .milliseconds(40),
+                                                 terminationGrace: .milliseconds(200))
         let port = try freeLoopbackPort()
         let settings = OpenCodeProxySettings(bundledOpenCodeProxyEnabled: true, port: port)
         let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
@@ -106,12 +142,14 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         }
         let phase = await supervisor.phase
         let events = await supervisor.recentEvents
-        XCTAssertEqual(phase, .ready)
+        guard phase == .ready else { return XCTFail("Fixture not ready within 5 seconds: \(events)") }
         XCTAssertEqual(events, [.starting, .retrying, .starting, .ready])
         let attributes = try FileManager.default.attributesOfItem(atPath: state.path)
         XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o700)
         XCTAssertEqual(try String(contentsOf: state.appendingPathComponent("first-launch"), encoding: .utf8), state.path)
+        let shutdownStart = ContinuousClock.now
         await supervisor.stop()
+        XCTAssertLessThan(shutdownStart.duration(to: .now), .seconds(5))
         let stopped = await supervisor.phase
         XCTAssertEqual(stopped, .stopped)
         XCTAssertNotEqual(try loopbackSocket(port: port) { fd, address, length in
@@ -121,13 +159,14 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
 
     private var stub: OpenCodeProxySupervisor.Launch {
         .init(executable: URL(fileURLWithPath: "/usr/bin/python3"), arguments: ["-c", """
-        import http.server, json, os, pathlib, sys
-        state = pathlib.Path(os.environ["TEST_PROXY_STATE"])
-        assert pathlib.Path.cwd() == state
-        assert os.environ["TMPDIR"] == str(state)
+        import http.server, json, os, pathlib, signal, sys, time
+        state_path = os.environ["TEST_PROXY_STATE"]
+        state = pathlib.Path(state_path).resolve(strict=True)
+        assert pathlib.Path.cwd().resolve(strict=True) == state
+        assert pathlib.Path(os.environ["TMPDIR"]).resolve(strict=True) == state
         marker = state / "first-launch"
         if not marker.exists():
-            marker.write_text(str(state))
+            marker.write_text(state_path)
             print("synthetic credential-like log", file=sys.stderr)
             raise SystemExit(17)
         port = int(os.environ["CODEXSWAP_PROXY_TEST_PORT"])
@@ -140,10 +179,14 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
                 self.wfile.write(json.dumps(dict(service=service, port=port,
                                                  readiness=dict(ready=True))).encode())
         with http.server.HTTPServer(("127.0.0.1", port), Handler) as listener:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             (state / "instance.json").write_text(json.dumps(dict(
                 service=service, pid=os.getpid(), host="127.0.0.1", port=port, requestedPort=port,
                 fellBackToEphemeralPort=False)))
-            listener.serve_forever()
+            listener.timeout = 0.25
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                listener.handle_request()
         """], stateDirectoryEnvironment: "TEST_PROXY_STATE", statusFile: "instance.json", service: "fixture-proxy")
     }
 

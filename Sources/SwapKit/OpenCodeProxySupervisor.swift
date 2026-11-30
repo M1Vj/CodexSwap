@@ -105,8 +105,10 @@ public actor OpenCodeProxySupervisor {
     private let launch: Launch?
     private let requiredDataDirectory: URL?
     private let initialBackoff: Duration
+    private let terminationGrace: Duration
     private let session: URLSession
     private var lifecycle: Task<Void, Never>?
+    private var child: Process?
     private var generation = 0
 
     public init(dataDirectory: URL = OpenCodeProxySupervisor.defaultDataDirectory) {
@@ -115,11 +117,12 @@ public actor OpenCodeProxySupervisor {
     }
 
     init(dataDirectory: URL, launch: Launch?, initialBackoff: Duration = .seconds(1),
-         requiredDataDirectory: URL? = nil) {
+         requiredDataDirectory: URL? = nil, terminationGrace: Duration = .seconds(13)) {
         self.dataDirectory = dataDirectory.standardizedFileURL
         self.launch = launch
         self.requiredDataDirectory = requiredDataDirectory
         self.initialBackoff = initialBackoff
+        self.terminationGrace = terminationGrace
         let configuration = URLSessionConfiguration.ephemeral
         configuration.connectionProxyDictionary = [:]
         configuration.timeoutIntervalForRequest = 1
@@ -149,7 +152,9 @@ public actor OpenCodeProxySupervisor {
         let stoppingGeneration = generation
         stopping.cancel()
         await stopping.value
-        guard generation == stoppingGeneration else { return }
+        // Keep the lifecycle reserved if shutdown could not confirm the child's exit.
+        guard generation == stoppingGeneration, child?.isRunning != true else { return }
+        child = nil
         lifecycle = nil
         publish(.stopped)
     }
@@ -176,12 +181,15 @@ public actor OpenCodeProxySupervisor {
         else { throw OpenCodeProxyError.unsafeDataDirectory }
 
         // Reject links in the destination path before traversing them or creating state.
+        // Root-owned system links such as /var and /tmp cannot be planted by the user.
         var componentPath = ""
         for component in dataDirectory.pathComponents.dropFirst() {
             componentPath += "/" + component
             var info = stat()
             if lstat(componentPath, &info) == 0 {
-                guard info.st_mode & S_IFMT == S_IFDIR else { throw OpenCodeProxyError.unsafeDataDirectory }
+                let kind = info.st_mode & S_IFMT
+                guard kind == S_IFDIR || (kind == S_IFLNK && info.st_uid == 0)
+                else { throw OpenCodeProxyError.unsafeDataDirectory }
             } else if errno != ENOENT {
                 throw OpenCodeProxyError.unsafeDataDirectory
             }
@@ -206,8 +214,10 @@ public actor OpenCodeProxySupervisor {
             publish(.starting)
             let start = ContinuousClock.now
             if let child = try? spawn(launch, port: port) {
+                self.child = child
                 await monitor(child, launch: launch, port: port)
-                await Self.reap(child)
+                guard await Self.reap(child, grace: terminationGrace) else { return }
+                self.child = nil
             }
             guard !Task.isCancelled else { return }
             publish(.retrying)
@@ -276,15 +286,20 @@ public actor OpenCodeProxySupervisor {
         return health
     }
 
-    private static func reap(_ child: Process) async {
+    private static func reap(_ child: Process, grace: Duration) async -> Bool {
         if child.isRunning { child.terminate() }
-        // The supervisor may already be cancelled. Reap before another launch.
-        await Task.detached {
-            let deadline = ContinuousClock.now + .seconds(13)
-            while child.isRunning && .now < deadline { try? await Task.sleep(for: .milliseconds(25)) }
+        // Foundation reaps the child. Poll for that exit even when supervision was cancelled.
+        return await Task.detached {
+            if await waitForExit(child, timeout: grace) { return true }
             if child.isRunning { _ = kill(child.processIdentifier, SIGKILL) }
-            child.waitUntilExit()
+            return await waitForExit(child, timeout: .seconds(1))
         }.value
+    }
+
+    private static func waitForExit(_ child: Process, timeout: Duration) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while child.isRunning && .now < deadline { try? await Task.sleep(for: .milliseconds(25)) }
+        return !child.isRunning
     }
 }
 
