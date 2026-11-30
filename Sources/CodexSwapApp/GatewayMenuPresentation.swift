@@ -106,7 +106,9 @@ struct GatewayMenuPresentation {
                 actions.autoenablesItems = false
                 actions.addItem(item)
                 actions.addItem(.separator())
-                for action in GatewayMenuAccountAction.available(for: account) {
+                for action in GatewayMenuAccountAction.available(
+                    for: account, showsPriority: model.configuration.engine == .gateway
+                ) {
                     let command = NSMenuItem(title: action.title, action: #selector(GatewayViewModel.manageGatewayAccount(_:)), keyEquivalent: "")
                     command.target = model
                     command.representedObject = GatewayMenuAccountCommand(action: action, account: account)

@@ -133,6 +133,13 @@ func signedManagement(key string, challenges *managementChallenges) gin.HandlerF
 		}
 		req.Header.Del(challengeHeader)
 		req.Header.Del(signatureHeader)
+		// The SDK's v0 NoRoute dispatcher authenticates and then passes the
+		// same headers to the plugin. Only named SDK routes may receive our
+		// internal credential. The v8 OAuth entrypoints still support plugins.
+		if c.FullPath() == "" {
+			c.AbortWithStatus(http.StatusNotFound)
+			return
+		}
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 }

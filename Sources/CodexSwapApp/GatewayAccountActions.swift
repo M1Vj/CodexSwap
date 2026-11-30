@@ -4,17 +4,21 @@ import SwapKit
 
 enum GatewayMenuAccountAction: Equatable {
     case setDisabled(Bool)
+    case setPriority
     case refresh
     case remove
 
-    static func available(for account: GatewayAccount) -> [Self] {
-        (account.disabled.map { [.setDisabled(!$0)] } ?? []) + [.refresh, .remove]
+    static func available(for account: GatewayAccount, showsPriority: Bool = false) -> [Self] {
+        (account.disabled.map { [.setDisabled(!$0)] } ?? [])
+            + (showsPriority && account.provider == "codex" ? [.setPriority] : [])
+            + [.refresh, .remove]
     }
 
     var title: String {
         switch self {
         case .setDisabled(true): "Disable"
         case .setDisabled(false): "Enable"
+        case .setPriority: "Set Priority…"
         case .refresh: "Refresh Credentials"
         case .remove: "Remove Account…"
         }
@@ -118,6 +122,9 @@ extension GatewayViewModel {
                     let management = try await supervisor.accountManagement()
                     switch action {
                     case .setDisabled(let disabled): try await management.setDisabled(disabled, for: account)
+                    case .setPriority:
+                        guard let priority = requestGatewayPriority() else { return }
+                        try await management.setPriority(priority, for: account)
                     case .refresh: try await management.refresh(account)
                     case .remove: try await management.remove(account)
                     }
@@ -128,6 +135,28 @@ extension GatewayViewModel {
                 showGatewayError(error, title: "Couldn’t manage gateway account")
             }
         }
+    }
+
+    private func requestGatewayPriority() -> Int? {
+        let alert = NSAlert()
+        alert.messageText = "Set gateway account priority"
+        alert.informativeText = "CLIProxyAPI tries higher priorities first."
+        let field = NSTextField(string: "0")
+        field.frame = NSRect(x: 0, y: 0, width: 180, height: 24)
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Set Priority")
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        guard let priority = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+              priority >= 0 else {
+            let invalid = NSAlert()
+            invalid.messageText = "Enter a nonnegative whole number."
+            invalid.runModal()
+            return nil
+        }
+        return priority
     }
 
     private func confirmGatewayRemoval(_ identity: String) -> Bool {

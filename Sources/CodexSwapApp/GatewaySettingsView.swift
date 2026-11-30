@@ -110,6 +110,8 @@ struct GatewaySettingsView: View {
                     get: { model.configuration.embeddedGatewayEnabled },
                     set: { model.setEnabled($0) }
                 ))
+                LabeledContent("Codex routing engine",
+                               value: model.configuration.engine == .gateway ? "CLIProxyAPI" : "Legacy")
                 LabeledContent("Status", value: status)
                 if let error = model.runtime.lastError {
                     Text(error).foregroundStyle(.secondary)

@@ -47,6 +47,11 @@ public struct GatewayConfiguration: Codable, Equatable, Sendable {
     }
 }
 
+public enum CodexRoutingEngine: String, Codable, Equatable, Sendable {
+    case legacy
+    case gateway
+}
+
 public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
     public static let defaultPort = 58_433
     public static let portRange = 1...65_535
@@ -54,12 +59,15 @@ public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
     public var embeddedGatewayEnabled: Bool
     public var port: Int
     public var pollSeconds: Int
+    public var engine: CodexRoutingEngine
 
     public init(embeddedGatewayEnabled: Bool = false, port: Int = Self.defaultPort,
-                pollSeconds: Int = GatewayConfiguration.defaultPollSeconds) {
+                pollSeconds: Int = GatewayConfiguration.defaultPollSeconds,
+                engine: CodexRoutingEngine = .legacy) {
         self.embeddedGatewayEnabled = embeddedGatewayEnabled
         self.port = port
         self.pollSeconds = pollSeconds
+        self.engine = engine
     }
 
     public init(from decoder: any Decoder) throws {
@@ -68,7 +76,8 @@ public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
             embeddedGatewayEnabled: try values.decodeIfPresent(Bool.self, forKey: .embeddedGatewayEnabled) ?? false,
             port: try values.decodeIfPresent(Int.self, forKey: .port) ?? Self.defaultPort,
             pollSeconds: try values.decodeIfPresent(Int.self, forKey: .pollSeconds)
-                ?? GatewayConfiguration.defaultPollSeconds
+                ?? GatewayConfiguration.defaultPollSeconds,
+            engine: try values.decodeIfPresent(CodexRoutingEngine.self, forKey: .engine) ?? .legacy
         )
     }
 
@@ -105,7 +114,7 @@ public struct GatewaySettingsStore: Sendable {
         guard EmbeddedGatewaySettings.portRange.contains(configuration.port) else { throw GatewayError.invalidEndpoint }
         let normalized = EmbeddedGatewaySettings(
             embeddedGatewayEnabled: configuration.embeddedGatewayEnabled, port: configuration.port,
-            pollSeconds: configuration.connection.pollingInterval
+            pollSeconds: configuration.connection.pollingInterval, engine: configuration.engine
         )
         do {
             try FileManager.default.createDirectory(

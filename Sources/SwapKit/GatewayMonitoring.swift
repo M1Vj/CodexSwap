@@ -37,27 +37,32 @@ public enum GatewayConnection {
         includeLatestRelease: Bool = false
     ) async -> GatewaySnapshot {
         do {
-            guard let configuration = try settings.load(), configuration.embeddedGatewayEnabled else {
-                return GatewaySnapshot(status: .notConfigured)
-            }
-            let instanceFile = GatewayInstance.file(in: dataDirectory)
-            guard let data = try? Data(contentsOf: instanceFile),
-                  let instance = try? JSONDecoder().decode(GatewayInstance.self, from: data),
-                  instance.port == configuration.port else {
-                return GatewaySnapshot(status: .unreachable)
-            }
-            guard let key = try keys.readEmbedded() else {
-                return GatewaySnapshot(status: .managementKeyMissing)
-            }
-            let client = try CLIProxyAPIClient(
-                configuration: configuration.connection, managementKey: key, embeddedInstanceSecret: instance.secret
-            )
+            let client = try embeddedClient(settings: settings, dataDirectory: dataDirectory, keys: keys)
             return await client.snapshot(includeLatestRelease: includeLatestRelease)
+        } catch GatewayError.unsupported {
+            return GatewaySnapshot(status: .notConfigured)
+        } catch GatewayError.unavailable {
+            return GatewaySnapshot(status: .unreachable)
+        } catch GatewayError.invalidManagementKey {
+            return GatewaySnapshot(status: .managementKeyMissing)
         } catch GatewayError.keychainUnavailable {
             return GatewaySnapshot(status: .keychainUnavailable)
         } catch {
             return GatewaySnapshot(status: .invalidConfiguration)
         }
+    }
+
+    static func embeddedClient(settings: GatewaySettingsStore, dataDirectory: URL,
+                               keys: any EmbeddedGatewayKeyStore) throws -> CLIProxyAPIClient {
+        guard let configuration = try settings.load(), configuration.embeddedGatewayEnabled else {
+            throw GatewayError.unsupported
+        }
+        guard let data = try? Data(contentsOf: GatewayInstance.file(in: dataDirectory)),
+              let instance = try? JSONDecoder().decode(GatewayInstance.self, from: data),
+              instance.port == configuration.port else { throw GatewayError.unavailable }
+        guard let key = try keys.readEmbedded() else { throw GatewayError.invalidManagementKey }
+        return try CLIProxyAPIClient(configuration: configuration.connection, managementKey: key,
+                                     embeddedInstanceSecret: instance.secret)
     }
 }
 

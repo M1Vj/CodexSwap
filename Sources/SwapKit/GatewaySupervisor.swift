@@ -86,6 +86,12 @@ public actor GatewaySupervisor {
         return try keys.saveEmbeddedClient(GatewaySecret.generate())
     }
 
+    func proxyTarget(port: Int) throws -> GatewayProxyTarget {
+        guard let (instance, _) = managedInstance, instance.port == port,
+              process?.isRunning == true else { throw GatewayError.unavailable }
+        return GatewayProxyTarget(port: port, clientAPIKey: try embeddedClientAPIKey())
+    }
+
     private func transition(_ settings: EmbeddedGatewaySettings?) -> Task<Void, Never> {
         managedInstance = nil
         let previous = lifecycle

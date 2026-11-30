@@ -147,6 +147,15 @@ public struct GatewayAccountManagement: Sendable {
         guard response.status == "ok", response.disabled == disabled else { throw GatewayError.invalidResponse }
     }
 
+    public func setPriority(_ priority: Int, for account: GatewayAccount) async throws {
+        guard priority >= 0 else { throw GatewayError.invalidResponse }
+        struct Body: Encodable { let name: String; let priority: Int }
+        let data = try JSONEncoder().encode(Body(name: name(for: account), priority: priority))
+        guard try decode(Status.self, from: await request("PATCH", "credentials/fields", [], data)).status == "ok" else {
+            throw GatewayError.invalidResponse
+        }
+    }
+
     public func remove(_ account: GatewayAccount) async throws {
         let query = [URLQueryItem(name: "name", value: try name(for: account))]
         let data = try await request("DELETE", "credentials", query, nil)

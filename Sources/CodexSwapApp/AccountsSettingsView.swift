@@ -4,31 +4,37 @@ import SwapKit
 struct AccountsSettingsView: View {
     @ObservedObject var model: SettingsViewModel
     @State private var rankingSheetPresented = false
+    private var usesGateway: Bool { model.snapshot.routingEngine == .gateway }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("CodexBar manages account credentials when available. CodexSwap imports its roster automatically.")
+                Text(usesGateway
+                    ? "Manage gateway credentials and priority in the menu bar under Providers."
+                    : "CodexBar manages account credentials when available. CodexSwap imports its roster automatically.")
                     .foregroundStyle(.secondary)
 
                 if model.presentation.accounts.isEmpty {
                     ContentUnavailableView(
                         "No Accounts",
                         systemImage: "person.crop.circle.badge.plus",
-                        description: Text("Add an account through CodexBar or use the standalone fallback.")
+                        description: Text(usesGateway ? "Add a Codex account under Providers."
+                            : "Add an account through CodexBar or use the standalone fallback.")
                     )
                     .padding(.top, 40)
                 } else {
-                    HStack {
-                        Button {
-                            rankingSheetPresented = true
-                        } label: {
-                            Label("Reorder Ranking…", systemImage: "arrow.up.arrow.down")
+                    if !usesGateway {
+                        HStack {
+                            Button {
+                                rankingSheetPresented = true
+                            } label: {
+                                Label("Reorder Ranking…", systemImage: "arrow.up.arrow.down")
+                            }
+                            .accessibilityLabel("Open the ranking reorder sheet")
+                            Text("Top rank is picked first.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                         }
-                        .accessibilityLabel("Open the ranking reorder sheet")
-                        Text("Top rank is picked first.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
                     }
 
                     ForEach(model.presentation.accounts) { account in
@@ -59,17 +65,19 @@ struct AccountsSettingsView: View {
                     }
                 }
 
-                HStack {
-                    Button("Add in CodexBar…", action: model.actions.openCodexBar)
-                        .disabled(!model.codexBarInstalled)
-                        .accessibilityLabel("Open CodexBar to add an account")
-                    Button("Add Standalone…", action: model.actions.addStandaloneAccount)
-                        .accessibilityLabel("Add a standalone Codex account")
-                    Button("Rescan Accounts", action: model.actions.importAccounts)
+                if !usesGateway {
+                    HStack {
+                        Button("Add in CodexBar…", action: model.actions.openCodexBar)
+                            .disabled(!model.codexBarInstalled)
+                            .accessibilityLabel("Open CodexBar to add an account")
+                        Button("Add Standalone…", action: model.actions.addStandaloneAccount)
+                            .accessibilityLabel("Add a standalone Codex account")
+                        Button("Rescan Accounts", action: model.actions.importAccounts)
+                    }
+                    .padding(.top, 4)
                 }
-                .padding(.top, 4)
 
-                if !model.codexBarInstalled {
+                if !usesGateway && !model.codexBarInstalled {
                     Label("CodexBar is not installed. Standalone login remains available.", systemImage: "info.circle")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -174,13 +182,14 @@ private struct AccountCard: View {
     @State private var weeklyCapDraft = ""
     @State private var fiveHourValidationError: String?
     @State private var weeklyValidationError: String?
+    private var usesGateway: Bool { model.snapshot.routingEngine == .gateway }
 
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 header
                 usageSection
-                usageLimitsSection
+                if !usesGateway { usageLimitsSection }
                 statusLine
                 Divider()
                 controls
@@ -237,7 +246,7 @@ private struct AccountCard: View {
             }
             Spacer(minLength: 8)
             chip(
-                account.ownership == .codexBarManaged
+                usesGateway ? "CLIProxyAPI" : account.ownership == .codexBarManaged
                     ? "CodexBar"
                     : (account.canRemoveStandalone ? "Standalone" : "External / Unknown"),
                 color: .secondary
@@ -256,7 +265,7 @@ private struct AccountCard: View {
 
     private var subtitle: String {
         var parts = [account.alias]
-        if account.rank > 0 { parts.append("Rank #\(account.rank) of \(account.rankCount)") }
+        if !usesGateway && account.rank > 0 { parts.append("Rank #\(account.rank) of \(account.rankCount)") }
         return parts.joined(separator: " · ")
     }
 
@@ -507,23 +516,25 @@ private struct AccountCard: View {
 
     private var controls: some View {
         HStack(spacing: 12) {
-            rankControl
+            if !usesGateway { rankControl }
             Spacer()
-            activationControl
+            if !usesGateway { activationControl }
             routingControl
             Button("Use Reset…") { resetConfirmationPresented = true }
                 .disabled(!resetAvailable)
                 .accessibilityLabel("Use reset credit for \(account.alias)")
-            Button("Archive…") { archiveConfirmationPresented = true }
-                .help("Remove this account from routing and ranking while keeping its credentials and usage")
-                .accessibilityLabel("Archive \(account.alias)")
-            if account.ownership == .codexBarManaged {
-                Button("Manage", action: model.actions.openCodexBar)
-                    .help("Remove or reauthenticate this account in CodexBar")
-                    .accessibilityLabel("Manage \(account.alias) in CodexBar")
-            } else if account.canRemoveStandalone {
-                Button("Remove", role: .destructive) { model.actions.removeAccount(account.alias) }
-                    .accessibilityLabel("Remove \(account.alias)")
+            if !usesGateway {
+                Button("Archive…") { archiveConfirmationPresented = true }
+                    .help("Remove this account from routing and ranking while keeping its credentials and usage")
+                    .accessibilityLabel("Archive \(account.alias)")
+                if account.ownership == .codexBarManaged {
+                    Button("Manage", action: model.actions.openCodexBar)
+                        .help("Remove or reauthenticate this account in CodexBar")
+                        .accessibilityLabel("Manage \(account.alias) in CodexBar")
+                } else if account.canRemoveStandalone {
+                    Button("Remove", role: .destructive) { model.actions.removeAccount(account.alias) }
+                        .accessibilityLabel("Remove \(account.alias)")
+                }
             }
         }
     }
