@@ -24,7 +24,8 @@ if [[ -n "${RELEASE_TAG:-}" && "$RELEASE_TAG" != "$EXPECTED_TAG" ]]; then
 fi
 
 ARCHIVE_NAME="CodexSwap-v$VERSION-macOS-universal.zip"
-ARCHIVE="$ROOT/dist/$ARCHIVE_NAME"
+DIST="${DIST_DIR:-$ROOT/dist}"
+ARCHIVE="$DIST/$ARCHIVE_NAME"
 CHECKSUM="$ARCHIVE.sha256"
 
 if [[ "$DRY_RUN" == "1" ]]; then
@@ -32,8 +33,10 @@ if [[ "$DRY_RUN" == "1" ]]; then
   exit 0
 fi
 
-APP="$ROOT/dist/CodexSwap.app"
+APP="$DIST/CodexSwap.app"
 [[ -d "$APP" ]] || { echo "missing app bundle: $APP" >&2; exit 1; }
+RESOURCES="$APP/Contents/Resources"
+python3 "$ROOT/Scripts/check-release-privacy.py" --release-resources "$RESOURCES"
 [[ -r "$APP/Contents/Resources/UPSTREAM.lock" ]] || { echo "missing bundled gateway lock" >&2; exit 1; }
 lipo "$APP/Contents/MacOS/codexswap-gateway" -verify_arch arm64
 lipo "$APP/Contents/MacOS/codexswap-gateway" -verify_arch x86_64
