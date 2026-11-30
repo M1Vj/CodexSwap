@@ -17,6 +17,9 @@ final class GatewayViewModel: NSObject, ObservableObject {
     var signInTask: Task<Void, Never>?
     var credentialTask: Task<Void, Never>?
     var signInWindow: NSPanel?
+    @Published private(set) var cutoverSettingsLocked = false
+
+    var canChangeGatewayEndpoint: Bool { !cutoverSettingsLocked && configuration.engine == .legacy }
 
     func updateSignIn(_ value: GatewaySignInPresentation?) { signIn = value }
 
@@ -32,14 +35,15 @@ final class GatewayViewModel: NSObject, ObservableObject {
         return String(line.dropFirst("version=".count))
     }()
 
-    func start() {
+    func start(allowsGatewayStartup: Bool = true) {
         let stream = supervisor.updates
         updates = Task { [weak self] in
             for await runtime in stream { self?.runtime = runtime }
         }
         do {
             configuration = try settings.load() ?? EmbeddedGatewaySettings()
-            apply()
+            cutoverSettingsLocked = !allowsGatewayStartup
+            if allowsGatewayStartup { apply() }
         } catch {
             settingsError = GatewayError.settingsUnavailable.localizedDescription
         }
@@ -61,7 +65,23 @@ final class GatewayViewModel: NSObject, ObservableObject {
         save(draft)
     }
 
-    func restart() { apply() }
+    func restart() { if !cutoverSettingsLocked { apply() } }
+
+    func pauseForCutover() async {
+        cutoverSettingsLocked = true
+        cancelGatewaySignIn()
+        request?.cancel()
+        catalog?.cancel()
+        credentialTask?.cancel()
+        await request?.value
+        await catalog?.value
+        await credentialTask?.value
+    }
+
+    func reloadAfterCutover(allowsGatewayStartup: Bool) {
+        cutoverSettingsLocked = !allowsGatewayStartup
+        if let loaded = try? settings.load() { configuration = loaded }
+    }
 
     func prepareForQuit() -> GatewaySupervisor {
         updates?.cancel()
@@ -73,6 +93,7 @@ final class GatewayViewModel: NSObject, ObservableObject {
     }
 
     private func save(_ draft: EmbeddedGatewaySettings) {
+        guard canChangeGatewayEndpoint else { return }
         do {
             try settings.save(draft)
             configuration = draft
@@ -110,6 +131,7 @@ struct GatewaySettingsView: View {
                     get: { model.configuration.embeddedGatewayEnabled },
                     set: { model.setEnabled($0) }
                 ))
+                .disabled(!model.canChangeGatewayEndpoint)
                 LabeledContent("Codex routing engine",
                                value: model.configuration.engine == .gateway ? "CLIProxyAPI" : "Legacy")
                 LabeledContent("Status", value: status)
@@ -123,6 +145,7 @@ struct GatewaySettingsView: View {
                     Button("Apply Port") { model.setPort(port) }
                         .disabled(port == String(model.configuration.port))
                 }
+                .disabled(!model.canChangeGatewayEndpoint)
                 LabeledContent("Upstream CLIProxyAPI", value: model.upstreamVersion)
                 LabeledContent("Running version", value: model.runtime.connection.version ?? "—")
                 LabeledContent("Data directory") {

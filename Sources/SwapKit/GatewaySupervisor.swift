@@ -116,6 +116,17 @@ public actor GatewaySupervisor {
         return try client.accountManagement()
     }
 
+    func cutoverSnapshot() async throws -> GatewaySnapshot {
+        guard let (instance, client) = managedInstance, process?.isRunning == true else { throw GatewayError.unavailable }
+        let snapshot = await probe(client)
+        guard managedInstance?.0.secret == instance.secret, process?.isRunning == true,
+              snapshot.status == .reachable else { throw GatewayError.unavailable }
+        return snapshot
+    }
+
+    func managesPort(_ port: Int) -> Bool { managedInstance?.0.port == port && process?.isRunning == true }
+    func hasBundledExecutable() -> Bool { FileManager.default.isExecutableFile(atPath: binary.path) }
+
     public func refreshAccounts() async {
         guard let (instance, client) = managedInstance else { return }
         snapshotGeneration += 1

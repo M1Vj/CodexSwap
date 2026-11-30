@@ -41,9 +41,11 @@ struct StandaloneCredentialRenewal: Sendable {
             correlationID: correlationID
         )
         guard StandaloneAccountRemoval.ownsCredentialSource(account, supportDirectory: supportDirectory),
-              let sourcePath = account.credentialSource?.path else {
+              let sourcePath = account.credentialSource?.path,
+              let lease = AccountOwnership.legacyRenewalLease(for: account, in: supportDirectory) else {
             return terminal(.notOwned, correlationID: correlationID)
         }
+        defer { withExtendedLifetime(lease) {} }
         let authURL = URL(fileURLWithPath: sourcePath).standardizedFileURL
 
         let homesLock: StandaloneHomesLock

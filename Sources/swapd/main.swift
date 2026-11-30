@@ -16,6 +16,11 @@ func fmtCooldown(_ d: Date?) -> String {
 let args = Array(CommandLine.arguments.dropFirst())
 let command = args.first ?? "help"
 
+if let result = await CutoverCommand.runIfRequested(args) {
+    print(result.text)
+    exit(result.exitCode)
+}
+
 if let result = await GatewayAgentCLI.runIfRequested(args) {
     FileHandle.standardOutput.write(result.encoded)
     FileHandle.standardOutput.write(Data("\n".utf8))
@@ -228,6 +233,7 @@ func printHelp() {
       quota --json     fresh read-only usage/reset-credit status for every account
       warmup --all --json  force a safe all-account quota warm-up through the running app proxy
       agent ...         machine-readable, sanitized control namespace (run `swapd agent --help`)
+      agent cutover plan|apply|rollback [--json]  switch the running app's engine or restore it
       priority <a> <n> set account priority (higher consumed first)
       switch <a>       set active account
       shim             print the codexswap shim script

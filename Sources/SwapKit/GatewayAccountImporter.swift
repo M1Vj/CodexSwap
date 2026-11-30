@@ -82,7 +82,16 @@ public struct GatewayAccountImporter: Sendable {
         fileprivate let source: Source
         fileprivate let destination: URL
         fileprivate let signature: [Fingerprint]
+        let cutoverEntries: [CutoverEntry]
         public var customMirror: Mirror { Mirror(self, children: ["report": report]) }
+    }
+
+    struct CutoverEntry: Codable, Equatable, Sendable {
+        let name: String
+        let provider: String
+        let identity: String?
+        let codexID: String?
+        let digest: Data
     }
 
     fileprivate struct Fingerprint: Equatable, Sendable {
@@ -95,13 +104,16 @@ public struct GatewayAccountImporter: Sendable {
         let provider: String?
         let email: String?
         let data: Data?
+        let codexID: String?
         let reason: String?
 
-        init(name: String? = nil, provider: String? = nil, email: String? = nil, data: Data? = nil, reason: String? = nil) {
+        init(name: String? = nil, provider: String? = nil, email: String? = nil, data: Data? = nil,
+             codexID: String? = nil, reason: String? = nil) {
             self.name = name
             self.provider = provider
             self.email = email
             self.data = data
+            self.codexID = codexID
             self.reason = reason
         }
 
@@ -127,6 +139,42 @@ public struct GatewayAccountImporter: Sendable {
 
     public func plan(_ source: Source) throws -> Plan {
         try prepare(source).plan
+    }
+
+    func applyForCutover(_ plan: Plan) throws {
+        try apply(plan, cutover: .init(stoppedSource: plan.source, stoppedGatewayDataDirectory: gatewayDataDirectory))
+    }
+
+    func retireCutoverImports(_ entries: [CutoverEntry], mayHaveRefreshed: Bool, archive: URL) throws {
+        let fd = open(destination.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0, errno == ENOENT { return }
+        guard fd >= 0 else { throw CutoverError.credentialHealth }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700 else {
+            throw CutoverError.credentialHealth
+        }
+        try CutoverFiles.prepareDirectory(archive)
+        let archiveFD = open(archive.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard archiveFD >= 0 else { throw CutoverError.credentialHealth }
+        defer { close(archiveFD) }
+        for entry in entries {
+            guard GatewayAccountManagement.safeCredentialName(entry.name) == entry.name else { throw CutoverError.unsafeJournal }
+            if fstatat(fd, entry.name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { continue }
+                throw CutoverError.credentialHealth
+            }
+            let candidate = externalCandidate(destination.appendingPathComponent(entry.name))
+            guard let data = candidate.data,
+                  Data(SHA256.hash(data: data)) == entry.digest ||
+                    (mayHaveRefreshed && candidate.provider == entry.provider && candidate.identity == entry.identity
+                        && candidate.codexID == entry.codexID && (entry.identity != nil || entry.codexID != nil)) else {
+                throw CutoverError.credentialHealth
+            }
+            guard renameatx_np(fd, entry.name, archiveFD, entry.name, UInt32(RENAME_EXCL)) == 0 else {
+                throw CutoverError.credentialHealth
+            }
+        }
     }
 
     /// Publishes each credential atomically at 0600. Existing files are never replaced.
@@ -190,7 +238,9 @@ public struct GatewayAccountImporter: Sendable {
             throw GatewayImportError.destinationUnavailable
         }
         let existingNames = Dictionary(grouping: destinationFiles, by: { $0.lastPathComponent.lowercased() })
-        let existingIdentities = Set(destinationFiles.compactMap { externalCandidate($0).identity })
+        let existing = destinationFiles.map(externalCandidate)
+        let existingIdentities = Set(existing.compactMap(\.identity))
+        let existingCodexIDs = Set(existing.compactMap(\.codexID))
         let eligible = candidates.filter { $0.data != nil }
         let byName = Dictionary(grouping: eligible.compactMap { $0.name?.lowercased() }, by: { $0 })
         let byIdentity = Dictionary(grouping: eligible.compactMap(\.identity), by: { $0 })
@@ -210,7 +260,7 @@ public struct GatewayAccountImporter: Sendable {
                     } else {
                         (disposition, reason) = (.conflict, "destinationFilenameExists")
                     }
-                } else if entry.identity.map(existingIdentities.contains) == true {
+                } else if entry.identity.map(existingIdentities.contains) == true || entry.codexID.map(existingCodexIDs.contains) == true {
                     (disposition, reason) = (.conflict, "destinationAccountExists")
                 } else {
                     (disposition, reason) = (.ready, nil)
@@ -226,7 +276,13 @@ public struct GatewayAccountImporter: Sendable {
             return .init(name: name, digest: SHA256.hash(data: data))
         }
         let report = Plan.Report(source: source.label, accounts: rows)
-        return (Plan(report: report, source: source, destination: destination, signature: signature), candidates)
+        let entries = zip(rows, candidates).compactMap { row, candidate -> CutoverEntry? in
+            guard row.disposition == .ready || row.disposition == .alreadyPresent,
+                  let data = candidate.data, let name = candidate.name, let provider = candidate.provider else { return nil }
+            return .init(name: name, provider: provider, identity: candidate.identity, codexID: candidate.codexID,
+                         digest: Data(SHA256.hash(data: data)))
+        }
+        return (Plan(report: report, source: source, destination: destination, signature: signature, cutoverEntries: entries), candidates)
     }
 
     private func codexCandidate(_ account: Account) -> Candidate {
@@ -275,7 +331,7 @@ public struct GatewayAccountImporter: Sendable {
               data.count <= Self.maxAuthBytes else { return skipped("invalidOAuthCredentials") }
         let hash = SHA256.hash(data: Data(tokens.accountId.utf8)).prefix(16)
             .map { String(format: "%02x", $0) }.joined()
-        return .init(name: "codex-\(hash).json", provider: "codex", email: email, data: data)
+        return .init(name: "codex-\(hash).json", provider: "codex", email: email, data: data, codexID: tokens.accountId)
     }
 
     private func externalCandidate(_ file: URL) -> Candidate {
@@ -294,7 +350,9 @@ public struct GatewayAccountImporter: Sendable {
                 && (record["refresh_token"] as? String)?.isEmpty == false) else {
             return .init(provider: provider, email: email, reason: "missingOAuthCredentials")
         }
-        return .init(name: name, provider: provider, email: email, data: bytes)
+        let codexID = provider == "codex" ? (record["account_id"] as? String)
+            ?? (record["access_token"] as? String).flatMap { JWT.identity(fromAccessToken: $0).accountID } : nil
+        return .init(name: name, provider: provider, email: email, data: bytes, codexID: codexID)
     }
 
     private static func secretValues(in value: Any) -> [String] {

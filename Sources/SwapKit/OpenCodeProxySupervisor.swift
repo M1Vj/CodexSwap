@@ -23,11 +23,18 @@ public actor OpenCodeProxySupervisor {
         let liveInstanceStopped: Bool
         let dataDirectory: URL
         let port: Int
+        let usesExistingStateDirectory: Bool
 
         public init(liveInstanceStopped: Bool, dataDirectory: URL, port: Int) {
+            self.init(liveInstanceStopped: liveInstanceStopped, dataDirectory: dataDirectory, port: port,
+                      usesExistingStateDirectory: false)
+        }
+
+        init(liveInstanceStopped: Bool, dataDirectory: URL, port: Int, usesExistingStateDirectory: Bool) {
             self.liveInstanceStopped = liveInstanceStopped
             self.dataDirectory = dataDirectory.standardizedFileURL
             self.port = port
+            self.usesExistingStateDirectory = usesExistingStateDirectory
         }
     }
 
@@ -141,7 +148,7 @@ public actor OpenCodeProxySupervisor {
         guard (1...65_535).contains(port), launch.productionPort == nil || launch.productionPort == port
         else { throw OpenCodeProxyError.invalidPort }
         try Self.requireAvailablePort(port)
-        try prepareDataDirectory()
+        try prepareDataDirectory(usesExistingStateDirectory: cutover.usesExistingStateDirectory)
         generation += 1
         publish(.starting)
         lifecycle = Task { await supervise(launch, port: port) }
@@ -159,10 +166,15 @@ public actor OpenCodeProxySupervisor {
         publish(.stopped)
     }
 
-    private static func requireAvailablePort(_ port: Int) throws {
+    static func requireAvailablePort(_ port: Int) throws {
+        guard (1...65_535).contains(port) else { throw OpenCodeProxyError.invalidPort }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw OpenCodeProxyError.portUnavailable }
         defer { close(fd) }
+        var reuse: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            throw OpenCodeProxyError.portUnavailable
+        }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
@@ -176,29 +188,55 @@ public actor OpenCodeProxySupervisor {
         guard result == 0 else { throw OpenCodeProxyError.portUnavailable }
     }
 
-    private func prepareDataDirectory() throws {
+    private func prepareDataDirectory(usesExistingStateDirectory: Bool) throws {
+        if usesExistingStateDirectory {
+            try Self.validateExistingStateDirectory(dataDirectory)
+            return
+        }
         guard dataDirectory.path != "/", requiredDataDirectory == nil || dataDirectory == requiredDataDirectory
         else { throw OpenCodeProxyError.unsafeDataDirectory }
 
-        // Reject links in the destination path before traversing them or creating state.
-        // Root-owned system links such as /var and /tmp cannot be planted by the user.
-        var componentPath = ""
-        for component in dataDirectory.pathComponents.dropFirst() {
-            componentPath += "/" + component
-            var info = stat()
-            if lstat(componentPath, &info) == 0 {
-                let kind = info.st_mode & S_IFMT
-                guard kind == S_IFDIR || (kind == S_IFLNK && info.st_uid == 0)
-                else { throw OpenCodeProxyError.unsafeDataDirectory }
-            } else if errno != ENOENT {
-                throw OpenCodeProxyError.unsafeDataDirectory
-            }
-        }
+        try Self.validateDirectoryPath(dataDirectory, allowsMissing: true)
         try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         var info = stat()
         guard lstat(dataDirectory.path, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFDIR,
               info.st_mode & 0o7777 == 0o700 else { throw OpenCodeProxyError.unsafeDataDirectory }
+    }
+
+    static func validateExistingStateDirectory(_ directory: URL) throws {
+        guard directory.path != "/" else { throw OpenCodeProxyError.unsafeDataDirectory }
+        try validateDirectoryPath(directory, allowsMissing: false)
+        var info = stat()
+        guard stat(directory.path, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFDIR,
+              info.st_mode & 0o022 == 0 else { throw OpenCodeProxyError.unsafeDataDirectory }
+    }
+
+    private static func validateDirectoryPath(_ directory: URL, allowsMissing: Bool, depth: Int = 0) throws {
+        guard depth < 16 else { throw OpenCodeProxyError.unsafeDataDirectory }
+
+        // Reject links in the destination path before traversing them or creating state.
+        // Root-owned system links such as /var and /tmp cannot be planted by the user.
+        var componentPath = ""
+        for component in directory.pathComponents.dropFirst() {
+            componentPath += "/" + component
+            var info = stat()
+            if lstat(componentPath, &info) == 0 {
+                let kind = info.st_mode & S_IFMT
+                if kind == S_IFLNK, info.st_uid == 0 {
+                    guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: componentPath) else {
+                        throw OpenCodeProxyError.unsafeDataDirectory
+                    }
+                    let parent = URL(fileURLWithPath: componentPath).deletingLastPathComponent()
+                    let targetURL = URL(fileURLWithPath: target, relativeTo: parent)
+                    try validateDirectoryPath(targetURL, allowsMissing: false, depth: depth + 1)
+                } else if kind != S_IFDIR {
+                    throw OpenCodeProxyError.unsafeDataDirectory
+                }
+            } else if errno != ENOENT || !allowsMissing {
+                throw OpenCodeProxyError.unsafeDataDirectory
+            }
+        }
     }
 
     private func publish(_ value: Phase) {

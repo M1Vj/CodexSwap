@@ -160,7 +160,10 @@ public actor AppEngine {
     /// Cached local session-log scan (dashboard input), refreshed at most every TTL.
     private var localUsageCache: (generatedAt: Date, value: LocalUsageAttribution)?
     private let gatewaySupervisor: GatewaySupervisor?
-    private let gatewayAccounts: GatewayCodexAccounts?
+    private let gatewaySource: GatewayCodexAccounts?
+    private var gatewayAccounts: GatewayCodexAccounts? {
+        gatewaySource?.isSelected == true ? gatewaySource : nil
+    }
 
     public var usesGatewayRouting: Bool { gatewayAccounts != nil }
 
@@ -187,7 +190,7 @@ public actor AppEngine {
             GatewayCodexAccounts(supportDirectory: supportDir, legacyStore: store)
         }
         self.gatewaySupervisor = gatewaySupervisor
-        self.gatewayAccounts = gatewaySource?.isSelected == true ? gatewaySource : nil
+        self.gatewaySource = gatewaySource
         self.refresher = refresher
         let standaloneCredentialRenewal = StandaloneCredentialRenewal(
             supportDirectory: supportDir,
@@ -255,7 +258,7 @@ public actor AppEngine {
         self.settingsStore = settingsStore
         self.usage = usage
         self.gatewaySupervisor = nil
-        self.gatewayAccounts = nil
+        self.gatewaySource = nil
         self.refresher = refresher
         let standaloneCredentialRenewal = StandaloneCredentialRenewal(
             supportDirectory: supportDir,
@@ -321,6 +324,68 @@ public actor AppEngine {
         await telemetry.setEnabled(settings.metadataTelemetryEnabled)
         await store.setStrategy(settings.rotationStrategy)
 
+        try await startListener(settings)
+
+        // Store migration has completed in AccountStore's initializer. Archive due
+        // paused accounts before any periodic quota/reset/warm-up network work.
+        if gatewayAccounts == nil {
+            _ = await archiveDueAccounts()
+            await syncCodexBar()
+            await importNewestCodexAuthAccounts(includeLegacy: false)
+        }
+        updateCodexBarWatcher()
+        let runningIDs = await taskRunner.runningIDs()
+        let storedTasks = await taskStore.all()
+        for task in storedTasks where runningIDs.contains(task.id) {
+            repositoryLeases[task.id] = Self.canonicalRepositoryPath(task.repoPath)
+        }
+        let reconciled = Self.interruptedTasks(in: storedTasks, running: runningIDs)
+        var recoveredCount = 0
+        for (before, after) in zip(storedTasks, reconciled) where before != after {
+            var recovered = after
+            let gitState = await GitProbe.repositoryState(at: recovered.repoPath)
+            if let runIndex = recovered.runs.indices.last {
+                recovered.runs[runIndex].headSHA = gitState?.headSHA
+                recovered.runs[runIndex].actualBranch = gitState?.branch
+            }
+            await taskStore.update(recovered)
+            recoveredCount += 1
+            await autoLog.write("lifecycle", "recovered interrupted task \(Self.taskLabel(recovered))")
+        }
+        await autoLog.write("lifecycle", "engine start reconciled \(recoveredCount) interrupted task(s)")
+        await quotaResetCoordinator.openAdmission()
+        startPoller()
+        if gatewayAccounts == nil { startCredentialRenewalScheduler() }
+        startExpiryResetScheduler()
+    }
+
+    func cutoverListenerPort() async throws -> Int {
+        let settings = await settingsStore.get()
+        guard let port = await proxy?.port(), port == settings.proxyPort else {
+            throw CutoverError.portUnavailable
+        }
+        // The real catalog request goes through the same interactive routing gate as Codex.
+        guard verifiedRoutingState(settings: settings) == .enabled else { throw CutoverError.routingUnavailable }
+        return port
+    }
+
+    func restartCutoverListener(engine: CodexRoutingEngine) async throws {
+        guard (engine == .gateway) == (gatewayAccounts != nil) else { throw CutoverError.invalidState }
+        RuntimeHandoff.clearProxyURL()
+        await proxy?.stop()
+        proxy = nil
+        try await startListener(await settingsStore.get())
+        updateCodexBarWatcher()
+        if engine == .gateway {
+            credentialRenewalTask?.cancel()
+            credentialRenewalTask = nil
+        } else {
+            startCredentialRenewalScheduler()
+        }
+        emit(.snapshotChanged)
+    }
+
+    private func startListener(_ settings: Settings) async throws {
         let sink = EngineSink(engine: self)
         var proxyConfig = ProxyServer.Config()
         proxyConfig.port = settings.proxyPort
@@ -373,15 +438,11 @@ public actor AppEngine {
         }
         self.proxy = proxy
         if let url = await proxy.proxyURL() { RuntimeHandoff.writeProxyURL(url) }
+    }
 
-        // Store migration has completed in AccountStore's initializer. Archive due
-        // paused accounts before any periodic quota/reset/warm-up network work.
-        if gatewayAccounts == nil {
-            _ = await archiveDueAccounts()
-            await syncCodexBar()
-            await importNewestCodexAuthAccounts(includeLegacy: false)
-        }
-
+    private func updateCodexBarWatcher() {
+        watcher?.stop()
+        watcher = nil
         if gatewayAccounts == nil, CodexBarBridge.isPresent() {
             let watcher = CodexBarWatcher { [weak self] in
                 guard let self else { return }
@@ -390,29 +451,6 @@ public actor AppEngine {
             watcher.start()
             self.watcher = watcher
         }
-        let runningIDs = await taskRunner.runningIDs()
-        let storedTasks = await taskStore.all()
-        for task in storedTasks where runningIDs.contains(task.id) {
-            repositoryLeases[task.id] = Self.canonicalRepositoryPath(task.repoPath)
-        }
-        let reconciled = Self.interruptedTasks(in: storedTasks, running: runningIDs)
-        var recoveredCount = 0
-        for (before, after) in zip(storedTasks, reconciled) where before != after {
-            var recovered = after
-            let gitState = await GitProbe.repositoryState(at: recovered.repoPath)
-            if let runIndex = recovered.runs.indices.last {
-                recovered.runs[runIndex].headSHA = gitState?.headSHA
-                recovered.runs[runIndex].actualBranch = gitState?.branch
-            }
-            await taskStore.update(recovered)
-            recoveredCount += 1
-            await autoLog.write("lifecycle", "recovered interrupted task \(Self.taskLabel(recovered))")
-        }
-        await autoLog.write("lifecycle", "engine start reconciled \(recoveredCount) interrupted task(s)")
-        await quotaResetCoordinator.openAdmission()
-        startPoller()
-        if gatewayAccounts == nil { startCredentialRenewalScheduler() }
-        startExpiryResetScheduler()
     }
 
     public func stop() async {
@@ -479,10 +517,21 @@ public actor AppEngine {
     }
 
     func syncCodexBar(snapshot: Result<CodexBarBridge.ManagedAccountsSnapshot, CodexBarBridge.RosterReadError>) async {
-        guard case .success(let snapshot) = snapshot else { return }
+        let directory = CutoverFiles.directory(in: supportDir)
+        guard gatewayAccounts == nil, case .success(let snapshot) = snapshot,
+              let lease = try? CutoverLock(directory: directory, exclusive: false) else { return }
+        defer { withExtendedLifetime(lease) {} }
+        var transferred: Set<String> = []
+        do {
+            if let journal = try CutoverJournal.read(in: directory), journal.status != .rolledBack, journal.importWriteStarted {
+                transferred = Set(journal.imports.compactMap(\.codexID))
+            }
+        } catch { return }
         await reconcileManagedAccounts(
-            AccountImporter.codexBarAccounts(snapshot.accounts),
-            presentAccountIDs: snapshot.accountIDs
+            AccountImporter.codexBarAccounts(snapshot.accounts).filter {
+                !transferred.contains($0.credentialAccountID ?? $0.accountID)
+            },
+            presentAccountIDs: snapshot.accountIDs.union(transferred)
         )
     }
 
