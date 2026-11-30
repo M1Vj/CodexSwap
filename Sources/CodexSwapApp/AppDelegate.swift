@@ -57,7 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         static let openBoardAction = "OPEN_TASK_BOARD"
     }
 
-    private let engine = AppEngine(settingsStore: SettingsStoreBridge.shared)
+    private lazy var engine = AppEngine(settingsStore: SettingsStoreBridge.shared, gatewaySupervisor: gateway.supervisor)
     /// The engine owns the live store internally. This app-side handle uses the
     /// same default persistence path for settings-only writes until the engine
     /// exposes a dedicated usage-limit action. AccountStore serializes the
@@ -694,7 +694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             let item = NSMenuItem(title: label(for: acc), action: nil, keyEquivalent: "")
             let alias = acc.alias
-            let container = MenuRowContainer(row: row, width: 360, isEnabled: true, onSelect: { [weak self] in
+            let container = MenuRowContainer(row: row, width: 360, isEnabled: latest.routingEngine == .legacy, onSelect: { [weak self] in
                 self?.activateAccount(alias)
             }, onDoubleClick: { [weak self] in
                 Task { @MainActor in

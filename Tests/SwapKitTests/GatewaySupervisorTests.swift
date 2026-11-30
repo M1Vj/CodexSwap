@@ -16,6 +16,7 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertFalse(migrated.embeddedGatewayEnabled)
         XCTAssertEqual(migrated.port, 58_433)
         XCTAssertEqual(migrated.pollSeconds, 45)
+        XCTAssertEqual(migrated.engine, .legacy)
         XCTAssertEqual(migrated.connection.endpoint, "http://127.0.0.1:58433")
     }
 
@@ -194,7 +195,7 @@ final class GatewaySupervisorTests: XCTestCase {
         let supervisor = GatewaySupervisor(dataDirectory: directory, binary: binary, keys: keys)
         addTeardownBlock { await supervisor.stop() }
         let port = try freePort()
-        let settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port)
+        let settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port, engine: .gateway)
         let syntheticCatalog = Data(#"{"models":[{"slug":"synthetic-gateway-model"}]}"#.utf8)
         try await supervisor.writeModelCatalog(syntheticCatalog)
         await supervisor.configure(settings)
@@ -258,6 +259,48 @@ final class GatewaySupervisorTests: XCTestCase {
             "--header", "Host: foreign.invalid:\(port)", "--output", "/dev/null", "--write-out", "%{http_code}", catalogURL,
         ])
         XCTAssertEqual(String(decoding: rejected, as: UTF8.self), "421")
+
+        var proxyConfig = ProxyServer.Config()
+        proxyConfig.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "invalid"),
+            codexSlugs: CodexCatalogSlugCache(loader: { ["gpt-5.4"] })
+        )
+        let proxy = ProxyServer(store: AccountStore(url: directory.appendingPathComponent("empty-accounts.json")),
+                                config: proxyConfig,
+                                settingsProvider: { .default }, gatewaySupervisor: supervisor,
+                                gatewaySettings: store, gatewaySelected: true)
+        addTeardownBlock { await proxy.stop() }
+        try await proxy.start()
+        let boundProxyPort = await proxy.port()
+        let proxyPort = try XCTUnwrap(boundProxyPort)
+        XCTAssertFalse([58432, 8317, URL(string: DispatcherUpstream.defaultBaseURL)!.port!, port].contains(proxyPort))
+        let proxyOrigin = "http://127.0.0.1:\(proxyPort)"
+        let catalogPath = "/backend-api/codex/models"
+        let proxiedCatalog = try runCurl(directory: directory, arguments: ["--fail", proxyOrigin + catalogPath])
+        XCTAssertEqual(proxiedCatalog, syntheticCatalog)
+
+        let responsesPath = "/backend-api/codex/responses"
+        var request = URLRequest(url: URL(string: settings.connection.endpoint + responsesPath)!, timeoutInterval: 4)
+        request.httpMethod = "POST"
+        request.httpBody = Data(#"{"model":"gpt-5.4","input":"synthetic no credentials","stream":true}"#.utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(clientKey)", forHTTPHeaderField: "Authorization")
+        let (directError, directResponse) = try await session.data(for: request)
+        request.url = URL(string: proxyOrigin + responsesPath)!
+        request.setValue("Bearer synthetic-native-auth", forHTTPHeaderField: "Authorization")
+        let (relayedError, relayedResponse) = try await session.data(for: request)
+        let directStatus = try XCTUnwrap((directResponse as? HTTPURLResponse)?.statusCode)
+        let proxyStatus = try XCTUnwrap((relayedResponse as? HTTPURLResponse)?.statusCode)
+        XCTAssertGreaterThanOrEqual(directStatus, 400)
+        XCTAssertNotEqual(directStatus, 401, "the SDK should accept the gateway client key")
+        XCTAssertEqual(proxyStatus, directStatus)
+        XCTAssertEqual(relayedError, directError)
+        XCTAssertFalse(relayedError.isEmpty)
+
+        await proxy.stop()
+        XCTAssertFalse(canConnectLoopback(port: proxyPort))
+        print("Gateway cutover smoke: proxy test port closed, catalog 200 byte-for-byte, no-credential Responses \(proxyStatus) byte-for-byte")
         session.invalidateAndCancel()
         await supervisor.stop()
         XCTAssertEqual(kill(try XCTUnwrap(pid), 0), -1)
@@ -358,6 +401,11 @@ final class GatewaySupervisorTests: XCTestCase {
         await supervisor.refreshAccounts()
         let enabled = await supervisor.runtime.connection.accounts.first?.disabled
         XCTAssertEqual(enabled, false)
+        try await management.setPriority(7, for: account)
+        let savedCredential = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(contentsOf: authFile)) as? [String: Any]
+        )
+        XCTAssertEqual(savedCredential["priority"] as? Int, 7)
         try await management.remove(account)
         await supervisor.refreshAccounts()
         let remaining = await supervisor.runtime.connection.accounts
