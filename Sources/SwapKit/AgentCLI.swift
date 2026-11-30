@@ -680,6 +680,7 @@ public struct AgentCLI: Sendable {
     private let configManager: CodexConfigManager
     private let supportDir: URL
     private let engine: AppEngine
+    private let gatewayAccounts: GatewayCodexAccounts?
     private let runtimeURLProvider: @Sendable () -> URL?
     private let managedRosterURLProvider: @Sendable () -> URL
     /// Test-only interleaving seam used to model another store/process changing
@@ -735,12 +736,15 @@ public struct AgentCLI: Sendable {
         self.runtimeURLProvider = runtimeURLProvider
         self.managedRosterURLProvider = managedRosterURLProvider
         self.beforeUsageLimitWrite = beforeUsageLimitWrite
+        let gatewaySource = GatewayCodexAccounts(supportDirectory: supportDir, legacyStore: store)
+        self.gatewayAccounts = gatewaySource.isSelected ? gatewaySource : nil
         let coordinator = QuotaResetCoordinator(
             accountStore: store,
             settings: { await settingsStore.get() },
             resetService: resetService,
             usageService: usageService,
-            pendingRecordURL: supportDir.appendingPathComponent("pending-quota-reset.json")
+            pendingRecordURL: supportDir.appendingPathComponent("pending-quota-reset.json"),
+            gatewayAccounts: gatewaySource
         )
         self.engine = AppEngine(
             store: store,
@@ -750,7 +754,8 @@ public struct AgentCLI: Sendable {
             warmupService: warmupService,
             quotaResetCoordinator: coordinator,
             taskStore: TaskStore(url: supportDir.appendingPathComponent("tasks.json")),
-            supportDir: supportDir
+            supportDir: supportDir,
+            gatewayAccounts: gatewaySource
         )
     }
 
@@ -811,6 +816,17 @@ public struct AgentCLI: Sendable {
     """
 
     private func execute(_ command: AgentCLICommand) async throws -> AgentCLIResult {
+        if gatewayAccounts != nil {
+            switch command.operation {
+            case .accountsImport, .accountsReconcile, .accountSwitch, .accountSticky,
+                 .accountUsageLimitSet, .accountRank, .accountArchive, .accountRestore, .accountRemove:
+                return AgentCLIResult(envelope: .failure(command: command.canonicalName,
+                    code: "gateway_control_unsupported", message: "This control requires legacy account routing"),
+                    exitCode: .unavailable)
+            default:
+                break
+            }
+        }
         switch command.operation {
         case .help:
             return AgentCLIResult(envelope: .success(command: command.canonicalName), exitCode: .ok)
@@ -887,9 +903,12 @@ public struct AgentCLI: Sendable {
     }
 
     private func roster() async -> AgentAccountRoster {
-        let active = await store.activeAccounts()
-        let archived = await store.archivedAccounts()
-        let accounts = active + archived
+        let accounts: [Account]
+        if let gatewayAccounts {
+            accounts = await gatewayAccounts.all()
+        } else {
+            accounts = await store.activeAccounts() + store.archivedAccounts()
+        }
         let privateValues = Set(accounts.flatMap { [$0.email, $0.accountID, $0.accessToken, $0.refreshToken, $0.idToken] })
         var usedAliases = Set<String>()
         var entries: [AgentAccountEntry] = []
@@ -948,12 +967,13 @@ public struct AgentCLI: Sendable {
             "draining": .bool(draining.contains(entry.account.alias)),
         ]
         let credentialOwner: String
-        switch entry.account.credentialSource?.kind {
-        case .managedHome: credentialOwner = "codexbar_managed"
-        case .standaloneHome: credentialOwner = "codexswap_standalone"
-        case .nativeAuth: credentialOwner = "external_native"
-        case .legacySnapshot: credentialOwner = "legacy_snapshot"
-        case .unknown, nil: credentialOwner = "unknown"
+        switch (gatewayAccounts != nil, entry.account.credentialSource?.kind) {
+        case (true, _): credentialOwner = "gateway"
+        case (_, .managedHome): credentialOwner = "codexbar_managed"
+        case (_, .standaloneHome): credentialOwner = "codexswap_standalone"
+        case (_, .nativeAuth): credentialOwner = "external_native"
+        case (_, .legacySnapshot): credentialOwner = "legacy_snapshot"
+        case (_, .unknown), (_, nil): credentialOwner = "unknown"
         }
         let logicalAccountID = entry.account.accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         let credentialAccountID = entry.account.credentialAccountID?
@@ -1178,7 +1198,7 @@ public struct AgentCLI: Sendable {
 
     private func status(_ command: AgentCLICommand) async -> AgentCLIResult {
         let settings = await settingsStore.get()
-        await store.setStrategy(settings.rotationStrategy)
+        if gatewayAccounts == nil { await store.setStrategy(settings.rotationStrategy) }
         let snapshot = await engine.snapshot()
         let accountRoster = await roster()
         let activeCount = accountRoster.entries.filter { !$0.account.isArchived }.count
@@ -1194,7 +1214,7 @@ public struct AgentCLI: Sendable {
                 "port": .integer(runtimeURL?.port ?? 0),
             ]),
             "routing": Self.routingValue(snapshot.routingState),
-            "strategy": .string(snapshot.strategy.rawValue),
+            "strategy": .string((gatewayAccounts == nil ? snapshot.strategy : .roundRobin).rawValue),
             "activeRef": activeRef.map(AgentCLIJSONValue.string) ?? .null,
             "stickyRef": stickyRef.map(AgentCLIJSONValue.string) ?? .null,
             "drainingRefs": .array(drainingRefs.map(AgentCLIJSONValue.string)),
@@ -1221,9 +1241,9 @@ public struct AgentCLI: Sendable {
 
     private func accountsList(_ command: AgentCLICommand) async -> AgentCLIResult {
         let accountRoster = await roster()
-        let active = await store.activeAlias()
-        let sticky = await store.stickyAlias()
-        let draining = await store.currentDrainingAliases()
+        let active = gatewayAccounts == nil ? await store.activeAlias() : nil
+        let sticky = gatewayAccounts == nil ? await store.stickyAlias() : nil
+        let draining = gatewayAccounts == nil ? await store.currentDrainingAliases() : []
         let accounts = accountRoster.entries.map { accountView($0, activeAlias: active, stickyAlias: sticky, draining: draining) }
         let data: AgentCLIJSONValue = .object([
             "accounts": .array(accounts),
@@ -1235,7 +1255,13 @@ public struct AgentCLI: Sendable {
     private func accountsShow(target: String, command: AgentCLICommand) async -> AgentCLIResult {
         let accountRoster = await roster()
         guard let entry = accountRoster.resolve(target) else { return missingAccount(command: command.canonicalName) }
-        let data = accountView(entry, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(), draining: await store.currentDrainingAliases())
+        let data: AgentCLIJSONValue
+        if gatewayAccounts != nil {
+            data = accountView(entry)
+        } else {
+            data = accountView(entry, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(),
+                               draining: await store.currentDrainingAliases())
+        }
         return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
     }
 
@@ -1549,6 +1575,18 @@ public struct AgentCLI: Sendable {
         if command.options.dryRun {
             return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object(["ref": .string(entry.reference), "wouldEnable": .bool(enabled)])), exitCode: .ok)
         }
+        if let gatewayAccounts {
+            do {
+                try await gatewayAccounts.setDisabled(!enabled, alias: entry.account.alias)
+                let refreshed = (await roster()).entries.first { $0.reference == entry.reference }
+                guard let refreshed, refreshed.account.routingEnabled == enabled else { throw GatewayError.invalidResponse }
+                return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(refreshed)), exitCode: .ok)
+            } catch {
+                return AgentCLIResult(envelope: .failure(command: command.canonicalName,
+                    code: "gateway_control_unavailable", message: "Gateway routing change could not be verified"),
+                    exitCode: .unavailable)
+            }
+        }
         await engine.setAccountRouting(entry.account.alias, enabled: enabled)
         let refreshed = (await roster()).entries.first(where: { $0.account.alias == entry.account.alias }) ?? entry
         return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(refreshed, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(), draining: await store.currentDrainingAliases())), exitCode: .ok)
@@ -1659,9 +1697,11 @@ public struct AgentCLI: Sendable {
     }
 
     private func quotaReport(_ command: AgentCLICommand) async throws -> AgentCLIResult {
-        let accounts = await hydratedManagedAccounts(await store.activeAccounts())
+        let accounts = gatewayAccounts == nil
+            ? await hydratedManagedAccounts(await store.activeAccounts())
+            : await gatewayAccounts?.all() ?? []
         let service = QuotaReportService(usageService: usageService, resetService: resetService)
-        let activeAlias = await store.activeAlias()
+        let activeAlias = gatewayAccounts == nil ? await store.activeAlias() : nil
         let report = try await service.fetch(accounts: accounts, activeAlias: activeAlias)
         let reportOrder = accounts.sorted { lhs, rhs in
             let lhsActive = activeAlias.map { lhs.alias.caseInsensitiveCompare($0) == .orderedSame } ?? false
@@ -1674,12 +1714,19 @@ public struct AgentCLI: Sendable {
         let fetchedAt = Date()
         for (account, accountReport) in zip(reportOrder, report.accounts) where accountReport.usageStatus == .ok && !accountReport.windows.isEmpty {
             let usageWindows = accountReport.windows.map(UsageWindow.init)
+            if let gatewayAccounts {
+                await gatewayAccounts.observe(account, windows: usageWindows)
+                var observed = account
+                observed.usage = usageWindows
+                await warmupService.observeUsage(for: observed, now: fetchedAt)
+                continue
+            }
             await store.updateUsage(account.alias, windows: usageWindows)
             if let updated = await store.account(account.alias) {
                 await warmupService.observeUsage(for: updated, now: fetchedAt)
             }
         }
-        _ = await store.expireCooldowns(now: fetchedAt)
+        if gatewayAccounts == nil { _ = await store.expireCooldowns(now: fetchedAt) }
         let privateValues = Set(accounts.flatMap { [$0.email, $0.accountID, $0.accessToken, $0.refreshToken, $0.idToken] })
         let rosterEntries = await roster().entries
         let reportRefs = reportOrder.compactMap { account in rosterEntries.first(where: { $0.account.alias == account.alias })?.reference }
@@ -1769,9 +1816,12 @@ public struct AgentCLI: Sendable {
             return AgentCLIResult(envelope: .failure(command: command.canonicalName, code: "runtime_unavailable", message: "running loopback proxy is required for warm-up", data: data), exitCode: .unavailable)
         }
         if command.options.dryRun {
+            let observed = await gatewayAccounts?.refreshUsage(using: usageService)
+            let observations = Dictionary(uniqueKeysWithValues: (observed ?? []).map { ($0.alias, $0) })
             let eligible = activeEntries.filter {
-                AppEngine.quotaWarmupEligible($0.account, settings: settings)
-                    && QuotaWarmupService.usageAllowsWarmup($0.account)
+                let account = observations[$0.account.alias] ?? $0.account
+                return AppEngine.quotaWarmupEligible(account, settings: settings)
+                    && QuotaWarmupService.usageAllowsWarmup(account)
             }
             let eligibleRefs = Set(eligible.map(\.reference))
             let reports = activeEntries.map { entry in
@@ -1795,7 +1845,10 @@ public struct AgentCLI: Sendable {
             proxyURL: runtimeURL,
             store: store,
             settings: settings,
-            warmupService: warmupService
+            warmupService: warmupService,
+            gatewayAccounts: gatewayAccounts,
+            usageService: usageService,
+            gatewayRoster: gatewayAccounts == nil ? nil : activeEntries.map(\.account)
         )
         let statuses = report.accounts
         let reports = activeEntries.enumerated().map { index, entry in
@@ -1862,8 +1915,10 @@ public struct AgentCLI: Sendable {
         }
 
         if command.options.dryRun {
-            let eligible = AppEngine.quotaWarmupEligible(entry.account, settings: settings)
-                && QuotaWarmupService.usageAllowsWarmup(entry.account)
+            let observed = await gatewayAccounts?.refreshUsage(using: usageService, aliases: [entry.account.alias]).first
+            let account = observed ?? entry.account
+            let eligible = AppEngine.quotaWarmupEligible(account, settings: settings)
+                && QuotaWarmupService.usageAllowsWarmup(account)
             let data: AgentCLIJSONValue = .object([
                 "status": .string("dryRun"),
                 "ref": .string(ref),
@@ -1876,13 +1931,16 @@ public struct AgentCLI: Sendable {
             return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
         }
 
-        _ = await store.expireCooldowns()
+        if gatewayAccounts == nil { _ = await store.expireCooldowns() }
         let report = await HeadlessWarmup.run(
             proxyURL: runtimeURL,
             store: store,
             settings: settings,
             warmupService: warmupService,
-            targetAliases: [entry.account.alias]
+            targetAliases: [entry.account.alias],
+            gatewayAccounts: gatewayAccounts,
+            usageService: usageService,
+            gatewayRoster: gatewayAccounts == nil ? nil : [entry.account]
         )
         let accountStatus = report.accounts.first?.status.rawValue ?? "skipped"
         let data: AgentCLIJSONValue = .object([

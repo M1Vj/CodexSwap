@@ -1008,6 +1008,8 @@ public actor ProxyServer {
         public var port: Int = 0
         public var upstream: URL = URL(string: "https://chatgpt.com")!
         public var apiUpstream: URL = URL(string: "https://api.openai.com")!
+        var gatewayRoute: (@Sendable () async -> GatewayProxyRoute)?
+        var dispatcherCatalog = DispatcherCatalogCache.shared
         public init() {}
     }
 
@@ -1030,6 +1032,9 @@ public actor ProxyServer {
     private let config: Config
     private let group: MultiThreadedEventLoopGroup
     private let httpClient: HTTPClient
+    private let gatewayHTTPClient: HTTPClient?
+    private let gatewayRoute: (@Sendable () async -> GatewayProxyRoute)?
+    private let gatewayWarmupAccount: (@Sendable (String) async -> Account?)?
     private let burn = RefreshBurnGuard()
     private let upstreamRateLimitBackoff = UpstreamRateLimitBackoff()
 
@@ -1088,7 +1093,11 @@ public actor ProxyServer {
         telemetry: UsageTelemetryStore? = nil,
         diagnosticsLog: DiagnosticsLog = .shared,
         routingLog: RoutingDecisionLog? = nil,
-        standaloneCredentialRenewal: @escaping @Sendable (Account, Bool) async -> StandaloneCredentialRenewalResult = { _, _ in .notOwned }
+        standaloneCredentialRenewal: @escaping @Sendable (Account, Bool) async -> StandaloneCredentialRenewalResult = { _, _ in .notOwned },
+        gatewaySupervisor: GatewaySupervisor? = nil,
+        gatewaySettings: GatewaySettingsStore = GatewaySettingsStore(),
+        gatewaySelected: Bool = false,
+        gatewayWarmupAccount: (@Sendable (String) async -> Account?)? = nil
     ) {
         self.routingEnabledProvider = routingEnabledProvider
         self.store = store
@@ -1103,13 +1112,37 @@ public actor ProxyServer {
         self.diagnosticsLog = diagnosticsLog
         self.routingLog = routingLog ?? RoutingDecisionLog()
         self.verbose = verbose
-        self.group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        self.group = group
         var cfg = HTTPClient.Configuration()
         cfg.timeout = .init(connect: .seconds(15))
         cfg.httpVersion = .http1Only
         // Parallel Codex and T3 streams can occupy the default eight HTTP/1 slots.
         cfg.connectionPool.concurrentHTTP1ConnectionsPerHostSoftLimit = 32
         self.httpClient = HTTPClient(eventLoopGroupProvider: .shared(group), configuration: cfg)
+        cfg.redirectConfiguration = .disallow
+        cfg.connectionPool.retryConnectionEstablishment = false
+        let supervisedRoute: (@Sendable () async -> GatewayProxyRoute)?
+        if gatewaySelected {
+            supervisedRoute = { @Sendable in
+                guard let gatewaySupervisor else { return .unavailable }
+                do {
+                    guard let settings = try gatewaySettings.load(), settings.engine == .gateway else { return .unavailable }
+                    guard settings.embeddedGatewayEnabled else { return .unavailable }
+                    return .gateway(try await gatewaySupervisor.proxyTarget(port: settings.port))
+                } catch {
+                    return .unavailable
+                }
+            }
+        } else {
+            supervisedRoute = nil
+        }
+        let gatewayRoute = config.gatewayRoute ?? supervisedRoute
+        self.gatewayRoute = gatewayRoute
+        self.gatewayHTTPClient = gatewayRoute.map { _ in
+            HTTPClient(eventLoopGroupProvider: .shared(group), configuration: cfg)
+        }
+        self.gatewayWarmupAccount = gatewayWarmupAccount
     }
 
     public func port() -> Int? { boundPort }
@@ -1317,6 +1350,7 @@ public actor ProxyServer {
         for task in tasks { task.cancel() }
         if !httpClientShutdown {
             httpClientShutdown = true
+            try? await gatewayHTTPClient?.shutdown()
             try? await httpClient.shutdown()
         }
         for task in tasks { await task.value }
@@ -1382,6 +1416,10 @@ public actor ProxyServer {
     // MARK: - Connection handling
 
     private func handleConnection(_ connection: NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>) async throws {
+        let gatewayCancellation = gatewayRoute.map { _ in GatewayRelayCancellation() }
+        if let gatewayCancellation {
+            connection.channel.closeFuture.whenComplete { _ in gatewayCancellation.close() }
+        }
         try await connection.executeThenClose { inbound, outbound in
             var iterator = inbound.makeAsyncIterator()
             while let first = try await iterator.next() {
@@ -1418,7 +1456,8 @@ public actor ProxyServer {
                     }
                 }
                 let bodyData = body.bytes
-                try await self.serveRequest(head: head, body: bodyData, outbound: outbound)
+                try await self.serveRequest(head: head, body: bodyData, outbound: outbound,
+                                            gatewayCancellation: gatewayCancellation)
             }
         }
     }
@@ -1455,7 +1494,8 @@ public actor ProxyServer {
     private func serveRequest(
         head: HTTPRequestHead,
         body: Data,
-        outbound: NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>
+        outbound: NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>,
+        gatewayCancellation: GatewayRelayCancellation?
     ) async throws {
         let (rawPath, query) = splitPathQuery(head.uri)
         if isWebSocketPrewarmRequest(headers: head.headers, method: head.method, path: rawPath) {
@@ -1474,7 +1514,7 @@ public actor ProxyServer {
             alphaResolution = AlphaBridge.resolveEntry(
                 in: body,
                 contentEncoding: head.headers.first(name: "Content-Encoding"),
-                catalog: await DispatcherCatalogCache.shared.mergedBridgedModels(settings: settings, httpClient: self.httpClient)
+                catalog: await config.dispatcherCatalog.mergedBridgedModels(settings: settings, httpClient: self.httpClient)
             )
         } else {
             alphaResolution = .none
@@ -1564,6 +1604,62 @@ public actor ProxyServer {
         // warm-up requests carry their headers and are unaffected.
         if refusesInteractiveTraffic(mode: mode, routingEnabled: await routingEnabledProvider()) {
             try await writeError(outbound, status: .serviceUnavailable, message: "CodexSwap routing is disabled; enable \"Route Codex through CodexSwap\" in Settings")
+            return
+        }
+
+        let gateway = await gatewayRoute?() ?? .legacy
+        if case .legacy = gateway {
+            // Legacy account selection below.
+        } else {
+            guard loopbackOnly, GatewayProxyRoute.accepts(method: head.method, path: rawPath) else {
+                try await writeError(outbound, status: .notFound, message: "Unsupported Codex gateway route")
+                return
+            }
+            guard case .gateway(let target) = gateway, let gatewayHTTPClient, let gatewayCancellation else {
+                try await writeError(outbound, status: .badGateway, message: "CodexSwap embedded gateway is unavailable")
+                return
+            }
+            try await gatewayCancellation.run {
+                let request: HTTPClientRequest
+                if case .warmup(let alias) = mode {
+                    guard rawPath == "/backend-api/codex/responses",
+                          head.headers.first(name: "Authorization") == "Bearer local-loopback-only",
+                          let account = await self.gatewayWarmupAccount?(alias),
+                          account.routingEnabled, !account.accessToken.isEmpty,
+                          !account.isAccessTokenExpired(now: Date()) else {
+                        try await self.writeError(outbound, status: .serviceUnavailable,
+                                                  message: "Gateway warm-up account is unavailable")
+                        return
+                    }
+                    let url = await self.targetURL(for: rawPath, query: query)
+                    request = GatewayProxyRelay.warmupRequest(head: head, body: body, account: account, url: url)
+                } else {
+                    request = GatewayProxyRelay.request(head: head, body: body, target: target)
+                }
+                let response: HTTPClientResponse
+                do {
+                    response = try await gatewayHTTPClient.execute(request, timeout: .seconds(600))
+                } catch {
+                    try Task.checkCancellation()
+                    try await self.writeError(outbound, status: .badGateway,
+                                              message: "CodexSwap could not reach the selected gateway route")
+                    return
+                }
+                if head.method == .GET, rawPath == "/backend-api/codex/models", response.status == .ok,
+                   response.headers.first(name: "Content-Encoding") == nil {
+                    let models = await self.config.dispatcherCatalog.routableDispatcherModels(httpClient: self.httpClient)
+                    if !models.isEmpty {
+                        let catalog = try await self.collect(response.body, cap: Self.codexModelsCatalogByteCap)
+                        let merged = DispatcherUpstream.mergingDispatcherSlugs(
+                            upstreamCatalogBody: Data(buffer: catalog), dispatcherModels: models
+                        )
+                        try await self.deliverBuffered(outbound, status: response.status, headers: response.headers,
+                                                       body: merged.map { ByteBuffer(data: $0) } ?? catalog)
+                        return
+                    }
+                }
+                try await GatewayProxyRelay.write(response, to: outbound)
+            }
             return
         }
 
@@ -2849,7 +2945,7 @@ public actor ProxyServer {
         requestCategory: UsageTelemetryRequestCategory
     ) async throws -> ProxyAttemptResult {
         let upstreamCatalog = try await collect(resp.body, cap: Self.codexModelsCatalogByteCap)
-        let dispatcherModels = await DispatcherCatalogCache.shared.routableDispatcherModels(httpClient: self.httpClient)
+        let dispatcherModels = await config.dispatcherCatalog.routableDispatcherModels(httpClient: self.httpClient)
         let bodyToDeliver: ByteBuffer
         var headersToDeliver = resp.headers
         if let merged = DispatcherUpstream.mergingDispatcherSlugs(

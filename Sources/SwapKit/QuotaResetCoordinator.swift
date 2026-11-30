@@ -39,6 +39,7 @@ public actor QuotaResetCoordinator {
     }
 
     private let accountStore: AccountStore
+    private let gatewayAccounts: GatewayCodexAccounts?
     private let settings: @Sendable () async -> Settings
     private let resetService: any QuotaResetServing
     private let usageService: any UsageFetching
@@ -65,9 +66,11 @@ public actor QuotaResetCoordinator {
         uuid: @escaping @Sendable () -> UUID = UUID.init,
         allowPersistence: @escaping @Sendable (Bool) -> Bool = { _ in true },
         filesystemTransactionHook: @escaping @Sendable () -> Void = {},
-        diagnosticsLog: DiagnosticsLog = .shared
+        diagnosticsLog: DiagnosticsLog = .shared,
+        gatewayAccounts: GatewayCodexAccounts? = nil
     ) {
         self.accountStore = accountStore
+        self.gatewayAccounts = gatewayAccounts?.isSelected == true ? gatewayAccounts : nil
         self.settings = settings
         self.resetService = resetService
         self.usageService = usageService
@@ -81,6 +84,26 @@ public actor QuotaResetCoordinator {
     }
 
     public func currentClockDate() -> Date { clock() }
+
+    private func quotaAccounts() async -> [Account] {
+        if let gatewayAccounts { return await gatewayAccounts.all() }
+        _ = await accountStore.archiveDueAccounts()
+        return await accountStore.activeAccounts()
+    }
+
+    private func quotaAccount(_ alias: String, hydrate: Bool = true) async -> Account? {
+        if let gatewayAccounts { return await gatewayAccounts.account(alias) }
+        if hydrate { return await accountStore.hydrateFromManagedHome(alias) }
+        return await accountStore.account(alias)
+    }
+
+    private func recordUsage(_ account: Account, windows: [UsageWindow]) async {
+        if let gatewayAccounts {
+            await gatewayAccounts.observe(account, windows: windows)
+        } else {
+            await accountStore.updateUsage(account.alias, windows: windows)
+        }
+    }
     public func cachedCreditSnapshots() -> [String: ResetCreditSnapshot] { snapshots }
     public func cachedStatuses() -> [String: QuotaResetCoordinatorStatus] { statuses }
 
@@ -123,13 +146,12 @@ public actor QuotaResetCoordinator {
         // A refresh can be triggered independently of the engine poller (for
         // example by a CodexBar roster watcher), so reconcile due archives before
         // selecting accounts for any quota request.
-        _ = await accountStore.archiveDueAccounts()
         let refreshGeneration = generation ?? reserveOperationGeneration()
         latestRefreshGeneration = max(latestRefreshGeneration, refreshGeneration)
-        let selected = await accountStore.activeAccounts().filter { aliases?.contains($0.alias) ?? true }
+        let selected = await quotaAccounts().filter { aliases?.contains($0.alias) ?? true }
         var failureCount = 0
         for account in selected {
-            guard let fresh = await accountStore.hydrateFromManagedHome(account.alias), !fresh.accessToken.isEmpty else {
+            guard let fresh = await quotaAccount(account.alias), !fresh.accessToken.isEmpty else {
                 failureCount += 1
                 statuses[account.alias] = .failed
                 snapshots.removeValue(forKey: account.alias)
@@ -192,14 +214,14 @@ public actor QuotaResetCoordinator {
             return result
         }
         // Keep direct reset callers on the same archive boundary as the poller.
-        _ = await accountStore.archiveDueAccounts()
+        if gatewayAccounts == nil { _ = await accountStore.archiveDueAccounts() }
         let normalizedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedAlias.isEmpty else {
             let result: ResetAttemptResult = .accountUnavailable
             recordResetResult(result, correlationID: correlationID, startedAt: startedAt)
             return result
         }
-        guard let currentAccount = await accountStore.account(normalizedAlias), !currentAccount.isArchived else {
+        guard let currentAccount = await quotaAccount(normalizedAlias, hydrate: false), !currentAccount.isArchived else {
             let result: ResetAttemptResult = .accountUnavailable
             recordResetResult(result, correlationID: correlationID, startedAt: startedAt)
             return result
@@ -269,7 +291,7 @@ public actor QuotaResetCoordinator {
 
     private func performReset(alias normalizedAlias: String, trigger: Trigger, generation: UInt64) async -> ResetAttemptResult {
         guard !admissionClosed, !Task.isCancelled else { return .cancelled }
-        guard let account = await accountStore.hydrateFromManagedHome(normalizedAlias),
+        guard let account = await quotaAccount(normalizedAlias),
               !account.isArchived,
               !account.accessToken.isEmpty else {
             return .accountUnavailable
@@ -314,7 +336,7 @@ public actor QuotaResetCoordinator {
                     return .networkFailure
                 }
                 guard !usageWindows.isEmpty else { return .nothingToReset }
-                await accountStore.updateUsage(normalizedAlias, windows: usageWindows)
+                await recordUsage(account, windows: usageWindows)
                 expiryUsageWindows = usageWindows
                 let benefitNow = clock()
                 let hasBenefit = usageWindows.contains { w in
@@ -364,7 +386,7 @@ public actor QuotaResetCoordinator {
                     return .networkFailure
                 }
                 guard !usageWindows.isEmpty else { return .nothingToReset }
-                await accountStore.updateUsage(normalizedAlias, windows: usageWindows)
+                await recordUsage(account, windows: usageWindows)
                 expiryUsageWindows = usageWindows
                 let benefitNow = clock()
                 let hasBenefit = usageWindows.contains { w in
@@ -379,8 +401,9 @@ public actor QuotaResetCoordinator {
 
         // Pre-redemption fresh policy & cancellation checks:
         guard !admissionClosed, !Task.isCancelled else { return .cancelled }
-        guard let currentAccount = await accountStore.hydrateFromManagedHome(normalizedAlias),
+        guard let currentAccount = await quotaAccount(normalizedAlias),
               !currentAccount.isArchived,
+              gatewayAccounts == nil || currentAccount.telemetryID == account.telemetryID,
               !currentAccount.accessToken.isEmpty else {
             return .accountUnavailable
         }
@@ -466,7 +489,7 @@ public actor QuotaResetCoordinator {
             outcome = .failed
         }
         if let windows = try? await usageService.fetch(accessToken: account.accessToken, accountID: account.accountID) {
-            await accountStore.updateUsage(record.alias, windows: windows)
+            await recordUsage(account, windows: windows)
         }
         return outcome
     }
@@ -501,7 +524,7 @@ public actor QuotaResetCoordinator {
             if generation == latestRefreshGeneration { statuses[alias] = .failed }
         }
         if let windows = try? await usageService.fetch(accessToken: account.accessToken, accountID: account.accountID) {
-            await accountStore.updateUsage(alias, windows: windows)
+            await recordUsage(account, windows: windows)
         }
         if provedTerminal {
             _ = clearPending(alias: alias)

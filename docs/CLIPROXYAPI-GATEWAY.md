@@ -8,6 +8,25 @@ The **Providers** menu and `swapd agent gateway status|accounts --json` read the
 
 CLIProxyAPI provides the standard routes on the SDK listener. CodexSwap adds `GET /backend-api/codex/models` on that listener. The app copies the local Codex catalog to `models.json` when the preview starts or restarts. The route returns a JSON 404 while the file is absent.
 
+## Codex routing engine
+
+`gateway-settings.json` stores the `engine` value. Missing values default to `legacy`, so enabling the embedded preview alone leaves inference on the existing Swift engine. The credential-transfer cutover selects `gateway` and restarts CodexSwap. The Swift proxy still owns the native Codex port, `127.0.0.1:58432` by default.
+
+- The existing Alpha and dispatcher branches resolve free models first. Ambiguous selections keep their existing error. Native Codex HTTP Responses, compact, search and models go to the embedded port. The supported `/v1` equivalents also go through the embedded listener. The Swift listener still returns 426 for Responses WebSocket upgrades so Codex can use HTTP fallback.
+- The native proxy already replaced caller authorization with the selected account bearer in legacy mode. In gateway mode it supplies the gateway client bearer and the gateway's loopback Host. It removes caller credentials, the caller's ChatGPT account ID, hop-by-hop headers and the local task/warm-up headers. CLIProxyAPI selects and authenticates the inference account. The relay streams responses as they arrive, closes the upstream request when the client disconnects and returns 502 before response headers if the gateway is unavailable. Alpha model detection still uses the existing bounded request aggregation.
+- The native models route reads the published catalog from the gateway and adds the same routable dispatcher slugs as legacy. When there are no dispatcher entries to add, the gateway response streams through as published.
+- Codex usage windows and reset credits use the access token from the current owner-only Codex credential file under `Gateway/auth`. The Swift adapter reads those files without refreshing or writing them. Account-targeted warm-up uses the same file and sends the existing warm-up request directly to ChatGPT so it spends quota for the selected account. The process retains its existing loopback URL and sends its existing placeholder bearer. Ordinary inference always uses the gateway.
+
+| Account control | Gateway mode |
+| --- | --- |
+| Set priority | Signed `PATCH /v8/management/credentials/fields`. Providers offers **Set Priority…** and `swapd priority <alias> <integer>` uses the same operation. |
+| Enable or disable | Signed `PATCH /v8/management/credentials/status`. Available from Providers, account settings and `swapd agent account routing`. |
+| Sticky lock, manual active account, drag-and-drop rank | CLIProxyAPI has no equivalent hard account pin or atomic ordered-roster update. Its round-robin strategy applies within the available priority tier. |
+| Local usage caps, Smart Switch, task-scoped account reservations | These apply to Swift account selection. Gateway mode suspends account-scoped Task Board admission. |
+| Local archive and credential-owner actions | Use the gateway's Providers controls for gateway credentials. |
+
+`swapd agent` keeps the status, account, quota, warm-up and reset envelopes. The gateway owns selection, so active/sticky references are empty. Gateway account rows use the existing `credentialOwner` field and stable opaque references. Quota reports fetch usage and credits for the gateway roster. Standalone `swapd proxy` and `swapd run` require legacy routing. In gateway mode the running menu-bar app owns the proxy and the embedded process.
+
 ## Security
 
 CodexSwap keeps separate random 32-byte client and management keys in Keychain. The owner-only `config.yaml` contains the client key in `access.api-keys` and the management key's bcrypt hash. The SDK requires client authentication for inference, including Codex Responses WebSockets. Local harness setup can read the client key through `GatewaySupervisor.embeddedClientAPIKey()`. Credentials live under the gateway's own `auth` directory. Request logs and usage statistics are disabled. The supervisor discards SDK stdout and keeps a capped, redacted `stderr.log`.
@@ -17,6 +36,8 @@ All HTTP routes on the main listener require a loopback Host header for the conf
 Before each embedded management request, CodexSwap sends a fresh random nonce to `GET /healthz` and verifies the gateway's HMAC-SHA256 proof. The response also supplies a random single-use challenge. CodexSwap signs the challenge, HTTP method, raw path and query, and SHA-256 digest of the request body with the management key. The gateway consumes each challenge atomically, expires it after 60 seconds, and retains up to 256 outstanding challenges. It buffers signed request bodies up to 4 MiB.
 
 The raw management key travels to the bundled child through its launch environment. The child clears the key and per-launch proof secret from its environment at startup. For signed requests, the gateway removes inbound credential headers and supplies the raw key to the SDK's bcrypt check inside the same process. The loopback management requests carry only the challenge and signature as credentials.
+
+The wrapper supplies the internal SDK credential only to registered management routes. The pinned SDK passes headers from its v0 fallback dispatcher to plugins, so the wrapper returns 404 for signed fallback routes. Registered v8 OAuth entry points still serve supported plugins.
 
 The supervisor publishes the proof secret in owner-only `instance.json` after the first verified snapshot so `swapd` can verify the same instance. The protocol assumes the bundled executable, the owner-only `0700` data directory, and Keychain can be trusted. Same-user processes that can read the data directory or Keychain or inspect either process are outside this threat model. On loopback HTTP, an intermediary can see management payloads and responses or relay the exact signed request before its first use.
 

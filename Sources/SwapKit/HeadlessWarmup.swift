@@ -86,19 +86,45 @@ public enum HeadlessWarmup {
         settings: Settings = .default,
         warmupService: QuotaWarmupService = QuotaWarmupService(),
         targetAliases: Set<String>? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        gatewayAccounts: GatewayCodexAccounts? = nil,
+        usageService: any UsageFetching = UsageClient(),
+        gatewayRoster: [Account]? = nil
     ) async -> HeadlessWarmupReport {
         // Keep archived rows out of both credential hydration and the operational
         // warm-up roster. The service still defends this boundary for direct callers.
-        _ = await store.expireCooldowns(now: now)
-        let allAccounts = await store.activeAccounts()
+        let gatewayAccounts = gatewayAccounts?.isSelected == true ? gatewayAccounts : nil
+        let allAccounts: [Account]
+        if let gatewayAccounts {
+            if let proxyURL, isUsableProxyURL(proxyURL) {
+                let observed = await gatewayAccounts.refreshUsage(using: usageService, aliases: targetAliases)
+                if let gatewayRoster {
+                    let byID = Dictionary(uniqueKeysWithValues: observed.map { ($0.telemetryID, $0) })
+                    allAccounts = gatewayRoster.map { account in
+                        if let current = byID[account.telemetryID], current.alias == account.alias { return current }
+                        var unavailable = account
+                        unavailable.needsLogin = true
+                        unavailable.accessToken = ""
+                        unavailable.usage = []
+                        return unavailable
+                    }
+                } else {
+                    allAccounts = observed
+                }
+            } else {
+                allAccounts = await gatewayAccounts.all()
+            }
+        } else {
+            _ = await store.expireCooldowns(now: now)
+            allAccounts = await store.activeAccounts()
+        }
         let originalAccounts: [Account]
         if let targetAliases {
             originalAccounts = allAccounts.filter { targetAliases.contains($0.alias) }
         } else {
             originalAccounts = allAccounts
         }
-        let accounts = await hydrateManagedHomes(originalAccounts, store: store)
+        let accounts = gatewayAccounts == nil ? await hydrateManagedHomes(originalAccounts, store: store) : originalAccounts
         let aliases = safeAliases(for: accounts)
 
         guard let proxyURL, isUsableProxyURL(proxyURL) else {
@@ -118,7 +144,10 @@ public enum HeadlessWarmup {
                 && QuotaWarmupService.usageAllowsWarmup($0)
         }
         let recheck: QuotaWarmupService.AccountRecheck = { [store, settings, now] account in
-            guard let fresh = await store.hydrateFromManagedHome(account.alias) else {
+            let fresh = gatewayAccounts == nil
+                ? await store.hydrateFromManagedHome(account.alias)
+                : await gatewayAccounts?.account(account.alias)
+            guard let fresh, gatewayAccounts == nil || fresh.telemetryID == account.telemetryID else {
                 return "account unavailable"
             }
             if let reason = QuotaWarmupService.skipReason(fresh, now: now) {
@@ -166,14 +195,16 @@ public enum HeadlessWarmup {
         store: AccountStore = AccountStore(),
         settings: Settings = .default,
         warmupService: QuotaWarmupService = QuotaWarmupService(),
-        now: Date = Date()
+        now: Date = Date(),
+        gatewayAccounts: GatewayCodexAccounts? = nil
     ) async -> HeadlessWarmupReport {
         await run(
             proxyURL: RuntimeHandoff.readProxyURL(),
             store: store,
             settings: settings,
             warmupService: warmupService,
-            now: now
+            now: now,
+            gatewayAccounts: gatewayAccounts
         )
     }
 

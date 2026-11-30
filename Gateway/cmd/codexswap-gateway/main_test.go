@@ -19,6 +19,37 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestSignedManagementDoesNotGiveInternalKeyToUnregisteredPluginRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const key = "synthetic-management-key"
+	const path = "/v0/management/plugins/synthetic/dynamic"
+	challenges := newManagementChallenges(time.Now)
+	router := gin.New()
+	router.Use(signedManagement(key, challenges))
+	router.NoRoute(func(c *gin.Context) {
+		t.Error("the SDK fallback must not receive management credentials")
+	})
+	challenge, err := challenges.issue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.Header.Set("Authorization", "Bearer incoming-test-value")
+	req.Header.Set("X-Management-Key", "incoming-test-value")
+	req.Header.Set(challengeHeader, challenge)
+	req.Header.Set(signatureHeader, hex.EncodeToString(managementMAC(key, challenge, req.Method, path, nil)))
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, req)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("got status %d, want %d", response.Code, http.StatusNotFound)
+	}
+	for _, name := range []string{"Authorization", "X-Management-Key", challengeHeader, signatureHeader} {
+		if req.Header.Get(name) != "" {
+			t.Errorf("%s remained on the request", name)
+		}
+	}
+}
+
 func TestModelsRouteServesCatalogAndReturnsJSONWhenMissing(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	path := filepath.Join(t.TempDir(), "models.json")
@@ -173,6 +204,7 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 	}
 	const credentialsRoute = "/v8/management/credentials"
 	const legacyCredentialsRoute = "/v0/management/auth-files"
+	const dynamicPluginRoute = "/v0/management/plugins/synthetic/dynamic"
 	for _, tc := range []struct {
 		name, path, key, host string
 		want                  int
@@ -183,6 +215,7 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 		{"management accepts a signed request", credentialsRoute, "", "", http.StatusOK},
 		{"legacy management rejects the raw key", legacyCredentialsRoute, key, "", http.StatusUnauthorized},
 		{"legacy management accepts a signed request", legacyCredentialsRoute, "", "", http.StatusOK},
+		{"signed dynamic plugin route is unavailable", dynamicPluginRoute, "", "", http.StatusNotFound},
 		{"callback exception is exact", "/v8/management/oauth/callback/extra", "", "", http.StatusUnauthorized},
 		{"inference without key", "/v1/models", "", "", http.StatusUnauthorized},
 		{"inference with key", "/v1/models", clientKey, "", http.StatusOK},
@@ -216,7 +249,8 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 			if tc.key != "" {
 				req.Header.Set("Authorization", "Bearer "+tc.key)
 			}
-			signed := (tc.path == credentialsRoute || tc.path == legacyCredentialsRoute) && tc.want == http.StatusOK
+			signed := tc.path == dynamicPluginRoute ||
+				((tc.path == credentialsRoute || tc.path == legacyCredentialsRoute) && tc.want == http.StatusOK)
 			if signed {
 				res, err := client.Get(base + "/healthz?nonce=" + strings.Repeat("34", 32))
 				if err != nil {
@@ -238,7 +272,7 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 			if res.StatusCode != tc.want {
 				t.Fatalf("got status %d, want %d", res.StatusCode, tc.want)
 			}
-			if signed {
+			if signed && tc.want == http.StatusOK {
 				var credentials struct {
 					Files []json.RawMessage `json:"files"`
 				}
