@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 public struct GatewayConfiguration: Codable, Equatable, Sendable {
-    public static let defaultEndpoint = "http://127.0.0.1:8317"
+    public static let defaultEndpoint = "http://127.0.0.1:\(EmbeddedGatewaySettings.defaultPort)"
     public static let defaultPollSeconds = 30
     public static let pollRange = 15...300
 
@@ -47,7 +47,37 @@ public struct GatewayConfiguration: Codable, Equatable, Sendable {
     }
 }
 
-/// Separate from the existing proxy settings. This file contains only the connection origin and polling options.
+public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
+    public static let defaultPort = 58_433
+    public static let portRange = 1...65_535
+
+    public var embeddedGatewayEnabled: Bool
+    public var port: Int
+    public var pollSeconds: Int
+
+    public init(embeddedGatewayEnabled: Bool = false, port: Int = Self.defaultPort,
+                pollSeconds: Int = GatewayConfiguration.defaultPollSeconds) {
+        self.embeddedGatewayEnabled = embeddedGatewayEnabled
+        self.port = port
+        self.pollSeconds = pollSeconds
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            embeddedGatewayEnabled: try values.decodeIfPresent(Bool.self, forKey: .embeddedGatewayEnabled) ?? false,
+            port: try values.decodeIfPresent(Int.self, forKey: .port) ?? Self.defaultPort,
+            pollSeconds: try values.decodeIfPresent(Int.self, forKey: .pollSeconds)
+                ?? GatewayConfiguration.defaultPollSeconds
+        )
+    }
+
+    public var connection: GatewayConfiguration {
+        GatewayConfiguration(endpoint: "http://127.0.0.1:\(port)", pollSeconds: pollSeconds)
+    }
+}
+
+/// Separate from the existing proxy settings. This file never contains a management key.
 public struct GatewaySettingsStore: Sendable {
     private let url: URL
 
@@ -55,7 +85,7 @@ public struct GatewaySettingsStore: Sendable {
         self.url = url
     }
 
-    public func load() throws -> GatewayConfiguration? {
+    public func load() throws -> EmbeddedGatewaySettings? {
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -64,17 +94,18 @@ public struct GatewaySettingsStore: Sendable {
         } catch {
             throw GatewayError.settingsUnavailable
         }
-        guard let configuration = try? JSONDecoder().decode(GatewayConfiguration.self, from: data) else {
+        guard let configuration = try? JSONDecoder().decode(EmbeddedGatewaySettings.self, from: data),
+              EmbeddedGatewaySettings.portRange.contains(configuration.port) else {
             throw GatewayError.settingsUnavailable
         }
         return configuration
     }
 
-    public func save(_ configuration: GatewayConfiguration) throws {
-        let endpoint = try configuration.validatedEndpoint()
-        let normalized = GatewayConfiguration(
-            endpoint: endpoint.absoluteString, allowsRemote: configuration.allowsRemote,
-            pollSeconds: configuration.pollingInterval
+    public func save(_ configuration: EmbeddedGatewaySettings) throws {
+        guard EmbeddedGatewaySettings.portRange.contains(configuration.port) else { throw GatewayError.invalidEndpoint }
+        let normalized = EmbeddedGatewaySettings(
+            embeddedGatewayEnabled: configuration.embeddedGatewayEnabled, port: configuration.port,
+            pollSeconds: configuration.connection.pollingInterval
         )
         do {
             try FileManager.default.createDirectory(
@@ -88,19 +119,32 @@ public struct GatewaySettingsStore: Sendable {
     }
 }
 
-public struct GatewayKeychain: Sendable {
+protocol EmbeddedGatewayKeyStore: Sendable {
+    func readEmbedded() throws -> String?
+    func saveEmbedded(_ key: String) throws
+}
+
+public struct GatewayKeychain: Sendable, EmbeddedGatewayKeyStore {
     public init() {}
 
-    private func query(for endpoint: URL) -> [String: Any] {
+    private func query(account: String) -> [String: Any] {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "com.codexswap.cliproxyapi.management.v1",
-            kSecAttrAccount as String: endpoint.absoluteString,
+            kSecAttrAccount as String: account,
         ]
     }
 
     public func read(for endpoint: URL) throws -> String? {
-        var find = query(for: endpoint)
+        try read(account: endpoint.absoluteString)
+    }
+
+    func readEmbedded() throws -> String? {
+        try read(account: "embedded-gateway")
+    }
+
+    private func read(account: String) throws -> String? {
+        var find = query(account: account)
         find[kSecReturnData as String] = true
         find[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -114,8 +158,16 @@ public struct GatewayKeychain: Sendable {
     }
 
     public func save(_ key: String, for endpoint: URL) throws {
+        try save(key, account: endpoint.absoluteString)
+    }
+
+    func saveEmbedded(_ key: String) throws {
+        try save(key, account: "embedded-gateway")
+    }
+
+    private func save(_ key: String, account: String) throws {
         guard CLIProxyAPIClient.isValidManagementKey(key) else { throw GatewayError.invalidManagementKey }
-        let match = query(for: endpoint)
+        let match = query(account: account)
         let value: [String: Any] = [kSecValueData as String: Data(key.utf8)]
         let updated = SecItemUpdate(match as CFDictionary, value as CFDictionary)
         if updated == errSecSuccess { return }

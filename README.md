@@ -67,7 +67,7 @@ CodexSwap solves the problem at the routing layer:
 
 ### Build from source today
 
-Requirements: macOS 14 or newer, Git, and Xcode Command Line Tools with a Swift 6-compatible toolchain.
+Source builds require macOS 14 or newer, Git, a Swift 6-compatible Xcode toolchain, and the Go version in [Gateway/go.mod](Gateway/go.mod).
 
 ```bash
 git clone https://github.com/M1Vj/CodexSwap.git
@@ -78,6 +78,8 @@ open dist/CodexSwap.app
 ```
 
 The source build is ad-hoc signed locally. `build-universal.sh` produces a universal Apple silicon and Intel app; the public release adds Developer ID signing, notarization, stapling, and Gatekeeper verification.
+
+See the [embedded gateway guide](docs/CLIPROXYAPI-GATEWAY.md) for the preview settings.
 
 ### Set up routing
 

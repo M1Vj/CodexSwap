@@ -17,9 +17,9 @@ VERSION="$("$ROOT/Scripts/version.sh" "$ROOT/VERSION")"
 ARCHIVE_NAME="CodexSwap-v$VERSION-macOS-universal.zip"
 ZIP="${1:-$ROOT/dist/$ARCHIVE_NAME}"
 CHECKSUM="$ZIP.sha256"
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/codexswap-verify-release.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
-RELEASE_BINARIES=(CodexSwap swapd codexswap-alpha-mcp)
+RELEASE_BINARIES=(CodexSwap swapd codexswap-alpha-mcp codexswap-gateway)
 
 run_alpha_mcp_smoke() {
   local binary="$1"
@@ -121,7 +121,8 @@ PLIST="$APP/Contents/Info.plist"
 for binary in "${RELEASE_BINARIES[@]}"; do
   binary="$APP/Contents/MacOS/$binary"
   [[ -x "$binary" ]] || { echo "release bundle is missing executable: $binary" >&2; exit 1; }
-  lipo "$binary" -verify_arch arm64 x86_64
+  lipo "$binary" -verify_arch arm64
+  lipo "$binary" -verify_arch x86_64
 done
 codesign --verify --deep --strict "$APP"
 run_alpha_mcp_smoke "$APP/Contents/MacOS/codexswap-alpha-mcp"

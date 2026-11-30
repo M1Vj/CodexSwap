@@ -23,6 +23,12 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Go for the bundled gateway
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: Gateway/go.mod
+          cache-dependency-path: Gateway/go.sum
+
       - name: Validate repository configuration
         run: bash Scripts/test-repository-config.sh
 
@@ -30,7 +36,10 @@ jobs:
         run: bash Scripts/test-release-tools.sh
 
       - name: Run unit tests
-        run: swift test
+        run: |
+          (cd Gateway && go vet ./... && go test ./...)
+          Scripts/build-gateway.sh "$RUNNER_TEMP/codexswap-gateway"
+          CODEXSWAP_GATEWAY_TEST_BINARY="$RUNNER_TEMP/codexswap-gateway" swift test
 
       - name: Build release products
         run: swift build -c release

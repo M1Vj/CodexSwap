@@ -183,19 +183,36 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
         return value
     }
 
-    private func get(_ route: Route) async throws -> (Data, HTTPURLResponse)? {
+    func identifiesEmbeddedInstance(_ id: UUID) async -> Bool {
+        let session = Self.session(requestTimeout: 1)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (_, response) = try await session.bytes(for: URLRequest(url: endpoint.appending(path: "healthz")))
+            return (response as? HTTPURLResponse).map {
+                $0.statusCode == 200 && $0.value(forHTTPHeaderField: "X-CodexSwap-Gateway-Instance") == id.uuidString
+            } ?? false
+        } catch {
+            return false
+        }
+    }
+
+    private static func session(requestTimeout: TimeInterval = 5) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
         configuration.httpShouldSetCookies = false
-        configuration.timeoutIntervalForRequest = 5
-        configuration.timeoutIntervalForResource = 8
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = requestTimeout + 3
         configuration.connectionProxyDictionary = [
             "HTTPEnable": 0, "HTTPSEnable": 0, "SOCKSEnable": 0,
             "ProxyAutoConfigEnable": 0, "ProxyAutoDiscoveryEnable": 0,
         ]
-        let session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+    }
+
+    private func get(_ route: Route) async throws -> (Data, HTTPURLResponse)? {
+        let session = Self.session()
         defer { session.invalidateAndCancel() }
 
         var request = URLRequest(url: endpoint.appending(path: "v8/management/\(route.rawValue)"))

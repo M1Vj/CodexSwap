@@ -1,154 +1,144 @@
+import AppKit
 import SwiftUI
 import SwapKit
 
 @MainActor
 final class GatewayViewModel: ObservableObject {
-    @Published private(set) var snapshot = GatewaySnapshot(status: .notConfigured)
-    @Published private(set) var keySaved = false
-    @Published private(set) var configuration = GatewayConfiguration()
+    @Published private(set) var runtime = GatewayRuntime()
+    @Published private(set) var configuration = EmbeddedGatewaySettings()
+    @Published private(set) var settingsError: String?
 
     private let settings = GatewaySettingsStore()
-    private let keychain = GatewayKeychain()
-    private var polling: Task<Void, Never>?
+    private let supervisor = GatewaySupervisor()
+    private var updates: Task<Void, Never>?
+    private var request: Task<Void, Never>?
+    private var catalog: Task<Void, Never>?
+
+    var snapshot: GatewaySnapshot { runtime.connection }
+    var dataDirectory: URL { supervisor.dataDirectory }
+
+    let upstreamVersion: String = {
+        guard let url = Bundle.main.url(forResource: "UPSTREAM", withExtension: "lock"),
+              let lock = try? String(contentsOf: url, encoding: .utf8),
+              let line = lock.split(separator: "\n").first(where: { $0.hasPrefix("version=") }) else {
+            return "Unavailable"
+        }
+        return String(line.dropFirst("version=".count))
+    }()
 
     func start() {
-        stop()
-        keySaved = false
+        let stream = supervisor.updates
+        updates = Task { [weak self] in
+            for await runtime in stream { self?.runtime = runtime }
+        }
         do {
-            guard let stored = try settings.load() else {
-                snapshot = GatewaySnapshot(status: .notConfigured)
-                return
-            }
-            configuration = stored
-            _ = try stored.validatedEndpoint()
-            snapshot = GatewaySnapshot(status: .managementKeyMissing)
-            let keychain = self.keychain
-            polling = Task { [weak self] in
-                let keyRead = await Task.detached {
-                    Result { try keychain.read(for: stored.validatedEndpoint()) }
-                }.value
-                guard !Task.isCancelled else { return }
-                switch keyRead {
-                case .success(nil): return
-                case .failure:
-                    self?.snapshot = GatewaySnapshot(status: .keychainUnavailable)
-                case .success(let key?):
-                    guard let client = try? CLIProxyAPIClient(configuration: stored, managementKey: key) else { return }
-                    self?.keySaved = true
-                    var schedule = GatewayPollSchedule(interval: stored.pollingInterval)
-                    while !Task.isCancelled {
-                        let current = await client.snapshot()
-                        guard !Task.isCancelled, self != nil else { return }
-                        self?.snapshot = current
-                        try? await Task.sleep(for: schedule.nextDelay(after: current.status))
-                    }
-                }
-            }
+            configuration = try settings.load() ?? EmbeddedGatewaySettings()
+            apply()
         } catch {
-            snapshot = GatewaySnapshot(status: .invalidConfiguration)
+            settingsError = GatewayError.settingsUnavailable.localizedDescription
         }
     }
 
-    func stop() {
-        polling?.cancel()
-        polling = nil
+    func setEnabled(_ enabled: Bool) {
+        var draft = configuration
+        draft.embeddedGatewayEnabled = enabled
+        save(draft)
     }
 
-    func save(_ draft: GatewayConfiguration, key: String) async throws {
-        let endpoint = try draft.validatedEndpoint()
-        let keychain = self.keychain
-        let settings = self.settings
-        try await Task.detached {
-            if !key.isEmpty { try keychain.save(key, for: endpoint) }
-            try settings.save(draft)
-        }.value
-        start()
+    func setPort(_ value: String) {
+        guard let port = Int(value), EmbeddedGatewaySettings.portRange.contains(port) else {
+            settingsError = "Enter a port from 1 to 65535."
+            return
+        }
+        var draft = configuration
+        draft.port = port
+        save(draft)
     }
 
-    func test(_ draft: GatewayConfiguration, key: String) async -> String {
+    func restart() { apply() }
+
+    func prepareForQuit() -> GatewaySupervisor {
+        updates?.cancel()
+        request?.cancel()
+        catalog?.cancel()
+        return supervisor
+    }
+
+    private func save(_ draft: EmbeddedGatewaySettings) {
         do {
-            let endpoint = try draft.validatedEndpoint()
-            let keychain = self.keychain
-            let value = if key.isEmpty {
-                try await Task.detached { try keychain.read(for: endpoint) }.value
-            } else {
-                Optional(key)
-            }
-            guard let value else { return GatewayStatus.managementKeyMissing.message }
-            let client = try CLIProxyAPIClient(configuration: draft, managementKey: value)
-            let connection = await client.snapshot()
-            return GatewayMenuPresentation.statusText(connection)
-        } catch let error as GatewayError {
-            return error.localizedDescription
+            try settings.save(draft)
+            configuration = draft
+            settingsError = nil
+            apply()
         } catch {
-            return GatewayStatus.unreachable.message
+            settingsError = GatewayError.settingsUnavailable.localizedDescription
+        }
+    }
+
+    private func apply() {
+        request?.cancel()
+        catalog?.cancel()
+        request = Task { [supervisor, configuration] in
+            guard !Task.isCancelled else { return }
+            await supervisor.configure(configuration)
+        }
+        guard configuration.embeddedGatewayEnabled else { return }
+        catalog = Task { [supervisor] in
+            guard let data = try? await CodexModelCatalogService().loadGatewayCatalog(), !Task.isCancelled else { return }
+            try? await supervisor.writeModelCatalog(data)
         }
     }
 }
 
 struct GatewaySettingsView: View {
     @ObservedObject var model: GatewayViewModel
-    @State private var draft = GatewayConfiguration()
-    @State private var key = ""
-    @State private var feedback: String?
-    @State private var busy = false
+    @State private var port = ""
 
     var body: some View {
         Form {
-            SettingsSection(title: "CLIProxyAPI") {
-                TextField("Management endpoint", text: $draft.endpoint)
-                    .accessibilityLabel("Gateway management endpoint")
-                Toggle("Allow remote HTTPS endpoint", isOn: $draft.allowsRemote)
-                    .accessibilityLabel("Allow remote HTTPS gateway endpoint")
-                SecureField("New management key", text: $key)
-                    .accessibilityLabel("New gateway management key")
-                let saved = model.keySaved
-                    && (try? draft.validatedEndpoint()) == (try? model.configuration.validatedEndpoint())
-                LabeledContent("Management key", value: saved ? "Saved" : "Not set")
-                Stepper(value: $draft.pollSeconds, in: GatewayConfiguration.pollRange) {
-                    LabeledContent("Polling interval", value: "\(draft.pollSeconds) seconds")
+            Section("Gateway") {
+                Toggle("Embedded gateway (preview)", isOn: Binding(
+                    get: { model.configuration.embeddedGatewayEnabled },
+                    set: { model.setEnabled($0) }
+                ))
+                LabeledContent("Status", value: status)
+                if let error = model.runtime.lastError {
+                    Text(error).foregroundStyle(.secondary)
                 }
-                .accessibilityLabel("Gateway polling interval")
                 HStack {
-                    Button("Save") {
-                        let configuration = draft
-                        let value = key
-                        busy = true
-                        feedback = nil
-                        Task {
-                            defer { busy = false }
-                            do {
-                                try await model.save(configuration, key: value)
-                                key = ""
-                                draft = model.configuration
-                                feedback = "Gateway settings saved"
-                            } catch let error as GatewayError {
-                                feedback = error.localizedDescription
-                            } catch {
-                                feedback = GatewayError.settingsUnavailable.localizedDescription
-                            }
-                        }
-                    }
-                    .accessibilityLabel("Save gateway settings")
-                    Button("Test connection") {
-                        let configuration = draft
-                        let value = key
-                        busy = true
-                        feedback = nil
-                        Task {
-                            feedback = await model.test(configuration, key: value)
-                            busy = false
-                        }
-                    }
-                    .accessibilityLabel("Test gateway connection")
+                    TextField("Port", text: $port)
+                        .monospacedDigit()
+                        .onSubmit { model.setPort(port) }
+                    Button("Apply Port") { model.setPort(port) }
+                        .disabled(port == String(model.configuration.port))
                 }
-                if let feedback {
-                    Text(feedback).foregroundStyle(.secondary)
+                LabeledContent("Upstream CLIProxyAPI", value: model.upstreamVersion)
+                LabeledContent("Running version", value: model.runtime.connection.version ?? "—")
+                LabeledContent("Data directory") {
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([model.dataDirectory])
+                    }
+                    .help(model.dataDirectory.path)
+                    .disabled(!FileManager.default.fileExists(atPath: model.dataDirectory.path))
+                }
+                Button("Restart", action: model.restart)
+                    .disabled(!model.configuration.embeddedGatewayEnabled)
+                if let error = model.settingsError {
+                    Text(error).foregroundStyle(.red)
                 }
             }
-            .disabled(busy)
         }
         .formStyle(.grouped)
-        .onAppear { draft = model.configuration }
+        .onAppear { port = String(model.configuration.port) }
+        .onChange(of: model.configuration.port) { _, newPort in port = String(newPort) }
+    }
+
+    private var status: String {
+        switch model.runtime.phase {
+        case .stopped: "Stopped"
+        case .starting: "Starting"
+        case .running: model.runtime.connection.version.map { "Running \($0)" } ?? "Running"
+        case .crashed: "Crashed"
+        }
     }
 }

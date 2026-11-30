@@ -141,12 +141,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        gateway.stop()
+        let gatewaySupervisor = gateway.prepareForQuit()
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
         let sem = DispatchSemaphore(value: 0)
-        Task.detached { [engine] in
+        Task.detached { [engine, gatewaySupervisor] in
+            async let gatewayShutdown: Void = gatewaySupervisor.stop()
             await engine.stop()
+            await gatewayShutdown
             sem.signal()
         }
         let shutdown = sem.wait(timeout: .now() + 2)
