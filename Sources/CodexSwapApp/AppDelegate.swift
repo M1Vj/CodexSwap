@@ -736,7 +736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
-        GatewayMenuPresentation(gateway.snapshot).append(to: menu)
+        GatewayMenuPresentation(gateway.snapshot).append(to: menu, model: gateway)
         menu.addItem(.separator())
         let detailsItem = NSMenuItem(title: "Routing & Task Details", action: nil, keyEquivalent: "")
         detailsItem.submenu = details

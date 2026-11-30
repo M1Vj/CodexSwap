@@ -50,6 +50,8 @@ public actor GatewaySupervisor {
     private let initialBackoff: Duration
     private var lifecycle: Task<Void, Never>?
     private var process: Process?
+    private var managedInstance: (GatewayInstance, CLIProxyAPIClient)?
+    private var snapshotGeneration = 0
 
     public init(dataDirectory: URL = GatewaySupervisor.defaultDataDirectory, binary: URL? = nil) {
         self.init(dataDirectory: dataDirectory, binary: binary ?? Bundle.main.bundleURL
@@ -58,7 +60,7 @@ public actor GatewaySupervisor {
 
     init(dataDirectory: URL, binary: URL, keys: any EmbeddedGatewayKeyStore,
          hash: @escaping Hash = GatewaySupervisor.hashKey,
-         probe: @escaping Probe = { await $0.snapshot() },
+         probe: @escaping Probe = { await $0.snapshot(includePlugins: true) },
          initialBackoff: Duration = .seconds(1)) {
         self.dataDirectory = dataDirectory
         self.binary = binary
@@ -85,6 +87,7 @@ public actor GatewaySupervisor {
     }
 
     private func transition(_ settings: EmbeddedGatewaySettings?) -> Task<Void, Never> {
+        managedInstance = nil
         let previous = lifecycle
         previous?.cancel()
         let next = Task {
@@ -98,6 +101,27 @@ public actor GatewaySupervisor {
         }
         lifecycle = next
         return next
+    }
+
+    public func accountManagement() throws -> GatewayAccountManagement {
+        guard let (_, client) = managedInstance, process?.isRunning == true else {
+            throw GatewayError.unavailable
+        }
+        return try client.accountManagement()
+    }
+
+    public func refreshAccounts() async {
+        guard let (instance, client) = managedInstance else { return }
+        snapshotGeneration += 1
+        let generation = snapshotGeneration
+        let snapshot = await probe(client)
+        guard managedInstance?.0.secret == instance.secret, process?.isRunning == true,
+              snapshotGeneration == generation else { return }
+        publish(GatewayRuntime(.running, connection: snapshot, lastError: connectionError(snapshot)))
+    }
+
+    private func connectionError(_ snapshot: GatewaySnapshot) -> String? {
+        snapshot.status == .reachable ? nil : snapshot.status.message
     }
 
     public func writeModelCatalog(_ data: Data) throws {
@@ -169,6 +193,7 @@ public actor GatewaySupervisor {
                 let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
                 process = child
                 lastError = await monitor(child, settings: settings, client: client, instance: instance)
+                managedInstance = nil
                 await Self.terminate(child)
                 process = nil
                 try? FileManager.default.removeItem(at: GatewayInstance.file(in: dataDirectory))
@@ -223,6 +248,7 @@ public actor GatewaySupervisor {
         var schedule = GatewayPollSchedule(interval: settings.connection.pollingInterval)
         while child.isRunning && !Task.isCancelled {
             if .now >= nextProbe {
+                let generation = snapshotGeneration
                 let snapshot = await probe(client)
                 guard child.isRunning, !Task.isCancelled else { break }
                 if snapshot.status == .reachable {
@@ -233,10 +259,11 @@ public actor GatewaySupervisor {
                             return "The gateway status could not be saved."
                         }
                         identified = true
+                        managedInstance = (instance, client)
                     }
-                    publish(GatewayRuntime(.running, connection: snapshot))
-                } else if identified {
-                    publish(GatewayRuntime(.running, connection: snapshot, lastError: snapshot.status.message))
+                }
+                if identified && snapshotGeneration == generation {
+                    publish(GatewayRuntime(.running, connection: snapshot, lastError: connectionError(snapshot)))
                 }
                 nextProbe = .now + (identified ? schedule.nextDelay(after: snapshot.status) : .milliseconds(150))
             }

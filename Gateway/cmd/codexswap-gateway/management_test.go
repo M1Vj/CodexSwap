@@ -133,6 +133,39 @@ func TestExpiredAndConcurrentManagementChallenges(t *testing.T) {
 	}
 }
 
+func TestSignedDeleteBindsExactBodyBytes(t *testing.T) {
+	const target = "/v8/management/credentials?name=synthetic%2Baccount.json"
+	const body = "{ \"synthetic\": true }\n"
+	key := strings.Repeat("ab", 32)
+	challenges := newManagementChallenges(time.Now)
+	router := gin.New()
+	router.Use(signedManagement(key, challenges))
+	router.DELETE("/v8/management/credentials", func(c *gin.Context) {
+		data, err := io.ReadAll(c.Request.Body)
+		if err != nil || string(data) != body {
+			t.Error("upstream did not receive the exact signed bytes")
+		}
+		c.Status(http.StatusOK)
+	})
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{body, http.StatusOK},
+		{strings.TrimSpace(body), http.StatusUnauthorized},
+	} {
+		challenge := issueTestChallenge(t, challenges)
+		request := httptest.NewRequest(http.MethodDelete, target, strings.NewReader(tc.body))
+		request.Header.Set(challengeHeader, challenge)
+		request.Header.Set(signatureHeader, hex.EncodeToString(managementMAC(key, challenge, request.Method, target, []byte(body))))
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != tc.want {
+			t.Errorf("status %d, expected %d", response.Code, tc.want)
+		}
+	}
+}
+
 func TestManagementChallengesEvictOldestAndPruneExpired(t *testing.T) {
 	now := time.Now()
 	store := newManagementChallenges(func() time.Time { return now })

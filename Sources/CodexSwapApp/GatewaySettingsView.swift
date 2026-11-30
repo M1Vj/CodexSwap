@@ -3,16 +3,22 @@ import SwiftUI
 import SwapKit
 
 @MainActor
-final class GatewayViewModel: ObservableObject {
+final class GatewayViewModel: NSObject, ObservableObject {
     @Published private(set) var runtime = GatewayRuntime()
     @Published private(set) var configuration = EmbeddedGatewaySettings()
     @Published private(set) var settingsError: String?
+    @Published private(set) var signIn: GatewaySignInPresentation?
 
     private let settings = GatewaySettingsStore()
-    private let supervisor = GatewaySupervisor()
+    let supervisor = GatewaySupervisor()
     private var updates: Task<Void, Never>?
     private var request: Task<Void, Never>?
     private var catalog: Task<Void, Never>?
+    var signInTask: Task<Void, Never>?
+    var credentialTask: Task<Void, Never>?
+    var signInWindow: NSPanel?
+
+    func updateSignIn(_ value: GatewaySignInPresentation?) { signIn = value }
 
     var snapshot: GatewaySnapshot { runtime.connection }
     var dataDirectory: URL { supervisor.dataDirectory }
@@ -61,6 +67,8 @@ final class GatewayViewModel: ObservableObject {
         updates?.cancel()
         request?.cancel()
         catalog?.cancel()
+        signInTask?.cancel()
+        credentialTask?.cancel()
         return supervisor
     }
 
@@ -76,6 +84,7 @@ final class GatewayViewModel: ObservableObject {
     }
 
     private func apply() {
+        cancelGatewaySignIn()
         request?.cancel()
         catalog?.cancel()
         request = Task { [supervisor, configuration] in

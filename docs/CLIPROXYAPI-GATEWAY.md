@@ -4,20 +4,53 @@ CodexSwap bundles and supervises `codexswap-gateway`, a Go executable built agai
 
 The Gateway pane shows the port, process state, last error, the bundled upstream version, and the version reported by the running engine. Use **Restart** to replace the process or **Reveal in Finder** to open its data directory at `~/Library/Application Support/CodexSwap/Gateway`.
 
-The **Providers** menu and `swapd agent gateway status|accounts --json` read the supervised instance using the management API. The status command can query upstream for the latest release. The credential view projects selected account metadata.
+The **Providers** menu and `swapd agent gateway status|accounts --json` read the supervised instance using the management API. The credential view projects selected account metadata.
 
 CLIProxyAPI provides the standard routes on the SDK listener. CodexSwap adds `GET /backend-api/codex/models` on that listener. The app copies the local Codex catalog to `models.json` when the preview starts or restarts. The route returns a JSON 404 while the file is absent.
 
 ## Security
 
-CodexSwap keeps separate random 32-byte client and management keys in Keychain. The owner-only `config.yaml` contains the client key in `access.api-keys` and the management key's bcrypt hash. The SDK requires client authentication for inference, including Codex Responses WebSockets. Local harness setup can read the client key through `GatewaySupervisor.embeddedClientAPIKey()`. Credentials live under the gateway's own `auth` directory. Request logs and usage statistics are disabled, and `stderr.log` is capped and redacted.
+CodexSwap keeps separate random 32-byte client and management keys in Keychain. The owner-only `config.yaml` contains the client key in `access.api-keys` and the management key's bcrypt hash. The SDK requires client authentication for inference, including Codex Responses WebSockets. Local harness setup can read the client key through `GatewaySupervisor.embeddedClientAPIKey()`. Credentials live under the gateway's own `auth` directory. Request logs and usage statistics are disabled. The supervisor discards SDK stdout and keeps a capped, redacted `stderr.log`.
 
-All HTTP routes on the main listener require a loopback Host header for the configured port. The model catalog requires only that Host check. The SDK's provider-specific OAuth forwarders use separate callback ports, then redirect the browser to `127.0.0.1:<gateway port>` on the main listener. Main-listener callback routes use the same loopback Host policy.
+All HTTP routes on the main listener require a loopback Host header for the configured port. The model catalog requires only that Host check. The wrapper's short-lived OAuth listeners forward matching callbacks to the SDK router with Host `127.0.0.1:<gateway port>`. The exact upstream OAuth callback routes retain their pending-state checks.
 
 Before each embedded management request, CodexSwap sends a fresh random nonce to `GET /healthz` and verifies the gateway's HMAC-SHA256 proof. The response also supplies a random single-use challenge. CodexSwap signs the challenge, HTTP method, raw path and query, and SHA-256 digest of the request body with the management key. The gateway consumes each challenge atomically, expires it after 60 seconds, and retains up to 256 outstanding challenges. It buffers signed request bodies up to 4 MiB.
 
-The raw management key travels to the bundled child through its launch environment. The child clears the key and per-launch proof secret from its environment at startup. For signed requests, the gateway removes inbound credential headers and supplies the raw key to the SDK's bcrypt check inside the same process. The loopback management requests carry only the challenge and signature as credentials. The exact upstream OAuth callback routes retain their pending-state checks.
+The raw management key travels to the bundled child through its launch environment. The child clears the key and per-launch proof secret from its environment at startup. For signed requests, the gateway removes inbound credential headers and supplies the raw key to the SDK's bcrypt check inside the same process. The loopback management requests carry only the challenge and signature as credentials.
 
 The supervisor publishes the proof secret in owner-only `instance.json` after the first verified snapshot so `swapd` can verify the same instance. The protocol assumes the bundled executable, the owner-only `0700` data directory, and Keychain can be trusted. Same-user processes that can read the data directory or Keychain or inspect either process are outside this threat model. On loopback HTTP, an intermediary can see management payloads and responses or relay the exact signed request before its first use.
+
+## G2 account management
+
+Open **Providers → Add Account** to begin sign-in. Codex, Claude, Antigravity, and Devin use browser sign-in. Kimi, Kimi.ai, xAI, GitHub Copilot, and Meta use device sign-in. The sign-in window shows the verification page action and the device code when supplied. Installed and enabled OAuth plugin registrations appear when the embedded SDK reports them. The preview starts with plugins disabled.
+
+CodexSwap starts OAuth with `POST /v8/management/oauth/auth-url` and polls `GET /v8/management/oauth/status?state=…`. The window stays open until sign-in completes, fails, times out, or is cancelled. Cancel sends `DELETE /v8/management/oauth/session?state=…`. Codex, Claude, and Antigravity callbacks use short-lived IPv4 and IPv6 loopback listeners on their registered ports (1455, 54545, and 51121). A busy callback port prevents sign-in. Devin receives its callback on the main embedded listener. CLIProxyAPI v8.1.8 implements Codex device sign-in in its SDK and command-line entrypoint. Its v8 management start route exposes the browser flow. [Pinned v8 API](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/docs/management-api-v8.md#oauth) · [Codex SDK device login](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/sdk/auth/codex_device.go)
+
+Open a file-backed account submenu to enable, disable, refresh, or remove it. Removal asks for confirmation with the provider and the email when available. These actions use the signed management protocol for the running instance. Refresh acts on one credential and can contact its provider. The Providers list refreshes after an account action or a sign-in attempt.
+
+### Import and credential ownership
+
+```sh
+swapd agent gateway import --dry-run --source codexswap --json
+swapd agent gateway import --dry-run --source external --json
+swapd agent gateway import --dry-run --source 'external:/absolute/path/to/auth' --json
+```
+
+The version 1 agent envelope contains a `data` object with `schemaVersion: 1`, `dryRun: true`, `source`, and `accounts`. Each account has a plan-local numeric `reference`, optional `provider` and `email`, a `disposition` (`ready`, `alreadyPresent`, `conflict`, or `skipped`), and an optional machine-readable `reason`. Duplicate provider/email pairs and destination filename collisions are reported as conflicts. An exact installed copy is `alreadyPresent`. The report omits filenames, paths, and token values.
+
+The CodexSwap source reads the saved account roster directly and maps eligible OAuth credentials into the flat Codex auth-file schema. It reads the recorded owner’s credential file when one is required and checks the credential account ID. Archived accounts, accounts awaiting login, and missing or mismatched credentials are skipped. The external source defaults to `~/.cli-proxy-api` and reads top-level provider JSON files. It retains the original bytes for eligible files. Provider validation accepts built-ins and the SDK’s Gemini and Vertex file types. A caller can supply registered plugin provider IDs to the importer.
+
+Refresh tokens rotate. Only one process should refresh a credential. The dry-run command performs no writes and has no apply mode. A later cutover caller must stop every source refresher and the embedded gateway, supply a matching cutover context, and keep the refreshers stopped until ownership has transferred. Apply revalidates the plan and publishes each file atomically at mode `0600`. Existing files are preserved. A repeated apply with the same source bytes skips copies already present. If apply is interrupted, generate a fresh plan before retrying.
+
+### Startup network requests
+
+CodexSwap disables the upstream management panel and its GitHub updater. The pinned SDK starts two version lookups independently of provider configuration. Each runs at startup and every three hours, with a ten-second fetch timeout and a cached or bundled fallback. The SDK exposes no config switch for these two updaters.
+
+- Grok CLI checks `https://registry.npmjs.org/@xai-official/grok/latest`. [Grok updater](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/internal/runtime/executor/helps/xai_version.go)
+- Antigravity checks `https://antigravity-hub-auto-updater-974169037036.us-central1.run.app/manifest/latest-arm64-mac.yml`. [Antigravity updater](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/internal/misc/antigravity_version.go)
+
+The default general, Codex, and Devin catalog readers fetch `models.json`, `codex_client_models.json`, and `devin_models.json` at startup and every three hours. They try the upstream model repository on `raw.githubusercontent.com` and then `models.router-for.me`. The standalone CLI has a `--local-model` switch. The embedded SDK exposes no supported equivalent. Its YAML accepts local absolute catalog file paths or HTTP(S) URLs, and rejects the internal `embed` sentinel. [Catalog policy](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/internal/registry/catalog_sources.go) · [Config validation](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/internal/registry/catalog_config.go)
+
+The separate `swapd agent gateway status --json` command also requests the latest CLIProxyAPI release from GitHub through the local management listener. [SDK startup](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/sdk/cliproxy/service_lifecycle.go#L456-L469) · [Release handler](https://github.com/router-for-me/CLIProxyAPI/blob/dbe641f286a489ecb39e3c041c554371e6add864/internal/api/handlers/management/config_basic.go#L55)
 
 See [UPSTREAM-SYNC.md](UPSTREAM-SYNC.md) for upgrades, verification, and rollback.

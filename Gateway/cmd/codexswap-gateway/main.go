@@ -90,6 +90,8 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 		return errors.New("could not clear the inherited management password")
 	}
 	log.SetLevel(log.WarnLevel)
+	// Provider errors can contain raw response bodies. The supervisor discards stdout.
+	log.SetOutput(os.Stdout)
 	gin.SetMode(gin.ReleaseMode)
 
 	cfg, err := config.LoadConfig(configPath)
@@ -104,6 +106,7 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 		return errors.New("gateway configuration requires client API key authentication")
 	}
 	challenges := newManagementChallenges(time.Now)
+	callbacks := newOAuthCallbacks(ctx, cfg.Port, key, challenges)
 	service, err := cliproxy.NewBuilder().
 		WithConfig(cfg).
 		WithConfigPath(configPath).
@@ -112,9 +115,11 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 				// Gin's automatic redirects bypass middleware.
 				router.RedirectTrailingSlash = false
 				router.RedirectFixedPath = false
-				router.Use(allowLoopbackHost(cfg.Port), healthProof(secret, challenges), signedManagement(key, challenges))
+				router.Use(allowLoopbackHost(cfg.Port), healthProof(secret, challenges),
+					signedManagement(key, challenges), callbacks.middleware())
 			}),
 			api.WithRouterConfigurator(func(router *gin.Engine, _ *handlers.BaseAPIHandler, _ *config.Config) {
+				callbacks.router = router
 				router.GET(modelsRoute, modelsHandler(catalogPath))
 			}),
 		).
