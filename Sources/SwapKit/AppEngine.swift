@@ -509,6 +509,8 @@ public actor AppEngine {
         await proxy?.stop()
         proxy = nil
         await telemetry.flush()
+        await store.flushPendingUsage()
+        await BridgedUsageStore.shared.flush()
     }
 
     /// Reconcile our roster with CodexBar's live account list: add new, drop removed, keep our overlay.

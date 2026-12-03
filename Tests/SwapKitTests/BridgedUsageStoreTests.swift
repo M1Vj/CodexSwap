@@ -9,7 +9,8 @@ final class BridgedUsageStoreTests: XCTestCase {
 
     func testSnapshotPersistsCacheWritesAndClampsCostBuckets() async throws {
         let url = temporaryURL()
-        let store = BridgedUsageStore(url: url, now: { Date(timeIntervalSince1970: 1_700_000_000) })
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = BridgedUsageStore(url: url, persistDelay: .seconds(60), now: { Date(timeIntervalSince1970: 1_700_000_000) })
         await store.record(
             modelID: "alpha",
             inputTokens: 100,
@@ -36,10 +37,35 @@ final class BridgedUsageStoreTests: XCTestCase {
         let expectedCost = (cachedReadCost + cacheWriteCost + outputCost) / 1_000_000
         XCTAssertEqual(row.estimatedCost, expectedCost, accuracy: 1e-12)
 
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        await store.flush()
         let reloaded = BridgedUsageStore(url: url, now: { Date(timeIntervalSince1970: 1_700_000_000) })
         let persisted = await reloaded.snapshot(prices: [String: BridgedUsageStore.Pricing]())
         XCTAssertEqual(persisted.allTimeRows.first?.entry.cacheWriteInputTokens, 20)
         XCTAssertEqual(persisted.allTimeRows.first?.entry.cacheWriteInputCompleteness, .complete)
+    }
+
+    func testBurstPersistsAllRequestsAfterTheDelay() async throws {
+        let url = temporaryURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = BridgedUsageStore(url: url, persistDelay: .milliseconds(500))
+        await store.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        for _ in 0..<200 {
+            await store.record(modelID: "alpha", inputTokens: 10, cachedInputTokens: 2, outputTokens: 3)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !FileManager.default.fileExists(atPath: url.path), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let bytes = try Data(contentsOf: url)
+        XCTAssertFalse(bytes.contains(0x0A))
+        let reloaded = BridgedUsageStore(url: url)
+        let snapshot = await reloaded.snapshot(prices: [String: BridgedUsageStore.Pricing]())
+        XCTAssertEqual(snapshot.allTimeRows.first?.entry.requests, 200)
+        XCTAssertEqual(snapshot.todayRows.first?.entry.inputTokens, 2_000)
     }
 
     func testRecordDistinguishesAbsentCacheBucketsFromMeasuredZero() async {
@@ -69,12 +95,28 @@ final class BridgedUsageStoreTests: XCTestCase {
 
     func testLegacyPersistedEntriesDefaultCacheWritesToZero() async throws {
         let url = temporaryURL()
-        let legacy = #"{"allTime":{"alpha":{"requests":1,"inputTokens":10,"cachedInputTokens":2,"outputTokens":3,"reasoningOutputTokens":0,"lastUsed":"2023-11-14T22:13:20Z"}},"byDay":{}}"#
+        defer { try? FileManager.default.removeItem(at: url) }
+        let legacy = """
+        {
+          "allTime" : {
+            "alpha" : {
+              "requests" : 1,
+              "inputTokens" : 10,
+              "cachedInputTokens" : 2,
+              "outputTokens" : 3,
+              "reasoningOutputTokens" : 0,
+              "lastUsed" : "2023-11-14T22:13:20Z"
+            }
+          },
+          "byDay" : {}
+        }
+        """
         try Data(legacy.utf8).write(to: url)
 
         let store = BridgedUsageStore(url: url, now: { Date(timeIntervalSince1970: 1_700_000_000) })
         let snapshot = await store.snapshot(prices: [String: BridgedUsageStore.Pricing]())
 
+        XCTAssertEqual(snapshot.allTimeRows.first?.entry.requests, 1)
         XCTAssertEqual(snapshot.allTimeRows.first?.entry.cacheWriteInputTokens, 0)
         XCTAssertFalse(snapshot.allTimeRows.first?.pricingAvailable ?? true)
     }

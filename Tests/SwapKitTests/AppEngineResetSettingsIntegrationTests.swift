@@ -1034,6 +1034,38 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
         XCTAssertEqual(count3, 2, "Genuinely new positive usage preserves benefit and allows second reset")
     }
 
+    func testStopFlushesPendingAccountAndBridgedUsage() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AppEngineStopUsage-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let accountURL = directory.appendingPathComponent("accounts.json")
+        let bridgedURL = directory.appendingPathComponent("bridged-usage.json")
+        let store = AccountStore(url: accountURL, persistDelay: .seconds(60))
+        let bridged = BridgedUsageStore.makeShared(url: bridgedURL)
+        defer { BridgedUsageStore.resetShared() }
+        let engine = AppEngine(
+            store: store,
+            settingsStore: SettingsStore(url: directory.appendingPathComponent("settings.json")),
+            taskStore: TaskStore(url: directory.appendingPathComponent("tasks.json")),
+            autoLog: AutomationLog(url: directory.appendingPathComponent("automation.jsonl")),
+            supportDir: directory
+        )
+        await store.upsert(Account(alias: "alpha", accountID: "alpha", accessToken: "fixture"))
+        let originalAccounts = try Data(contentsOf: accountURL)
+        await store.updateUsageStats("alpha", model: "gpt-5", inputTokens: 7, cachedInputTokens: 2, outputTokens: 3)
+        await bridged.record(modelID: "alpha", inputTokens: 10, cachedInputTokens: 2, outputTokens: 3)
+        XCTAssertEqual(try Data(contentsOf: accountURL), originalAccounts)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bridgedURL.path))
+
+        await engine.stop()
+
+        let accounts = try JSONDecoder.codex.decode(StoreData.self, from: Data(contentsOf: accountURL))
+        XCTAssertEqual(accounts.accounts.first?.usageStats?.totalRequests, 1)
+        let reloaded = BridgedUsageStore(url: bridgedURL)
+        let snapshot = await reloaded.snapshot(prices: [String: BridgedUsageStore.Pricing]())
+        XCTAssertEqual(snapshot.allTimeRows.first?.entry.requests, 1)
+    }
+
     private func makeFixture(
         availableCount: Int,
         expiry: Date? = nil,

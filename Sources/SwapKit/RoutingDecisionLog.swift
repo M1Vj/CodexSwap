@@ -154,6 +154,7 @@ public actor RoutingDecisionLog {
     public nonisolated let fileURL: URL
     public nonisolated let maxBytes: Int
     private let diagnosticsLog: DiagnosticsLog
+    private var pathsPrepared = false
 
     public init(
         url: URL = AppPaths.supportDir().appendingPathComponent(RoutingDecisionLog.defaultFileName),
@@ -199,12 +200,16 @@ public actor RoutingDecisionLog {
 
             let fileManager = FileManager.default
             let directory = fileURL.deletingLastPathComponent()
-            try fileManager.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            var keepPathsPrepared = false
+            defer { pathsPrepared = keepPathsPrepared }
+            if !pathsPrepared {
+                try fileManager.createDirectory(
+                    at: directory,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            }
 
             // The actor protects writes within one process. This stable sidecar
             // lock also serializes the app and standalone swapd processes.
@@ -214,11 +219,14 @@ public actor RoutingDecisionLog {
             defer { close(descriptor) }
             guard flock(descriptor, LOCK_EX) == 0 else { return }
             defer { _ = flock(descriptor, LOCK_UN) }
-            try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockURL.path)
+            if !pathsPrepared {
+                try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockURL.path)
+            }
 
             let currentSize = (try? fileManager.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)
                 .map(\.intValue) ?? 0
-            if currentSize > 0, currentSize + data.count > maxBytes {
+            let willRotate = currentSize > 0 && currentSize + data.count > maxBytes
+            if willRotate {
                 let rotatedURL = fileURL.appendingPathExtension("1")
                 if fileManager.fileExists(atPath: rotatedURL.path) {
                     try fileManager.removeItem(at: rotatedURL)
@@ -227,20 +235,23 @@ public actor RoutingDecisionLog {
                 try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: rotatedURL.path)
             }
 
-            if !fileManager.fileExists(atPath: fileURL.path) {
+            let needsActiveFile = !fileManager.fileExists(atPath: fileURL.path)
+            if needsActiveFile {
                 guard fileManager.createFile(
                     atPath: fileURL.path,
                     contents: nil,
                     attributes: [.posixPermissions: 0o600]
                 ) else { return }
             }
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            if !pathsPrepared || needsActiveFile {
+                try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+            }
 
             let handle = try FileHandle(forWritingTo: fileURL)
             defer { try? handle.close() }
             try handle.seekToEnd()
             try handle.write(contentsOf: data)
-            try handle.synchronize()
+            keepPathsPrepared = !willRotate
         } catch {
             diagnosticsLog.record(component: .storage, operation: .persistence, outcome: .failed, level: .error, code: .io)
             return
