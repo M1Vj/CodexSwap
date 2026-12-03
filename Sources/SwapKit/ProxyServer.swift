@@ -1615,13 +1615,13 @@ public actor ProxyServer {
                 } else {
                     terminalStatus = Int(HTTPResponseStatus.badGateway.code)
                 }
-                await telemetry?.recordRootTerminal(.init(
+                Task { await self.telemetry?.recordRootTerminal(.init(
                     rootRequestID: rootRequestID,
                     finishedAt: Date(),
                     category: requestCategory,
                     outcome: terminalOutcome,
                     attemptCount: attempts
-                ))
+                )) }
                 await recordRoutingTerminal(
                     rootRequestID: rootRequestID,
                     attemptCount: attempts,
@@ -1633,13 +1633,13 @@ public actor ProxyServer {
             }
             switch result {
             case .completed(let outcome, let status):
-                await telemetry?.recordRootTerminal(.init(
+                Task { await self.telemetry?.recordRootTerminal(.init(
                     rootRequestID: rootRequestID,
                     finishedAt: Date(),
                     category: requestCategory,
                     outcome: outcome,
                     attemptCount: attempts
-                ))
+                )) }
                 await recordRoutingTerminal(
                     rootRequestID: rootRequestID,
                     attemptCount: attempts,
@@ -1672,13 +1672,13 @@ public actor ProxyServer {
                 transientRateLimitRetries = retries
             }
         }
-        await telemetry?.recordRootTerminal(.init(
+        Task { await self.telemetry?.recordRootTerminal(.init(
             rootRequestID: rootRequestID,
             finishedAt: Date(),
             category: requestCategory,
             outcome: .failure,
             attemptCount: attempts
-        ))
+        )) }
         await recordRoutingTerminal(
             rootRequestID: rootRequestID,
             attemptCount: attempts,
@@ -2587,7 +2587,7 @@ public actor ProxyServer {
             estimatedCostUSD: estimatedCost,
             costCompleteness: costCompleteness
         )
-        await telemetry.recordAttempt(event)
+        Task { await telemetry.recordAttempt(event) }
     }
 
     private func recordRoutingTerminal(

@@ -447,6 +447,7 @@ public actor AppEngine {
         RuntimeHandoff.clearProxyURL()
         await proxy?.stop()
         proxy = nil
+        await telemetry.flush()
     }
 
     /// Reconcile our roster with CodexBar's live account list: add new, drop removed, keep our overlay.
