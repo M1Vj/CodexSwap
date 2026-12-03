@@ -508,6 +508,7 @@ public actor AppEngine {
         RuntimeHandoff.clearProxyURL()
         await proxy?.stop()
         proxy = nil
+        await telemetry.flush()
         await store.flushPendingUsage()
         await BridgedUsageStore.shared.flush()
     }

@@ -886,17 +886,22 @@ public actor UsageTelemetryStore {
     private var eventIDs: Set<UUID>
     private var rootRequestIDs: Set<UUID>
     private var needsRepair: Bool
+    private let persistDelay: Duration
+    private var flushTask: Task<Void, Never>?
+    private var dirty = false
 
     public init(
         url: URL = AppPaths.usageTelemetryFile(),
         enabled: Bool = Settings.default.metadataTelemetryEnabled,
         clock: @escaping @Sendable () -> Date = { Date() },
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        persistDelay: Duration = .seconds(3)
     ) {
         self.url = url
         self.clock = clock
         self.timeZone = timeZone
         self.enabled = enabled
+        self.persistDelay = persistDelay
         let now = clock()
         let fileExists = FileManager.default.fileExists(atPath: url.path)
         let loaded = Self.load(url)
@@ -921,8 +926,11 @@ public actor UsageTelemetryStore {
         eventIDs.insert(event.eventID)
         envelope.acceptedEventIDs.append(event.eventID)
         appendAttempt(event)
-        Self.prune(&envelope, now: now, timeZone: timeZone)
-        persist()
+        if envelope.events.count > Self.maximumRetainedEvents {
+            Self.prune(&envelope, now: now, timeZone: timeZone)
+        }
+        dirty = true
+        scheduleFlush()
     }
 
     /// Batch form used by importers and deterministic tests. It applies the same
@@ -937,10 +945,12 @@ public actor UsageTelemetryStore {
             appendAttempt(event)
             changed = true
         }
-        if changed {
+        guard changed else { return }
+        if envelope.events.count > Self.maximumRetainedEvents {
             Self.prune(&envelope, now: now, timeZone: timeZone)
-            persist()
         }
+        dirty = true
+        scheduleFlush()
     }
 
     public func recordRootTerminal(_ terminal: UsageTelemetryRootTerminal) {
@@ -950,14 +960,45 @@ public actor UsageTelemetryStore {
         rootRequestIDs.insert(terminal.rootRequestID)
         envelope.acceptedRootRequestIDs.append(terminal.rootRequestID)
         appendRoot(terminal)
-        Self.prune(&envelope, now: now, timeZone: timeZone)
+        dirty = true
+        scheduleFlush()
+    }
+
+    /// Writes pending changes immediately. No-op (and no file creation) when clean.
+    public func flush() {
+        flushTask?.cancel()
+        flushTask = nil
+        flushNow()
+    }
+
+    private func scheduleFlush() {
+        guard enabled, flushTask == nil else { return }
+        flushTask = Task { [persistDelay] in
+            try? await Task.sleep(for: persistDelay)
+            guard !Task.isCancelled else { return }
+            self.flushNow()
+        }
+    }
+
+    private func flushNow() {
+        flushTask = nil
+        guard dirty else { return }
+        dirty = false
+        Self.prune(&envelope, now: clock(), timeZone: timeZone)
         persist()
+    }
+
+    private func cancelPendingFlush() {
+        flushTask?.cancel()
+        flushTask = nil
+        dirty = false
     }
 
     public func prune() {
         let before = envelope
         Self.prune(&envelope, now: clock(), timeZone: timeZone)
-        if envelope != before { persist(force: true) }
+        if envelope != before || dirty { persist(force: true) }
+        cancelPendingFlush()
     }
 
     public func clear() {
@@ -965,6 +1006,7 @@ public actor UsageTelemetryStore {
         eventIDs.removeAll(keepingCapacity: false)
         rootRequestIDs.removeAll(keepingCapacity: false)
         persist(force: true)
+        cancelPendingFlush()
     }
 
     public func purge(accountTelemetryID: UUID) {
@@ -976,6 +1018,7 @@ public actor UsageTelemetryStore {
         eventIDs = Set(envelope.acceptedEventIDs)
         envelope.detailCoverageStart = envelope.events.map(\ .finishedAt).min()
         persist(force: true)
+        cancelPendingFlush()
     }
 
     public func snapshot() -> UsageTelemetryRangeSnapshot {
@@ -989,6 +1032,7 @@ public actor UsageTelemetryStore {
         if envelope != before || needsRepair {
             persist(force: true)
             needsRepair = false
+            cancelPendingFlush()
         }
         let rangeStart: Date?
         switch range {
