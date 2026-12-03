@@ -99,7 +99,10 @@ public actor AccountStore {
     private let url: URL
     nonisolated var credentialSupportDirectory: URL { url.deletingLastPathComponent() }
     private let clock: @Sendable () -> Date
+    private let persistDelay: Duration
     private let persistenceWriter: AccountStorePersistenceWriter
+    private var usageFlushTask: Task<Void, Never>?
+    private var usageStatsDirty = false
     private let beforeReserveBestEligibleTouch: (@Sendable (String) async -> Void)?
     private let ambientNativeAccountProvider: @Sendable () -> Account?
     private var data: StoreData
@@ -141,12 +144,14 @@ public actor AccountStore {
     public init(
         url: URL = AppPaths.storeFile(),
         strategy: RotationStrategy = .priority,
+        persistDelay: Duration = .seconds(3),
         clock: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.init(
             url: url,
             strategy: strategy,
             clock: clock,
+            persistDelay: persistDelay,
             persistenceWriter: { raw, target in
                 try Self.persistUnlockedThrowing(raw, to: target)
             },
@@ -197,12 +202,14 @@ public actor AccountStore {
         url: URL = AppPaths.storeFile(),
         strategy: RotationStrategy = .priority,
         clock: @escaping @Sendable () -> Date = { Date() },
+        persistDelay: Duration = .seconds(3),
         persistenceWriter: @escaping AccountStorePersistenceWriter,
         beforeReserveBestEligibleTouch: (@Sendable (String) async -> Void)? = nil,
         ambientNativeAccountProvider: @escaping @Sendable () -> Account? = { AccountImporter.currentCodexAccount() }
     ) {
         self.url = url
         self.clock = clock
+        self.persistDelay = persistDelay
         self.persistenceWriter = persistenceWriter
         self.beforeReserveBestEligibleTouch = beforeReserveBestEligibleTouch
         self.ambientNativeAccountProvider = ambientNativeAccountProvider
@@ -282,11 +289,7 @@ public actor AccountStore {
         if needsStickyOverrideRepair {
             loaded.stickyUsageLimitOverride = false
         }
-        data = loaded
-        persistedData = loaded
-        persistedModificationDate = currentDate
-        stickyAliasRuntime = loaded.stickyAlias
-        stickyUsageLimitOverrideRuntime = loaded.stickyUsageLimitOverride && loaded.stickyAlias != nil
+        adoptPersistedState(loaded, modificationDate: currentDate)
         if needsStickyOverrideRepair {
             persist(repairingStickyUsageLimitOverride: true)
             stickyAliasRuntime = data.stickyAlias
@@ -338,10 +341,18 @@ public actor AccountStore {
             // form as the bytes on disk; the actor's public in-memory snapshot
             // must retain exact dates returned by its mutation APIs.
             let committed = (try? JSONDecoder.codex.decode(StoreData.self, from: raw)) ?? snapshot
-            Self.persistUnlocked(raw, to: url)
+            do {
+                try persistenceWriter(raw, url)
+            } catch {
+                DiagnosticsLog.shared.record(component: .storage, operation: .persistence, outcome: .failed, level: .error, code: .io)
+                guard (try? Data(contentsOf: url)) == raw else { return }
+            }
             data = snapshot
             persistedData = committed
             persistedModificationDate = Self.modificationDate(for: url)
+            usageStatsDirty = false
+            usageFlushTask?.cancel()
+            usageFlushTask = nil
         }
     }
 
@@ -859,6 +870,23 @@ public actor AccountStore {
         return merged
     }
 
+    private func preservingPendingUsage(in latest: StoreData) -> StoreData {
+        guard usageStatsDirty else { return latest }
+        let localMatches = Self.pairAccounts(persistedData.accounts, with: data.accounts)
+        let latestMatches = Self.pairAccounts(persistedData.accounts, with: latest.accounts)
+        var merged = latest
+        for (baselineIndex, baseline) in persistedData.accounts.enumerated() {
+            guard let localIndex = localMatches[baselineIndex],
+                  let latestIndex = latestMatches[baselineIndex] else { continue }
+            merged.accounts[latestIndex].usageStats = Self.mergeUsageStats(
+                local: data.accounts[localIndex].usageStats,
+                baseline: baseline.usageStats,
+                latest: latest.accounts[latestIndex].usageStats
+            )
+        }
+        return merged
+    }
+
     private static func mergeUsageCounter(_ local: Int, baseline: Int, latest: Int) -> Int {
         guard local >= baseline, latest >= baseline else { return latest }
         return UsageSafety.saturatingAdd(latest, local - baseline)
@@ -1122,11 +1150,7 @@ public actor AccountStore {
                 && !existing.isUsageLimitReached
                 && projected.isUsageLimitReached
             guard confirming || !immediatelyPausesCurrent else {
-                data = latest
-                persistedData = latest
-                persistedModificationDate = Self.modificationDate(for: url)
-                stickyAliasRuntime = latest.stickyAlias
-                stickyUsageLimitOverrideRuntime = latest.stickyUsageLimitOverride && latest.stickyAlias != nil
+                adoptPersistedState(latest)
                 result = .confirmationRequired(projected)
                 return
             }
@@ -1148,11 +1172,7 @@ public actor AccountStore {
                 result = .persistenceFailed
                 return
             }
-            data = latest
-            persistedData = latest
-            persistedModificationDate = Self.modificationDate(for: url)
-            stickyAliasRuntime = latest.stickyAlias
-            stickyUsageLimitOverrideRuntime = latest.stickyUsageLimitOverride && latest.stickyAlias != nil
+            adoptPersistedState(latest)
             result = .updated(projected)
         }
         return didLock ? result : .persistenceFailed
@@ -1429,10 +1449,10 @@ public actor AccountStore {
         return SmartSwitchPolicy.sortWithDrainingFirst(candidates, drainState: drainState).first
     }
 
-    private func adoptLockedState(_ latest: StoreData) {
-        data = latest
+    private func adoptPersistedState(_ latest: StoreData, modificationDate: Date? = nil) {
+        data = preservingPendingUsage(in: latest)
         persistedData = latest
-        persistedModificationDate = Self.modificationDate(for: url)
+        persistedModificationDate = modificationDate ?? Self.modificationDate(for: url)
         stickyAliasRuntime = latest.stickyAlias
         stickyUsageLimitOverrideRuntime = latest.stickyUsageLimitOverride && latest.stickyAlias != nil
     }
@@ -1447,7 +1467,7 @@ public actor AccountStore {
             }
             let current = latest.accounts[index]
             guard Self.authSnapshotMatches(current, snapshot) else {
-                adoptLockedState(latest)
+                adoptPersistedState(latest)
                 result = .stale(current: current, next: nil)
                 return
             }
@@ -1462,7 +1482,7 @@ public actor AccountStore {
             do {
                 let raw = try JSONEncoder.codex.encode(committed)
                 try persistAtomically(raw)
-                adoptLockedState(committed)
+                adoptPersistedState(committed)
                 clearRuntimeHolds(snapshot.alias)
                 result = .quarantined(next: nil)
             } catch {
@@ -1492,7 +1512,7 @@ public actor AccountStore {
                     now: now,
                     drainingAliases: drainingAliases
                 )
-                adoptLockedState(latest)
+                adoptPersistedState(latest)
                 result = .stale(current: current, next: next)
                 return
             }
@@ -1519,7 +1539,7 @@ public actor AccountStore {
             do {
                 let raw = try JSONEncoder.codex.encode(committed)
                 try persistAtomically(raw)
-                adoptLockedState(committed)
+                adoptPersistedState(committed)
                 clearRuntimeHolds(snapshot.alias)
                 result = .quarantined(next: next)
             } catch {
@@ -1556,7 +1576,7 @@ public actor AccountStore {
             do {
                 let raw = try JSONEncoder.codex.encode(latest)
                 try persistAtomically(raw)
-                data = latest
+                data = preservingPendingUsage(in: latest)
                 persistedData = try JSONDecoder.codex.decode(StoreData.self, from: raw)
                 persistedModificationDate = Self.modificationDate(for: url)
                 stickyAliasRuntime = latest.stickyAlias
@@ -2195,7 +2215,7 @@ public actor AccountStore {
             if current.accessToken == tokens.accessToken,
                current.refreshToken == tokens.refreshToken,
                current.idToken == tokens.idToken {
-                adoptLockedState(latest)
+                adoptPersistedState(latest)
                 result = current
                 return
             }
@@ -2209,7 +2229,7 @@ public actor AccountStore {
             do {
                 let raw = try JSONEncoder.codex.encode(latest)
                 try persistAtomically(raw)
-                adoptLockedState(latest)
+                adoptPersistedState(latest)
                 drainingAliases.remove(latest.accounts[index].alias)
                 drainingObservedAt.removeValue(forKey: latest.accounts[index].alias)
                 result = latest.accounts[index]
@@ -2298,6 +2318,19 @@ public actor AccountStore {
             cacheWriteInputPresence: cacheWriteInputPresence
         )
         data.accounts[i].usageStats = stats
+        usageStatsDirty = true
+        guard usageFlushTask == nil else { return }
+        usageFlushTask = Task { [persistDelay] in
+            try? await Task.sleep(for: persistDelay)
+            guard !Task.isCancelled else { return }
+            self.flushPendingUsage()
+        }
+    }
+
+    public func flushPendingUsage() {
+        usageFlushTask?.cancel()
+        usageFlushTask = nil
+        guard usageStatsDirty else { return }
         persist()
     }
 
@@ -2563,11 +2596,7 @@ public actor AccountStore {
                 result = .persistenceFailed
                 return
             }
-            data = latest
-            persistedData = latest
-            persistedModificationDate = Self.modificationDate(for: url)
-            stickyAliasRuntime = latest.stickyAlias
-            stickyUsageLimitOverrideRuntime = latest.stickyUsageLimitOverride && latest.stickyAlias != nil
+            adoptPersistedState(latest)
             clearRuntimeHolds(alias)
             drainingAliases.remove(alias)
             drainingObservedAt.removeValue(forKey: alias)

@@ -273,6 +273,73 @@ final class RoutingDecisionLogTests: XCTestCase {
         XCTAssertEqual(rotatedMode & 0o777, 0o600)
     }
 
+    func testAppendWritesRequestStartedRecordsInOrderWithPrivatePermissions() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("routing-log-append-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let active = root.appendingPathComponent("routing-decisions-v1.jsonl")
+        let diagnostics = DiagnosticsLog(url: root.appendingPathComponent("diagnostics-v1.jsonl"))
+        let log = RoutingDecisionLog(url: active, diagnosticsLog: diagnostics)
+
+        let expected = (0..<8).map { index in
+            RoutingDecisionLogRecord(
+                event: .requestStarted,
+                rootRequestID: UUID(),
+                timestamp: Date(timeIntervalSince1970: 1_700_000_000 + Double(index)),
+                reason: .requestStart
+            )
+        }
+        for record in expected {
+            await log.write(record)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: active).last, 0x0A)
+        let decoded = try await readRecords(at: active)
+        XCTAssertEqual(decoded, expected)
+
+        let lockURL = root.appendingPathComponent(".routing-decisions-v1.jsonl.lock")
+        XCTAssertEqual(try fileMode(at: root), 0o700)
+        XCTAssertEqual(try fileMode(at: active), 0o600)
+        XCTAssertEqual(try fileMode(at: lockURL), 0o600)
+    }
+
+    func testAppendRecoversAfterItsDirectoryIsRemoved() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("routing-log-revalidation-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let directory = root.appendingPathComponent("routing", isDirectory: true)
+        let active = directory.appendingPathComponent("routing-decisions-v1.jsonl")
+        let diagnostics = DiagnosticsLog(url: root.appendingPathComponent("diagnostics-v1.jsonl"))
+        let log = RoutingDecisionLog(url: active, diagnosticsLog: diagnostics)
+
+        await log.write(RoutingDecisionLogRecord(
+            event: .requestStarted,
+            rootRequestID: UUID(),
+            reason: .requestStart
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: active.path))
+
+        try FileManager.default.removeItem(at: directory)
+        await log.write(RoutingDecisionLogRecord(
+            event: .requestStarted,
+            rootRequestID: UUID(),
+            reason: .requestStart
+        ))
+
+        let third = RoutingDecisionLogRecord(
+            event: .requestStarted,
+            rootRequestID: UUID(),
+            reason: .requestStart
+        )
+        await log.write(third)
+
+        let records = try await readRecords(at: active)
+        XCTAssertEqual(records.last, third)
+        XCTAssertEqual(try fileMode(at: directory), 0o700)
+    }
+
     func testConcurrentWritersProduceOnlyCompleteRecordsWithinRetention() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("routing-log-concurrent-\(UUID().uuidString)", isDirectory: true)
@@ -378,6 +445,12 @@ final class RoutingDecisionLogTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         return try await readRecords(at: url)
+    }
+
+    private func fileMode(at url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        let mode = try XCTUnwrap((attributes[.posixPermissions] as? NSNumber)?.intValue)
+        return mode & 0o777
     }
 
     #if canImport(Darwin)

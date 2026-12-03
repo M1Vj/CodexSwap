@@ -157,12 +157,20 @@ public actor BridgedUsageStore {
 
     private let url: URL
     private let now: @Sendable () -> Date
+    private let persistDelay: Duration
+    private var flushTask: Task<Void, Never>?
+    private var dirty = false
     private var allTime: [String: Entry]
     private var byDay: [String: [String: Entry]]
 
-    public init(url: URL? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(
+        url: URL? = nil,
+        persistDelay: Duration = .seconds(3),
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.url = url ?? AppPaths.supportDir().appendingPathComponent("bridged-usage.json")
         self.now = now
+        self.persistDelay = persistDelay
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         if let data = try? Data(contentsOf: self.url),
@@ -221,7 +229,13 @@ public actor BridgedUsageStore {
         if dayEntries[modelID] == nil { dayEntries[modelID] = Entry() }
         bump(&dayEntries[modelID]!)
         byDay[dayKey] = dayEntries
-        persist()
+        dirty = true
+        guard flushTask == nil else { return }
+        flushTask = Task { [persistDelay] in
+            try? await Task.sleep(for: persistDelay)
+            guard !Task.isCancelled else { return }
+            self.flush()
+        }
     }
 
     public func snapshot(prices: [String: Pricing]) -> Snapshot {
@@ -256,17 +270,24 @@ public actor BridgedUsageStore {
     public func reset() {
         allTime = [:]
         byDay = [:]
-        persist()
+        dirty = true
+        flush()
     }
 
-    private func persist() {
+    public func flush() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard dirty else { return }
         let state = PersistedState(allTime: allTime, byDay: byDay)
         let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(state) else { return }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try? data.write(to: url, options: .atomic)
+        do {
+            try data.write(to: url, options: .atomic)
+            dirty = false
+        } catch {}
     }
 
     nonisolated static func dayKey(for date: Date) -> String {

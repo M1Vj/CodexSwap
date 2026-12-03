@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import os
 @testable import SwapKit
 
 /// Regression coverage for two AccountStore actors that were initialized from
@@ -210,6 +211,10 @@ final class AccountStoreStaleWriterTests: XCTestCase {
             cachedInputTokens: 2,
             outputTokens: 3
         )
+        let refreshed = await stale.account("target")
+        XCTAssertEqual(refreshed?.usageStats?.totalRequests, 1)
+        XCTAssertTrue(refreshed?.needsLogin ?? false)
+        await stale.flushPendingUsage()
 
         let reloaded = AccountStore(url: url)
         let targetValue = await reloaded.account("target")
@@ -227,6 +232,67 @@ final class AccountStoreStaleWriterTests: XCTestCase {
         XCTAssertEqual(target.accessToken, "provider-access-target")
         let stickyAlias = await reloaded.stickyAlias()
         XCTAssertNil(stickyAlias)
+    }
+
+    func testUsageStatsBurstCoalescesBeforePersistingTotals() async throws {
+        let directory = temporaryStoreURL("usage-burst").deletingPathExtension()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("accounts.json")
+        let seed = AccountStore(url: url)
+        await seed.upsert(account("target"))
+        let writes = OSAllocatedUnfairLock(initialState: 0)
+        let store = AccountStore(url: url, persistDelay: .milliseconds(250), persistenceWriter: { data, target in
+            try data.write(to: target, options: .atomic)
+            writes.withLock { $0 += 1 }
+        })
+
+        for _ in 0..<200 {
+            await store.updateUsageStats("target", model: "gpt-5", inputTokens: 7, cachedInputTokens: 2, outputTokens: 3)
+        }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while try persistedStoreData(at: url).accounts.first?.usageStats?.totalRequests != 200,
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let stats = try XCTUnwrap(persistedStoreData(at: url).accounts.first?.usageStats)
+        XCTAssertEqual(stats.totalRequests, 200)
+        XCTAssertEqual(stats.inputTokens, 1_400)
+        XCTAssertEqual(stats.cachedInputTokens, 400)
+        XCTAssertEqual(stats.outputTokens, 600)
+        XCTAssertLessThanOrEqual(writes.withLock { $0 }, 2)
+    }
+
+    func testImmediateMutationAndExplicitFlushCarryPendingUsage() async throws {
+        let directory = temporaryStoreURL("usage-flush").deletingPathExtension()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("accounts.json")
+        let seed = AccountStore(url: url)
+        await seed.upsert(account("target"))
+        let writes = OSAllocatedUnfairLock(initialState: 0)
+        let store = AccountStore(url: url, persistDelay: .seconds(60), persistenceWriter: { data, target in
+            try data.write(to: target, options: .atomic)
+            writes.withLock { $0 += 1 }
+        })
+
+        await store.flushPendingUsage()
+        XCTAssertEqual(writes.withLock { $0 }, 0)
+        await store.updateUsageStats("target", model: "gpt-5", inputTokens: 7, cachedInputTokens: 2, outputTokens: 3)
+        XCTAssertEqual(writes.withLock { $0 }, 0)
+        await store.markServed("target", date: Self.initialDate)
+        let served = try XCTUnwrap(persistedStoreData(at: url).accounts.first)
+        XCTAssertEqual(served.lastServedByUs, Self.initialDate)
+        XCTAssertEqual(served.usageStats?.totalRequests, 1)
+        XCTAssertEqual(writes.withLock { $0 }, 1)
+        await store.flushPendingUsage()
+        XCTAssertEqual(writes.withLock { $0 }, 1)
+
+        await store.updateUsageStats("target", model: "gpt-5", inputTokens: 7, cachedInputTokens: 2, outputTokens: 3)
+        XCTAssertEqual(writes.withLock { $0 }, 1)
+        await store.flushPendingUsage()
+        XCTAssertEqual(try persistedStoreData(at: url).accounts.first?.usageStats?.totalRequests, 2)
+        await store.flushPendingUsage()
+        XCTAssertEqual(writes.withLock { $0 }, 2)
     }
 
     func testStaleTokenConflictKeepsNewerProviderTokensAndOtherState() async throws {
@@ -512,6 +578,8 @@ final class AccountStoreStaleWriterTests: XCTestCase {
                 resetAt: Self.initialDate.addingTimeInterval(3_600)
             )]
         )
+        let refreshed = await latest.account("target")
+        XCTAssertEqual(refreshed?.usageStats?.totalRequests, 2)
         await latest.updateUsage(
             "target",
             windows: [UsageWindow(
