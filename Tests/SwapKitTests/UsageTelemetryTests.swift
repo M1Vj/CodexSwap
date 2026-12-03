@@ -9,13 +9,14 @@ final class UsageTelemetryTests: XCTestCase {
     private func makeStore(
         now: Date = Date(timeIntervalSince1970: 1_700_000_000),
         enabled: Bool = true,
+        persistDelay: Duration = .seconds(3),
         file: StaticString = #filePath,
         line: UInt = #line
     ) -> (UsageTelemetryStore, URL, () -> Void) {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("codexswap-telemetry-\(UUID().uuidString)", isDirectory: true)
         let url = root.appendingPathComponent("usage-telemetry-v1.json")
-        let store = UsageTelemetryStore(url: url, enabled: enabled, clock: { now })
+        let store = UsageTelemetryStore(url: url, enabled: enabled, clock: { now }, persistDelay: persistDelay)
         return (store, url, { try? FileManager.default.removeItem(at: root) })
     }
 
@@ -107,6 +108,7 @@ final class UsageTelemetryTests: XCTestCase {
             taskRunID: UUID(uuidString: "33333333-3333-3333-3333-333333333333")
         )
         await store.recordAttempt(canary)
+        await store.flush()
 
         let raw = try Data(contentsOf: url)
         let text = String(decoding: raw, as: UTF8.self)
@@ -134,6 +136,7 @@ final class UsageTelemetryTests: XCTestCase {
 
         await store.setEnabled(true)
         await store.recordAttempt(event())
+        await store.flush()
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
         let snapshot = await store.snapshot()
         XCTAssertEqual(snapshot.events.count, 1)
@@ -288,6 +291,7 @@ final class UsageTelemetryTests: XCTestCase {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("{ definitely-not-json".utf8).write(to: url)
         await store.recordAttempt(event())
+        await store.flush()
         let snapshot = await store.snapshot()
         XCTAssertEqual(snapshot.events.count, 1)
         let decoded = try JSONDecoder.codex.decode(UsageTelemetryEnvelope.self, from: Data(contentsOf: url))
@@ -298,6 +302,7 @@ final class UsageTelemetryTests: XCTestCase {
         let (store, url, cleanup) = makeStore()
         defer { cleanup() }
         await store.recordAttempt(event())
+        await store.flush()
         let directoryAttributes = try FileManager.default.attributesOfItem(atPath: url.deletingLastPathComponent().path)
         let fileAttributes = try FileManager.default.attributesOfItem(atPath: url.path)
         XCTAssertEqual((directoryAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o700)
@@ -336,5 +341,88 @@ final class UsageTelemetryTests: XCTestCase {
         XCTAssertEqual(UsageTelemetryAttemptEvent.normalizeModel("o1-preview"), "o1-preview")
         XCTAssertEqual(UsageTelemetryAttemptEvent.normalizeModel("unknown-model"), "other")
         XCTAssertEqual(UsageTelemetryAttemptEvent.normalizeModel("gpt-5-unauthorized-suffix"), "other")
+    }
+
+    func testBurstRecordsCoalesceIntoOneDelayedWrite() async throws {
+        let (store, url, cleanup) = makeStore(persistDelay: .milliseconds(200))
+        defer { cleanup() }
+        for _ in 0..<500 { await store.recordAttempt(event()) }
+        XCTAssertNil(try? Data(contentsOf: url))
+
+        try await Task.sleep(for: .milliseconds(600))
+        let decoded = try JSONDecoder.codex.decode(UsageTelemetryEnvelope.self, from: Data(contentsOf: url))
+        XCTAssertEqual(decoded.events.count, 500)
+    }
+
+    func testFlushPersistsImmediatelyWithoutWaitingForTheDelay() async throws {
+        let (store, url, cleanup) = makeStore(persistDelay: .seconds(30))
+        defer { cleanup() }
+        for _ in 0..<3 { await store.recordAttempt(event()) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        await store.flush()
+        let decoded = try JSONDecoder.codex.decode(UsageTelemetryEnvelope.self, from: Data(contentsOf: url))
+        XCTAssertEqual(decoded.events.count, 3)
+    }
+
+    func testFlushOnCleanStoreDoesNotCreateOrWriteFile() async throws {
+        let (store, url, cleanup) = makeStore(persistDelay: .seconds(30))
+        defer { cleanup() }
+        await store.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path))
+    }
+
+    func testDisabledStoreNeverSchedulesOrWrites() async throws {
+        let (store, url, cleanup) = makeStore(enabled: false)
+        defer { cleanup() }
+        await store.recordAttempt(event())
+        await store.recordAttempts([event(), event()])
+        await store.recordRootTerminal(.init(
+            rootRequestID: UUID(),
+            finishedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            category: .interactive,
+            outcome: .success,
+            attemptCount: 1
+        ))
+        await store.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        let snapshot = await store.snapshot()
+        XCTAssertTrue(snapshot.events.isEmpty)
+    }
+
+    func testFlushTrimsToRetentionCapKeepingNewestEvents() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let (store, url, cleanup) = makeStore(now: now, persistDelay: .seconds(30))
+        defer { cleanup() }
+        let total = UsageTelemetryStore.maximumRetainedEvents + 10
+        let events = (0..<total).map { index -> UsageTelemetryAttemptEvent in
+            let instant = now.addingTimeInterval(-Double(total - index))
+            return event(id: UUID(), startedAt: instant.addingTimeInterval(-1), finishedAt: instant)
+        }
+        await store.recordAttempts(events)
+        await store.flush()
+
+        let decoded = try JSONDecoder.codex.decode(UsageTelemetryEnvelope.self, from: Data(contentsOf: url))
+        XCTAssertEqual(decoded.events.count, UsageTelemetryStore.maximumRetainedEvents)
+        XCTAssertEqual(decoded.events.last?.eventID, events.last?.eventID)
+        XCTAssertFalse(decoded.events.contains { $0.eventID == events.first?.eventID })
+    }
+
+    func testRecordLatencyDoesNotScaleWithStoredEventCount() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let (store, _, cleanup) = makeStore(now: now, persistDelay: .seconds(30))
+        defer { cleanup() }
+        let bulk = (0..<20_000).map { index -> UsageTelemetryAttemptEvent in
+            let instant = now.addingTimeInterval(-Double(20_000 - index))
+            return event(id: UUID(), startedAt: instant.addingTimeInterval(-1), finishedAt: instant)
+        }
+        await store.recordAttempts(bulk)
+        await store.flush()
+
+        let start = Date()
+        for _ in 0..<200 { await store.recordAttempt(event()) }
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 1.0, "recording 200 events took \(elapsed)s")
     }
 }
