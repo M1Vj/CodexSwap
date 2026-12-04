@@ -3,6 +3,7 @@ import SwapKit
 
 struct QuotaResetsSettingsView: View {
     @ObservedObject var model: SettingsViewModel
+    @ObservedObject var gateway: GatewayViewModel
 
     var body: some View {
         Form {
@@ -51,6 +52,11 @@ struct QuotaResetsSettingsView: View {
                 Text("Controls what happens when the active account exhausts its quota. 'Stop and notify' keeps the account strictly pinned without switching on 429 quota exhaustion, halting and notifying you when limits are reached. 'Switch account first' and 'Use reset on current account first' fail over to the next eligible account.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if let banner = EngineScopePresentation.banner(
+                    for: .interactiveExhaustionPolicy, engine: gateway.configuration.engine
+                ) {
+                    EngineScopeBanner(copy: banner) { _ in model.requestedPane = .gateway }
+                }
             }
 
             SettingsSection(title: "Notifications") {
@@ -129,6 +135,11 @@ struct QuotaResetsSettingsView: View {
 
 struct TaskBoardSettingsView: View {
     @ObservedObject var model: SettingsViewModel
+    @ObservedObject var gateway: GatewayViewModel
+
+    private var allowedAccountsBanner: EngineScopeBannerCopy? {
+        EngineScopePresentation.banner(for: .taskBoardAllowedAccounts, engine: gateway.configuration.engine)
+    }
 
     var body: some View {
         Form {
@@ -143,12 +154,16 @@ struct TaskBoardSettingsView: View {
             }
 
             SettingsSection(title: "Allowed Accounts") {
+                if let banner = allowedAccountsBanner {
+                    EngineScopeBanner(copy: banner) { _ in model.requestedPane = .gateway }
+                }
                 if model.snapshot.accounts.isEmpty {
                     Text("No accounts available for Task Board automation.").foregroundStyle(.secondary)
                 } else {
                     ForEach(model.snapshot.accounts.sorted { $0.alias < $1.alias }) { account in
                         Toggle(account.email.isEmpty ? account.alias : account.email, isOn: automationAccountBinding(account.alias))
                     }
+                    .disabled(allowedAccountsBanner != nil)
                 }
             }
         }
@@ -209,9 +224,13 @@ private struct WarmupAccountAccessRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(account.email.isEmpty ? account.alias : account.email)
                     .lineLimit(1)
-                Text(isAllowed ? "Allowed" : "Protected — no warm-up requests")
-                    .font(.caption)
-                    .foregroundStyle(isAllowed ? Color.secondary : Color.orange)
+                if isAllowed {
+                    Text("Allowed")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    TintedStatusLabel("Protected — no warm-up requests", systemImage: "shield.fill", tint: .orange)
+                }
             }
         }
         .accessibilityLabel("Allow quota warm-up for \(account.alias)")

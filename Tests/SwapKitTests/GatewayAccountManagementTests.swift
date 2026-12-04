@@ -117,6 +117,44 @@ final class GatewayAccountManagementTests: XCTestCase {
         XCTAssertNil(calls.last?.body)
     }
 
+    func testGivenFileBackedAccountWhenSettingWeightThenValidatesRangeAndPatchesFields() async throws {
+        let wire = Wire([#"{"status":"ok"}"#, #"{"status":"ok"}"#, #"{"status":"ok"}"#])
+        let account = GatewayAccount(id: "fixture", provider: "codex", email: nil, disabled: nil, success: nil,
+                                     failed: nil, recentRequests: [], quota: nil, modelQuotas: [:],
+                                     credentialName: "codex-account+test.json", authIndex: "fixture-index")
+        for invalid in [0, -1, 1_000_001] {
+            do {
+                try await wire.management.setWeight(invalid, for: account)
+                XCTFail("Expected invalidResponse for weight \(invalid)")
+            } catch {
+                XCTAssertEqual(error as? GatewayError, .invalidResponse)
+            }
+        }
+        let callsAfterInvalid = await wire.calls
+        XCTAssertTrue(callsAfterInvalid.isEmpty)
+
+        let unmanaged = GatewayAccount(id: "unmanaged", provider: "codex")
+        do {
+            try await wire.management.setWeight(10, for: unmanaged)
+            XCTFail("Expected accountNotFound for unmanaged account")
+        } catch {
+            XCTAssertEqual(error as? GatewayError, .accountNotFound)
+        }
+
+        for weight in [1, 50, 1_000_000] {
+            try await wire.management.setWeight(weight, for: account)
+        }
+        let calls = await wire.calls
+        XCTAssertEqual(calls.map(\.method), ["PATCH", "PATCH", "PATCH"])
+        XCTAssertEqual(calls.map(\.path), ["credentials/fields", "credentials/fields", "credentials/fields"])
+        for (call, expectedWeight) in zip(calls, [1, 50, 1_000_000]) {
+            let json = try dictionary(call.body)
+            XCTAssertEqual(Set(json.keys), ["name", "weight"])
+            XCTAssertEqual(json["name"] as? String, "codex-account+test.json")
+            XCTAssertEqual(json["weight"] as? Int, expectedWeight)
+        }
+    }
+
     func testGivenManagementErrorsWhenMappingThen401404And409UseFixedCopy() {
         for (status, expected) in [(401, GatewayError.managementKeyRejected), (404, .accountNotFound), (409, .accountConflict)] {
             XCTAssertThrowsError(try CLIProxyAPIClient.checkStatus(status, accountOperation: true)) {

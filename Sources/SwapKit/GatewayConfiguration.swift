@@ -52,6 +52,93 @@ public enum CodexRoutingEngine: String, Codable, Equatable, Sendable {
     case gateway
 }
 
+public enum GatewayRoutingStrategy: String, Codable, Equatable, CaseIterable, Sendable {
+    case roundRobin = "round-robin"
+    case fillFirst = "fill-first"
+    case weightedRoundRobin = "weighted-round-robin"
+}
+
+public enum GatewayAffinityRebindPolicy: String, Codable, Equatable, CaseIterable, Sendable {
+    case any = "any"
+    case quota = "quota"
+    case never = "never"
+}
+
+public enum GatewaySessionAffinityTTL: String, Codable, Equatable, CaseIterable, Sendable {
+    case thirtyMinutes = "30m"
+    case oneHour = "1h"
+    case twoHours = "2h"
+    case sixHours = "6h"
+    case twentyFourHours = "24h"
+}
+
+public struct GatewayRoutingOptions: Codable, Equatable, Sendable {
+    public static let requestRetryRange = 0...5
+    public static let maxRetryIntervalRange = 0...120
+
+    public var strategy: GatewayRoutingStrategy
+    public var sessionAffinity: Bool
+    public var sessionAffinityTTL: GatewaySessionAffinityTTL
+    public var sessionAffinitySubagents: Bool
+    public var sessionAffinityRebindOn: GatewayAffinityRebindPolicy
+    public var requestRetry: Int
+    public var maxRetryInterval: Int
+    public var disableCooling: Bool
+
+    public init(
+        strategy: GatewayRoutingStrategy = .roundRobin,
+        sessionAffinity: Bool = false,
+        sessionAffinityTTL: GatewaySessionAffinityTTL = .oneHour,
+        sessionAffinitySubagents: Bool = true,
+        sessionAffinityRebindOn: GatewayAffinityRebindPolicy = .any,
+        requestRetry: Int = 3,
+        maxRetryInterval: Int = 30,
+        disableCooling: Bool = false
+    ) {
+        self.strategy = strategy
+        self.sessionAffinity = sessionAffinity
+        self.sessionAffinityTTL = sessionAffinityTTL
+        self.sessionAffinitySubagents = sessionAffinitySubagents
+        self.sessionAffinityRebindOn = sessionAffinityRebindOn
+        self.requestRetry = Self.clamp(requestRetry, to: Self.requestRetryRange)
+        self.maxRetryInterval = Self.clamp(maxRetryInterval, to: Self.maxRetryIntervalRange)
+        self.disableCooling = disableCooling
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            strategy: (try? values.decodeIfPresent(GatewayRoutingStrategy.self, forKey: .strategy)) ?? .roundRobin,
+            sessionAffinity: (try? values.decodeIfPresent(Bool.self, forKey: .sessionAffinity)) ?? false,
+            sessionAffinityTTL: (try? values.decodeIfPresent(GatewaySessionAffinityTTL.self, forKey: .sessionAffinityTTL))
+                ?? .oneHour,
+            sessionAffinitySubagents: (try? values.decodeIfPresent(Bool.self, forKey: .sessionAffinitySubagents)) ?? true,
+            sessionAffinityRebindOn: (try? values.decodeIfPresent(GatewayAffinityRebindPolicy.self, forKey: .sessionAffinityRebindOn))
+                ?? .any,
+            requestRetry: (try? values.decodeIfPresent(Int.self, forKey: .requestRetry)) ?? 3,
+            maxRetryInterval: (try? values.decodeIfPresent(Int.self, forKey: .maxRetryInterval)) ?? 30,
+            disableCooling: (try? values.decodeIfPresent(Bool.self, forKey: .disableCooling)) ?? false
+        )
+    }
+
+    public func normalized() -> GatewayRoutingOptions {
+        GatewayRoutingOptions(
+            strategy: strategy,
+            sessionAffinity: sessionAffinity,
+            sessionAffinityTTL: sessionAffinityTTL,
+            sessionAffinitySubagents: sessionAffinitySubagents,
+            sessionAffinityRebindOn: sessionAffinityRebindOn,
+            requestRetry: requestRetry,
+            maxRetryInterval: maxRetryInterval,
+            disableCooling: disableCooling
+        )
+    }
+
+    private static func clamp(_ value: Int, to range: ClosedRange<Int>) -> Int {
+        min(max(range.lowerBound, value), range.upperBound)
+    }
+}
+
 public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
     public static let defaultPort = 58_433
     public static let portRange = 1...65_535
@@ -60,14 +147,17 @@ public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
     public var port: Int
     public var pollSeconds: Int
     public var engine: CodexRoutingEngine
+    public var routing: GatewayRoutingOptions
 
     public init(embeddedGatewayEnabled: Bool = false, port: Int = Self.defaultPort,
                 pollSeconds: Int = GatewayConfiguration.defaultPollSeconds,
-                engine: CodexRoutingEngine = .legacy) {
+                engine: CodexRoutingEngine = .legacy,
+                routing: GatewayRoutingOptions = .init()) {
         self.embeddedGatewayEnabled = embeddedGatewayEnabled
         self.port = port
         self.pollSeconds = pollSeconds
         self.engine = engine
+        self.routing = routing.normalized()
     }
 
     public init(from decoder: any Decoder) throws {
@@ -77,7 +167,8 @@ public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
             port: try values.decodeIfPresent(Int.self, forKey: .port) ?? Self.defaultPort,
             pollSeconds: try values.decodeIfPresent(Int.self, forKey: .pollSeconds)
                 ?? GatewayConfiguration.defaultPollSeconds,
-            engine: try values.decodeIfPresent(CodexRoutingEngine.self, forKey: .engine) ?? .legacy
+            engine: try values.decodeIfPresent(CodexRoutingEngine.self, forKey: .engine) ?? .legacy,
+            routing: try values.decodeIfPresent(GatewayRoutingOptions.self, forKey: .routing) ?? .init()
         )
     }
 
@@ -114,7 +205,8 @@ public struct GatewaySettingsStore: Sendable {
         guard EmbeddedGatewaySettings.portRange.contains(configuration.port) else { throw GatewayError.invalidEndpoint }
         let normalized = EmbeddedGatewaySettings(
             embeddedGatewayEnabled: configuration.embeddedGatewayEnabled, port: configuration.port,
-            pollSeconds: configuration.connection.pollingInterval, engine: configuration.engine
+            pollSeconds: configuration.connection.pollingInterval, engine: configuration.engine,
+            routing: configuration.routing.normalized()
         )
         do {
             try FileManager.default.createDirectory(

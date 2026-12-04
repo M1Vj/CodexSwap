@@ -18,6 +18,48 @@ public struct GatewayRuntime: Equatable, Sendable {
     }
 }
 
+public struct GatewayModelDescriptor: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let ownedBy: String?
+
+    public init(id: String, ownedBy: String? = nil) {
+        self.id = id
+        self.ownedBy = ownedBy
+    }
+}
+
+public struct GatewayClientAccess: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public let baseURL: String
+    public let openAIBaseURL: String
+    public let anthropicBaseURL: String
+    public let geminiBaseURL: String
+    public let apiKey: String
+
+    public init(baseURL: String, openAIBaseURL: String, anthropicBaseURL: String, geminiBaseURL: String, apiKey: String) {
+        self.baseURL = baseURL
+        self.openAIBaseURL = openAIBaseURL
+        self.anthropicBaseURL = anthropicBaseURL
+        self.geminiBaseURL = geminiBaseURL
+        self.apiKey = apiKey
+    }
+
+    public var description: String {
+        "GatewayClientAccess(baseURL: \(baseURL), openAIBaseURL: \(openAIBaseURL), anthropicBaseURL: \(anthropicBaseURL), geminiBaseURL: \(geminiBaseURL), apiKey: [redacted])"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror {
+        Mirror(self, children: [
+            "baseURL": baseURL,
+            "openAIBaseURL": openAIBaseURL,
+            "anthropicBaseURL": anthropicBaseURL,
+            "geminiBaseURL": geminiBaseURL,
+            "apiKey": "[redacted]",
+        ])
+    }
+}
+
 struct GatewayInstance: Codable {
     let secret: String
     let port: Int
@@ -55,6 +97,7 @@ public actor GatewaySupervisor {
     private var lifecycle: Task<Void, Never>?
     private var process: Process?
     private var managedInstance: (GatewayInstance, CLIProxyAPIClient)?
+    private var configuredSettings: EmbeddedGatewaySettings?
     private var probeGeneration: UInt64 = 0
     private var publishedProbeGeneration: UInt64 = 0
 
@@ -94,6 +137,7 @@ public actor GatewaySupervisor {
 
     public func configure(_ settings: EmbeddedGatewaySettings) {
         guard !Task.isCancelled else { return }
+        configuredSettings = settings
         _ = transition(settings.embeddedGatewayEnabled ? settings : nil)
     }
 
@@ -105,6 +149,33 @@ public actor GatewaySupervisor {
     public func embeddedClientAPIKey() throws -> String {
         if let existing = try keys.readEmbeddedClient() { return existing }
         return try keys.saveEmbeddedClient(GatewaySecret.generate())
+    }
+
+    /// Returns loopback inference base URLs and the managed client key for local client setup.
+    public func clientAccess() throws -> GatewayClientAccess {
+        let port = managedInstance?.0.port ?? configuredSettings?.port ?? EmbeddedGatewaySettings.defaultPort
+        guard EmbeddedGatewaySettings.portRange.contains(port) else {
+            throw GatewayError.invalidEndpoint
+        }
+        let apiKey = try embeddedClientAPIKey()
+        let baseURL = "http://127.0.0.1:\(port)"
+        return GatewayClientAccess(
+            baseURL: baseURL,
+            openAIBaseURL: "\(baseURL)/v1",
+            anthropicBaseURL: baseURL,
+            geminiBaseURL: "\(baseURL)/v1beta",
+            apiKey: apiKey
+        )
+    }
+
+    /// Lists live inference models served by the running embedded gateway via `/v1/models`.
+    public func listModels() async throws -> [GatewayModelDescriptor] {
+        try Task.checkCancellation()
+        guard let (instance, _) = managedInstance, process?.isRunning == true else {
+            throw GatewayError.unavailable
+        }
+        let clientKey = try embeddedClientAPIKey()
+        return try await Self.fetchModels(port: instance.port, clientKey: clientKey)
     }
 
     func proxyTarget(port: Int) throws -> GatewayProxyTarget {
@@ -229,7 +300,9 @@ public actor GatewaySupervisor {
             clientKey = try embeddedClientAPIKey()
             hashed = try await hash(key, binary, dataDirectory)
             try Task.checkCancellation()
-            let yaml = try Self.yaml(port: settings.port, auth: auth, hashedKey: hashed, clientKey: clientKey)
+            let yaml = try Self.yaml(
+                port: settings.port, auth: auth, hashedKey: hashed, clientKey: clientKey, routing: settings.routing
+            )
             try Self.writePrivate(Data(yaml.utf8), to: configFile)
         } catch is CancellationError {
             return
@@ -460,13 +533,16 @@ public actor GatewaySupervisor {
 
     private static func terminate(_ child: Process) async {
         guard child.isRunning else { return }
+        let pid = child.processIdentifier
         child.terminate()
         // A cancelled supervisor still has to reap its child before a replacement can bind.
+        // Poll `isRunning` asynchronously rather than blocking a cooperative thread in `waitUntilExit()`.
         await Task.detached {
-            let deadline = ContinuousClock.now + .seconds(1)
-            while child.isRunning && .now < deadline { try? await Task.sleep(for: .milliseconds(25)) }
-            if child.isRunning { _ = kill(child.processIdentifier, SIGKILL) }
-            child.waitUntilExit()
+            let gracefulDeadline = ContinuousClock.now + .seconds(1)
+            while child.isRunning && .now < gracefulDeadline { try? await Task.sleep(for: .milliseconds(10)) }
+            if child.isRunning, pid > 0 { _ = kill(pid, SIGKILL) }
+            let killDeadline = ContinuousClock.now + .seconds(2)
+            while child.isRunning && .now < killDeadline { try? await Task.sleep(for: .milliseconds(10)) }
         }.value
     }
 
@@ -502,11 +578,18 @@ public actor GatewaySupervisor {
         }
     }
 
-    static func yaml(port: Int, auth: URL, hashedKey: String, clientKey: String) throws -> String {
+    static func yaml(
+        port: Int,
+        auth: URL,
+        hashedKey: String,
+        clientKey: String,
+        routing: GatewayRoutingOptions = .init()
+    ) throws -> String {
         guard hashedKey.range(of: #"^\$2[aby]\$[0-9]{2}\$[./a-zA-Z0-9]{53}$"#, options: .regularExpression) != nil else {
             throw GatewayError.invalidManagementKey
         }
         guard GatewaySecret.decodeHex(clientKey) != nil else { throw GatewayError.keychainUnavailable }
+        let normalizedRouting = routing.normalized()
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         let authPath = String(decoding: try encoder.encode(auth.path), as: UTF8.self)
@@ -524,6 +607,17 @@ public actor GatewaySupervisor {
         access:
           api-keys:
             - "\(clientKey)"
+        routing:
+          strategy: "\(normalizedRouting.strategy.rawValue)"
+          session-affinity: \(normalizedRouting.sessionAffinity)
+          session-affinity-ttl: "\(normalizedRouting.sessionAffinityTTL.rawValue)"
+          session-affinity-subagents: \(normalizedRouting.sessionAffinitySubagents)
+          session-affinity-rebind-on: "\(normalizedRouting.sessionAffinityRebindOn.rawValue)"
+          retry:
+            request-retry: \(normalizedRouting.requestRetry)
+            max-retry-interval: \(normalizedRouting.maxRetryInterval)
+          cooldown:
+            disable-cooling: \(normalizedRouting.disableCooling)
         management:
           allow-remote: false
           secret-key: "\(hashedKey)"
@@ -538,6 +632,115 @@ public actor GatewaySupervisor {
             usage-statistics-enabled: false
 
         """
+    }
+
+    static func fetchModels(port: Int, clientKey: String) async throws -> [GatewayModelDescriptor] {
+        try Task.checkCancellation()
+        guard EmbeddedGatewaySettings.portRange.contains(port),
+              let url = URL(string: "http://127.0.0.1:\(port)/v1/models") else {
+            throw GatewayError.invalidEndpoint
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("Bearer \(clientKey)", forHTTPHeaderField: "Authorization")
+
+        let session = CLIProxyAPIClient.session(requestTimeout: 5)
+        defer { session.invalidateAndCancel() }
+
+        let body: Data
+        do {
+            let (bytes, response) = try await session.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { throw GatewayError.invalidResponse }
+            try CLIProxyAPIClient.checkStatus(http.statusCode, accountOperation: false)
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < 4 * 1024 * 1024 else { throw GatewayError.invalidResponse }
+                data.append(byte)
+            }
+            body = data
+        } catch let error as GatewayError {
+            throw error
+        } catch {
+            try Task.checkCancellation()
+            throw GatewayError.unavailable
+        }
+        return try parseModels(body, excluding: clientKey)
+    }
+
+    static func parseModels(_ data: Data, excluding clientKey: String) throws -> [GatewayModelDescriptor] {
+        struct ModelsResponse: Decodable {
+            let data: [ModelEntry?]
+
+            private enum CodingKeys: String, CodingKey { case data }
+
+            init(from decoder: any Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                var entries = try container.nestedUnkeyedContainer(forKey: .data)
+                var items: [ModelEntry?] = []
+                while !entries.isAtEnd {
+                    items.append(try? ModelEntry(from: entries.superDecoder()))
+                }
+                self.data = items
+            }
+        }
+        struct ModelEntry: Decodable {
+            let id: String?
+            let ownedBy: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case id
+                case ownedBy = "owned_by"
+            }
+
+            init(from decoder: any Decoder) throws {
+                let fields = try decoder.container(keyedBy: CodingKeys.self)
+                id = try? fields.decode(String.self, forKey: .id)
+                ownedBy = try? fields.decode(String.self, forKey: .ownedBy)
+            }
+        }
+        guard let payload = try? JSONDecoder().decode(ModelsResponse.self, from: data) else {
+            throw GatewayError.invalidResponse
+        }
+        var byID: [String: GatewayModelDescriptor] = [:]
+        for entry in payload.data {
+            guard let entry,
+                  let id = sanitizeModelToken(entry.id, limit: 160, excluding: clientKey, allowSpaces: false) else {
+                continue
+            }
+            let owner = sanitizeModelToken(entry.ownedBy, limit: 64, excluding: clientKey, allowSpaces: true)
+            if let existing = byID[id] {
+                if existing.ownedBy == nil, let owner {
+                    byID[id] = GatewayModelDescriptor(id: id, ownedBy: owner)
+                }
+            } else {
+                byID[id] = GatewayModelDescriptor(id: id, ownedBy: owner)
+            }
+        }
+        return byID.values.sorted { lhs, rhs in
+            let leftOwner = lhs.ownedBy ?? ""
+            let rightOwner = rhs.ownedBy ?? ""
+            if leftOwner != rightOwner { return leftOwner < rightOwner }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static func sanitizeModelToken(_ value: String?, limit: Int, excluding secret: String, allowSpaces: Bool) -> String? {
+        guard let value,
+              !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              !value.unicodeScalars.contains(where: CharacterSet.newlines.contains) else {
+            return nil
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= limit,
+              secret.isEmpty || !trimmed.localizedCaseInsensitiveContains(secret) else {
+            return nil
+        }
+        if !allowSpaces, trimmed.unicodeScalars.contains(where: CharacterSet.whitespaces.contains) {
+            return nil
+        }
+        return trimmed
     }
 
     private static func createPrivateDirectory(_ url: URL) throws {

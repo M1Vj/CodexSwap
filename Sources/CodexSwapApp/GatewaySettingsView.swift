@@ -8,14 +8,23 @@ final class GatewayViewModel: NSObject, ObservableObject {
     @Published private(set) var configuration = EmbeddedGatewaySettings()
     @Published private(set) var settingsError: String?
     @Published private(set) var signIn: GatewaySignInPresentation?
+    @Published private(set) var routingSaveStatus: GatewayRoutingSaveStatus = .idle
+    @Published private(set) var modelCatalog: ModelCatalogLoadState = .idle
+    @Published private(set) var accountOperationInFlight = false
 
-    private let settings = GatewaySettingsStore()
+    let settings: GatewaySettingsStore
     let supervisor = GatewaySupervisor()
+    let secretPasteboard = SecretPasteboard()
     private var updates: Task<Void, Never>?
     private var request: Task<Void, Never>?
     private var catalog: Task<Void, Never>?
     var signInTask: Task<Void, Never>?
-    var credentialTask: Task<Void, Never>?
+    var credentialTask: Task<Void, Never>? {
+        didSet { accountOperationInFlight = credentialTask != nil }
+    }
+    var routingSaveTask: Task<Void, Never>?
+    var modelCatalogTask: Task<Void, Never>?
+    var modelCatalogGeneration: UInt = 0
     var signInWindow: NSPanel?
     @Published private(set) var cutoverSettingsLocked = false
 
@@ -38,12 +47,15 @@ final class GatewayViewModel: NSObject, ObservableObject {
     @Published private(set) var retryingLocalProxyRestore = false
 
     override init() {
+        settings = GatewaySettingsStore()
         super.init()
     }
 
-    init(runtime: GatewayRuntime, cutoverSettingsLocked: Bool = false) {
+    init(runtime: GatewayRuntime, cutoverSettingsLocked: Bool = false,
+         settingsStore: GatewaySettingsStore = GatewaySettingsStore()) {
         self.runtime = runtime
         self.cutoverSettingsLocked = cutoverSettingsLocked
+        settings = settingsStore
         super.init()
     }
 
@@ -75,6 +87,13 @@ final class GatewayViewModel: NSObject, ObservableObject {
     }
 
     func updateSignIn(_ value: GatewaySignInPresentation?) { signIn = value }
+
+    func updateRoutingSaveStatus(_ status: GatewayRoutingSaveStatus) { routingSaveStatus = status }
+
+    func updateModelCatalog(_ state: ModelCatalogLoadState) { modelCatalog = state }
+
+    /// Adopts a configuration the routing editor already validated and persisted (or is about to).
+    func adoptConfiguration(_ value: EmbeddedGatewaySettings) { configuration = value }
 
     var snapshot: GatewaySnapshot { runtime.connection }
     var dataDirectory: URL { supervisor.dataDirectory }
@@ -129,9 +148,13 @@ final class GatewayViewModel: NSObject, ObservableObject {
         request?.cancel()
         catalog?.cancel()
         credentialTask?.cancel()
+        cancelPendingRoutingSave()
+        let pendingModels = modelCatalogTask
+        cancelPendingModelCatalog()
         await request?.value
         await catalog?.value
         await credentialTask?.value
+        await pendingModels?.value
     }
 
     func reloadAfterCutover(allowsGatewayStartup: Bool, clearLocalProxyRestoreError: Bool = false) {
@@ -139,7 +162,7 @@ final class GatewayViewModel: NSObject, ObservableObject {
         if clearLocalProxyRestoreError {
             localProxyRestoreError = nil
         }
-        if let loaded = try? settings.load() { configuration = loaded }
+        configuration = (try? settings.load()) ?? EmbeddedGatewaySettings()
     }
 
     func prepareForQuit() -> GatewaySupervisor {
@@ -148,11 +171,14 @@ final class GatewayViewModel: NSObject, ObservableObject {
         catalog?.cancel()
         signInTask?.cancel()
         credentialTask?.cancel()
+        routingSaveTask?.cancel()
+        cancelPendingModelCatalog()
         return supervisor
     }
 
     private func save(_ draft: EmbeddedGatewaySettings) {
         guard canChangeGatewayEndpoint else { return }
+        cancelPendingRoutingSave()
         do {
             try settings.save(draft)
             configuration = draft
@@ -163,7 +189,7 @@ final class GatewayViewModel: NSObject, ObservableObject {
         }
     }
 
-    private func apply() {
+    func apply() {
         cancelGatewaySignIn()
         request?.cancel()
         catalog?.cancel()
@@ -185,8 +211,9 @@ struct GatewaySettingsView: View {
 
     var body: some View {
         Form {
-            Section("Gateway") {
-                Toggle("Embedded gateway (preview)", isOn: Binding(
+            statusSection
+            Section("Embedded Gateway") {
+                Toggle("Run embedded gateway", isOn: Binding(
                     get: { model.configuration.embeddedGatewayEnabled },
                     set: { model.setEnabled($0) }
                 ))
@@ -194,31 +221,6 @@ struct GatewaySettingsView: View {
                 .help(model.cutoverLockReason ?? "Run the bundled CLIProxyAPI gateway inside CodexSwap.")
                 LabeledContent("Codex routing engine",
                                value: CutoverPresentation.engineDisplayName(model.configuration.engine))
-                LabeledContent("Status") {
-                    HStack(spacing: 6) {
-                        HStack(spacing: 6) {
-                            Image(systemName: statusSymbol.name)
-                                .foregroundStyle(statusSymbol.color)
-                                .accessibilityHidden(true)
-                            Text(status)
-                        }
-                        .accessibilityElement(children: .combine)
-                        if model.runtime.phase == .crashed {
-                            Button("Restart", action: model.restart)
-                                .controlSize(.small)
-                                .disabled(model.cutoverSettingsLocked)
-                                .accessibilityLabel("Restart gateway")
-                                .help(model.cutoverSettingsLocked
-                                      ? (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
-                                      : "Restart the bundled gateway.")
-                        }
-                    }
-                }
-                if let error = model.runtime.lastError {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                        .textSelection(.enabled)
-                }
                 HStack {
                     TextField("Port", text: $port, prompt: Text("1–65535"))
                         .monospacedDigit()
@@ -236,27 +238,12 @@ struct GatewaySettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 LabeledContent("Upstream CLIProxyAPI", value: model.upstreamVersion)
-                LabeledContent("Running version", value: model.runtime.connection.version ?? "—")
-                LabeledContent("Data directory") {
-                    Button("Reveal in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([model.dataDirectory])
-                    }
-                    .help(model.dataDirectory.path)
-                    .disabled(!FileManager.default.fileExists(atPath: model.dataDirectory.path))
-                }
-                if model.runtime.phase != .crashed {
-                    Button("Restart", action: model.restart)
-                        .disabled(!model.configuration.embeddedGatewayEnabled || model.cutoverSettingsLocked)
-                        .accessibilityLabel("Restart gateway")
-                        .help(model.cutoverSettingsLocked
-                              ? (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
-                              : "Restart the bundled gateway.")
-                }
                 if let error = model.settingsError {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
+                    TintedStatusLabel(error, systemImage: "exclamationmark.triangle.fill", tint: .red,
+                                      font: .callout, emphasized: true)
                 }
             }
+            GatewayRoutingSection(model: model)
             CutoverSection(model: model)
         }
         .formStyle(.grouped)
@@ -265,6 +252,54 @@ struct GatewaySettingsView: View {
             model.cutoverControls?.refresh()
         }
         .onChange(of: model.configuration.port) { _, newPort in port = String(newPort) }
+    }
+
+    private var statusSection: some View {
+        Section {
+            HStack(alignment: .center, spacing: 12) {
+                HStack(spacing: 12) {
+                    Image(systemName: statusSymbol.name)
+                        .font(.system(size: 28))
+                        .foregroundStyle(statusSymbol.color)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(status)
+                            .font(.title3.weight(.semibold))
+                        Text(EngineScopePresentation.engineSummary(
+                            engine: model.configuration.engine,
+                            gatewayVersion: model.runtime.connection.version ?? model.upstreamVersion
+                        ))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 8)
+                Button("Restart", action: model.restart)
+                    .disabled(restartDisabled)
+                    .accessibilityLabel("Restart gateway")
+                    .help(model.cutoverSettingsLocked
+                          ? (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+                          : "Restart the bundled gateway.")
+                Button("Reveal Data Folder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([model.dataDirectory])
+                }
+                .help("Show the gateway's data folder in Finder.")
+                .disabled(!FileManager.default.fileExists(atPath: model.dataDirectory.path))
+            }
+            LabeledContent("Running version", value: model.runtime.connection.version ?? "—")
+            LabeledContent("Port", value: String(model.configuration.port))
+            if let error = model.runtime.lastError {
+                TintedStatusLabel(error, systemImage: "exclamationmark.triangle.fill", tint: .red,
+                                  font: .callout, emphasized: true)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    private var restartDisabled: Bool {
+        if model.cutoverSettingsLocked { return true }
+        return model.runtime.phase != .crashed && !model.configuration.embeddedGatewayEnabled
     }
 
     private var status: String {
@@ -282,292 +317,6 @@ struct GatewaySettingsView: View {
         case .starting: ("hourglass.circle", .orange)
         case .running: ("checkmark.circle.fill", .green)
         case .crashed: ("xmark.octagon.fill", .red)
-        }
-    }
-}
-
-/// Live engine switch state with in-app apply and rollback, so no state is a dead end.
-private struct CutoverSection: View {
-    @ObservedObject var model: GatewayViewModel
-
-    var body: some View {
-        Section("Cutover") {
-            switch CutoverPresentation.sectionState(
-                plan: model.cutoverPlan,
-                runningOperation: model.cutoverOperation,
-                engine: model.configuration.engine
-            ) {
-            case .loading:
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Checking engine switch status…").foregroundStyle(.secondary)
-                }
-            case let .ready(counts, blockedReason, lastAttempt):
-                Text("Move Codex routing and your accounts into the bundled CLIProxyAPI gateway.")
-                    .foregroundStyle(.secondary)
-                if let lastAttempt {
-                    CutoverNoticeLine(
-                        "Last switch was undone: \(lastAttempt.headline) \(lastAttempt.recovery)",
-                        systemImage: "arrow.uturn.backward.circle",
-                        tint: .orange
-                    )
-                }
-                LabeledContent("Ready to move", value: "\(counts.ready)")
-                LabeledContent("Already in gateway", value: "\(counts.alreadyPresent)")
-                LabeledContent("Conflicts", value: "\(counts.conflict)")
-                LabeledContent("Skipped", value: "\(counts.skipped)")
-                if let blockedReason {
-                    CutoverNoticeLine(blockedReason, systemImage: "exclamationmark.circle", tint: .orange)
-                }
-                HStack {
-                    Button("Switch to Embedded Engine…") { model.cutoverControls?.apply() }
-                        .disabled(blockedReason != nil || model.cutoverControls == nil)
-                    Button("Refresh") { model.cutoverControls?.refresh() }
-                }
-            case let .unavailable(copy):
-                CutoverNoticeLine(copy.headline, systemImage: "exclamationmark.circle", tint: .orange)
-                Text(copy.recovery).foregroundStyle(.secondary)
-                HStack {
-                    Button("Refresh") { model.cutoverControls?.refresh() }
-                    Button("Open Diagnostics") { model.cutoverControls?.openDiagnostics() }
-                }
-            case let .running(title, progress):
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(title)
-                }
-                Text(progress).foregroundStyle(.secondary)
-                Text(CutoverPresentation.switchingLockReason)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            case let .interruptedApply(copy, progress, details):
-                VStack(alignment: .leading, spacing: 4) {
-                    Label {
-                        Text(copy.title)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .accessibilityHidden(true)
-                    }
-                    Text(copy.message)
-                        .foregroundStyle(.primary)
-                    Text(progress)
-                        .foregroundStyle(.primary)
-                    if let details {
-                        Text(details)
-                            .foregroundStyle(.primary)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.orange.opacity(0.12))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.orange.opacity(0.45), lineWidth: 1)
-                )
-                .accessibilityElement(children: .combine)
-                HStack {
-                    Button(copy.resumeTitle) { model.cutoverControls?.apply() }
-                        .disabled(model.cutoverControls == nil)
-                    Button(copy.rollbackTitle) { model.cutoverControls?.rollback(true) }
-                        .disabled(model.cutoverControls == nil)
-                    Button("Open Diagnostics") { model.cutoverControls?.openDiagnostics() }
-                        .disabled(model.cutoverControls == nil)
-                }
-            case let .interruptedRollback(copy, details):
-                VStack(alignment: .leading, spacing: 4) {
-                    Label {
-                        Text(copy.title)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                            .accessibilityHidden(true)
-                    }
-                    Text(copy.message)
-                        .foregroundStyle(.primary)
-                    if let details {
-                        Text(details)
-                            .foregroundStyle(.primary)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.red.opacity(0.14))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.red.opacity(0.45), lineWidth: 1)
-                )
-                .accessibilityElement(children: .combine)
-                HStack {
-                    Button(copy.retryTitle) { model.cutoverControls?.rollback(false) }
-                        .disabled(model.cutoverControls == nil)
-                    Button("Open Diagnostics") { model.cutoverControls?.openDiagnostics() }
-                        .disabled(model.cutoverControls == nil)
-                }
-            case let .applied(summary):
-                embeddedEngineActiveHeader
-                Text(summary).foregroundStyle(.secondary)
-                localProxyRestoreBanner
-                HStack {
-                    Button("Roll Back to Legacy Routing…") { model.cutoverControls?.rollback(true) }
-                        .disabled(model.cutoverControls == nil)
-                    Button("Refresh") { model.cutoverControls?.refresh() }
-                        .disabled(model.cutoverControls == nil)
-                }
-            case let .appliedWithLocalProxyAdoption(summary, lastAttempt, details):
-                embeddedEngineActiveHeader
-                Text(summary).foregroundStyle(.secondary)
-                localProxyRestoreBanner
-                if let lastAttempt {
-                    CutoverNoticeLine(
-                        "Last local proxy adoption was undone: \(lastAttempt.headline) \(lastAttempt.recovery)",
-                        systemImage: "arrow.uturn.backward.circle",
-                        tint: .orange
-                    )
-                }
-                if let details {
-                    Text(details).foregroundStyle(.secondary)
-                }
-                HStack {
-                    Button("Adopt Bundled Local Proxy…") { model.cutoverControls?.apply() }
-                        .disabled(model.cutoverControls == nil)
-                    Button("Roll Back to Legacy Routing…") { model.cutoverControls?.rollback(true) }
-                        .disabled(model.cutoverControls == nil)
-                    Button("Refresh") { model.cutoverControls?.refresh() }
-                        .disabled(model.cutoverControls == nil)
-                }
-            case let .rollbackFailed(copy):
-                VStack(alignment: .leading, spacing: 4) {
-                    Label {
-                        Text("Rollback didn't finish")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                            .accessibilityHidden(true)
-                    }
-                    Text(copy.headline)
-                        .foregroundStyle(.primary)
-                    Text(copy.recovery)
-                        .foregroundStyle(.primary)
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.red.opacity(0.14))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.red.opacity(0.45), lineWidth: 1)
-                )
-                .accessibilityElement(children: .combine)
-                HStack {
-                    Button("Retry Rollback") { model.cutoverControls?.rollback(false) }
-                        .disabled(model.cutoverControls == nil)
-                    Button("Open Diagnostics") { model.cutoverControls?.openDiagnostics() }
-                        .disabled(model.cutoverControls == nil)
-                }
-            }
-            if let plan = model.cutoverPlan {
-                DisclosureGroup("Technical details") {
-                    Text(CutoverPresentation.technicalDetails(plan))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-        }
-    }
-
-    private var embeddedEngineActiveHeader: some View {
-        Label {
-            Text("Embedded engine active")
-                .font(.headline)
-                .foregroundStyle(.primary)
-        } icon: {
-            Image(systemName: "checkmark.seal.fill")
-                .foregroundStyle(.green)
-                .accessibilityHidden(true)
-        }
-    }
-
-    @ViewBuilder
-    private var localProxyRestoreBanner: some View {
-        if let restoreError = model.localProxyRestoreError {
-            VStack(alignment: .leading, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label {
-                        Text("Bundled local proxy didn't start")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                            .accessibilityHidden(true)
-                    }
-                    Text(restoreError.headline)
-                        .foregroundStyle(.primary)
-                    Text(restoreError.recovery)
-                        .foregroundStyle(.primary)
-                }
-                .accessibilityElement(children: .combine)
-                HStack {
-                    Button(model.retryingLocalProxyRestore ? "Retrying Local Proxy…" : "Retry Local Proxy") {
-                        model.cutoverControls?.retryLocalProxyRestore()
-                    }
-                    .disabled(model.cutoverControls == nil || model.retryingLocalProxyRestore || model.cutoverSettingsLocked)
-                    Button("Open Diagnostics") {
-                        model.cutoverControls?.openDiagnostics()
-                    }
-                    .disabled(model.cutoverControls == nil)
-                }
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.orange.opacity(0.12))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(Color.orange.opacity(0.45), lineWidth: 1)
-            )
-        }
-    }
-}
-
-private struct CutoverNoticeLine: View {
-    let message: String
-    let systemImage: String
-    let tint: Color
-
-    init(_ message: String, systemImage: String, tint: Color) {
-        self.message = message
-        self.systemImage = systemImage
-        self.tint = tint
-    }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: systemImage)
-                .foregroundStyle(tint)
-                .accessibilityHidden(true)
-            Text(message)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
