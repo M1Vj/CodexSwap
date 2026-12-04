@@ -20,8 +20,9 @@ struct MenuAccountRow: View {
     var usageLimitSettings: AccountUsageLimitSettings = .disabled
     var selectionLabel: String = "Selected"
     var resetContext: UsageResetPresentation = .init()
+    var allowsSingleClick: Bool = true
     /// VoiceOver/tooltip context when the row cannot be selected (for example,
-    /// while the embedded engine owns routing). Falls back to "Unavailable".
+    /// while an engine switch is running). Falls back to "Unavailable".
     var disabledReason: String?
 
     var body: some View {
@@ -39,7 +40,7 @@ struct MenuAccountRow: View {
                         Image(systemName: "pin.fill")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Color.accentColor)
-                            .help("Pinned manual override; double-click to release")
+                            .help(isEnabled ? "Pinned manual override; double-click to release" : "Pinned manual override")
                             .accessibilityLabel("Pinned manual override")
                     }
                     if let statusLabel {
@@ -80,15 +81,39 @@ struct MenuAccountRow: View {
     }
 
     var accessibilitySummary: String {
-        var parts = ["Rank \(rank)", alias, isActive ? selectionLabel : "Not selected"]
+        let selectionStatus: String
+        if allowsSingleClick {
+            selectionStatus = isActive ? selectionLabel : "Not selected"
+        } else {
+            selectionStatus = isActive ? selectionLabel : "Unpinned"
+        }
+        var parts = ["Rank \(rank)", alias, selectionStatus]
         if !isEnabled { parts.append(disabledReason ?? "Unavailable") }
-        if isSticky { parts.append("sticky until quota error") }
+        if isSticky {
+            if allowsSingleClick {
+                parts.append("sticky until quota error")
+            } else {
+                parts.append(isEnabled ? "double-click to release" : "manual override")
+            }
+        } else if isEnabled && !allowsSingleClick && !isUsageLimitReached {
+            parts.append("double-click to pin")
+        }
         parts += windows.map { "\($0.label) \($0.usedPercent)% used, \(MenuAccountPresentation.resetHelp(for: $0, context: resetContext))" }
         if usageLimitSettings.enabled {
             parts.append("usage caps \(usageLimitSettings.fiveHourPercent)% 5-hour and \(usageLimitSettings.weeklyPercent)% weekly")
             if isUsageLimitReached {
                 parts.append("paused by usage cap")
-                parts.append(isSticky ? "sticky manual override" : "single-click disabled; double-click to pin a manual override")
+                if isSticky {
+                    if allowsSingleClick {
+                        parts.append(isEnabled ? "sticky manual override, double-click to release" : "sticky manual override")
+                    }
+                } else if isEnabled {
+                    parts.append(allowsSingleClick
+                        ? "single-click disabled; double-click to pin a manual override"
+                        : "double-click to pin a manual override")
+                } else if allowsSingleClick {
+                    parts.append("single-click disabled")
+                }
             }
         }
         if needsLogin { parts.append("needs sign-in") }
@@ -117,13 +142,22 @@ struct MenuAccountRow: View {
         let cap = "5-hour \(usageLimitSettings.fiveHourPercent)% · weekly \(usageLimitSettings.weeklyPercent)%"
         guard isUsageLimitReached else { return "\(statusLabel ?? "") · Usage caps enabled (\(cap))" }
         if isSticky {
-            return "Paused by usage cap (\(cap)); double-click to release the manual override"
+            return isEnabled
+                ? "Paused by usage cap (\(cap)); double-click to release the manual override"
+                : "Paused by usage cap (\(cap)); manual override"
         }
-        return "Paused by usage cap (\(cap)); single-click disabled, double-click to pin a manual override"
+        if !isEnabled {
+            return allowsSingleClick
+                ? "Paused by usage cap (\(cap)); single-click disabled"
+                : "Paused by usage cap (\(cap))"
+        }
+        return allowsSingleClick
+            ? "Paused by usage cap (\(cap)); single-click disabled, double-click to pin a manual override"
+            : "Paused by usage cap (\(cap)); double-click to pin a manual override"
     }
 
     var allowsSingleClickSelection: Bool {
-        !isUsageLimitReached
+        allowsSingleClick && !isUsageLimitReached
     }
 
     private var isUsageLimitReached: Bool {
@@ -280,7 +314,7 @@ extension HealthTier {
 /// AppKit container that hosts a SwiftUI row inside an NSMenuItem and forwards clicks
 /// to the menu action (custom views do not activate items by themselves).
 @MainActor
-final class MenuRowContainer: NSView {
+final class MenuRowContainer: NSView, NSMenuItemValidation {
     private var onSelect: (() -> Void)?
     private var onDoubleClick: (() -> Void)?
     private let rowIsEnabled: Bool
@@ -304,7 +338,7 @@ final class MenuRowContainer: NSView {
         hosting.autoresizingMask = [.width, .height]
         addSubview(hosting)
         setAccessibilityElement(true)
-        setAccessibilityRole(.button)
+        setAccessibilityRole(row.allowsSingleClickSelection ? .button : .group)
         setAccessibilityLabel(row.accessibilitySummary)
         setAccessibilityEnabled(isEnabled)
         if isEnabled, onDoubleClick != nil {
@@ -315,6 +349,9 @@ final class MenuRowContainer: NSView {
                     selector: #selector(performPinAction)
                 )
             ])
+            if !row.allowsSingleClickSelection {
+                setAccessibilityHelp("Double-click or use Actions to \(row.isSticky ? "release" : "pin") manual override")
+            }
         }
         toolTip = row.accessibilitySummary
     }
@@ -329,16 +366,27 @@ final class MenuRowContainer: NSView {
         trackingAreas.forEach(removeTrackingArea)
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self
         )
         addTrackingArea(area)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            hovering = false
+        }
     }
 
     override func mouseEntered(with event: NSEvent) { hovering = true }
     override func mouseExited(with event: NSEvent) { hovering = false }
 
     func setMenuHighlighted(_ highlighted: Bool) { hovering = highlighted }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        rowIsEnabled && rowAllowsSingleClickSelection
+    }
 
     @objc func selectFromMenu(_ sender: Any?) {
         _ = accessibilityPerformPress()
@@ -369,10 +417,14 @@ final class MenuRowContainer: NSView {
     /// Custom views bypass NSMenuItem's enabled state, so the disabled guard lives here.
     override func mouseDown(with event: NSEvent) {
         guard rowIsEnabled else { return }
-        if event.clickCount >= 2 {
+        if event.clickCount == 2 {
             onDoubleClick?()
-        } else if rowAllowsSingleClickSelection {
+        } else if event.clickCount == 1, rowAllowsSingleClickSelection {
             onSelect?()
         }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        // Absorb mouse release so NSMenu never dismisses accidentally during single/double clicks.
     }
 }

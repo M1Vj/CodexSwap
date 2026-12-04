@@ -311,11 +311,22 @@ final class GatewayAccountManagementTests: XCTestCase {
             failed: nil, recentRequests: [], quota: nil, modelQuotas: [:],
             credentialName: "codex-b.json", authIndex: nil
         )
+        let authIndexOnly = GatewayAccount(
+            id: "b2", provider: "codex", email: nil, disabled: nil, success: nil,
+            failed: nil, recentRequests: [], quota: nil, modelQuotas: [:],
+            credentialName: nil, authIndex: "idx-only"
+        )
         let unmanaged = GatewayAccount(id: "c", provider: "codex")
+        let emptyAuthIndexOnly = GatewayAccount(
+            id: "d", provider: "codex", email: nil, disabled: nil, success: nil,
+            failed: nil, recentRequests: [], quota: nil, modelQuotas: [:],
+            credentialName: nil, authIndex: ""
+        )
 
         let wire = Wire([
             #"{"status":"ok","removed":4}"#,
             #"{"status":"ok"}"#,
+            #"{"status":"ok","removed":2}"#,
             #"{"status":"ok","removed":-3}"#,
             #"{"status":"error"}"#,
             "{bad",
@@ -325,14 +336,18 @@ final class GatewayAccountManagementTests: XCTestCase {
         XCTAssertEqual(removedWithIndex, 4)
         let removedDefault = try await wire.management.clearSessionAffinity(for: withoutIndex)
         XCTAssertEqual(removedDefault, 0)
+        let removedAuthIndexOnly = try await wire.management.clearSessionAffinity(for: authIndexOnly)
+        XCTAssertEqual(removedAuthIndexOnly, 2)
         let removedClamped = try await wire.management.clearSessionAffinity(for: withIndex)
         XCTAssertEqual(removedClamped, 0)
 
-        do {
-            _ = try await wire.management.clearSessionAffinity(for: unmanaged)
-            XCTFail("Expected accountNotFound")
-        } catch {
-            XCTAssertEqual(error as? GatewayError, .accountNotFound)
+        for missing in [unmanaged, emptyAuthIndexOnly] {
+            do {
+                _ = try await wire.management.clearSessionAffinity(for: missing)
+                XCTFail("Expected accountNotFound")
+            } catch {
+                XCTAssertEqual(error as? GatewayError, .accountNotFound)
+            }
         }
 
         for _ in 0..<2 {
@@ -345,10 +360,11 @@ final class GatewayAccountManagementTests: XCTestCase {
         }
 
         let calls = await wire.calls
-        XCTAssertEqual(calls.count, 5)
+        XCTAssertEqual(calls.count, 6)
         XCTAssertTrue(calls.allSatisfy { $0.method == "DELETE" && $0.path == "routing/session-affinity" && $0.body == nil })
         XCTAssertEqual(calls[0].query, ["name": "codex+a.json", "auth_index": "idx-a"])
         XCTAssertEqual(calls[1].query, ["name": "codex-b.json"])
+        XCTAssertEqual(calls[2].query, ["auth_index": "idx-only"])
     }
 
     func testRefreshModelDefinitionsPostsAndValidatesOKFlag() async throws {

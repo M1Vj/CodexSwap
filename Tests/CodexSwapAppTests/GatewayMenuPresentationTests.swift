@@ -253,24 +253,252 @@ final class GatewayMenuPresentationTests: XCTestCase {
         }
     }
 
-    func testEmbeddedModeLegacyRowsExplainWhyTheyAreDisabled() {
+    func testEmbeddedModeRosterCaptionAndCutoverLockedDisabledRow() {
         XCTAssertEqual(
-            GatewayMenuPresentation.legacyRowDisabledReason,
-            "Managed by the embedded engine; manage accounts under Providers"
+            GatewayMenuPresentation.embeddedRosterCaption,
+            "Embedded engine — double-click an account to pin."
         )
-        XCTAssertFalse(GatewayMenuPresentation.legacyRowDisabledReason.contains("switch accounts"))
-        let row = MenuAccountRow(
-            rank: 1, alias: "fixture", isActive: false, isSticky: false, isEnabled: false, needsLogin: false,
-            isDraining: false, cooldownUntil: nil, windows: [], costEstimate: nil,
-            disabledReason: GatewayMenuPresentation.legacyRowDisabledReason
+        let lockedRow = MenuAccountRow(
+            rank: 1,
+            alias: "fixture",
+            isActive: false,
+            isSticky: false,
+            isEnabled: false,
+            needsLogin: false,
+            isDraining: false,
+            cooldownUntil: nil,
+            windows: [],
+            costEstimate: nil,
+            allowsSingleClick: false,
+            disabledReason: CutoverPresentation.switchingLockReason
         )
-        XCTAssertTrue(row.accessibilitySummary.contains("Managed by the embedded engine; manage accounts under Providers"))
-        XCTAssertFalse(row.accessibilitySummary.contains("Unavailable"))
+        XCTAssertTrue(lockedRow.accessibilitySummary.contains(CutoverPresentation.switchingLockReason))
+        XCTAssertFalse(lockedRow.accessibilitySummary.contains("Unavailable"))
+        XCTAssertFalse(lockedRow.accessibilitySummary.contains("double-click to pin"))
+
         let bare = MenuAccountRow(
             rank: 1, alias: "fixture", isActive: false, isSticky: false, isEnabled: false, needsLogin: false,
             isDraining: false, cooldownUntil: nil, windows: [], costEstimate: nil
         )
         XCTAssertTrue(bare.accessibilitySummary.contains("Unavailable"))
-        XCTAssertEqual(GatewayMenuPresentation.legacyRosterCaption, "Managed by the embedded engine — use Providers below.")
+    }
+
+    func testRosterPolicyCoversLegacyGatewayCutoverAndGatewayHealthStates() {
+        let reachable = GatewaySnapshot(status: .reachable, version: "8.1.14")
+        let unreachable = GatewaySnapshot(status: .unreachable)
+        let notConfigured = GatewaySnapshot(status: .notConfigured)
+
+        // Legacy unlocked & cutover active.
+        XCTAssertEqual(
+            GatewayMenuPresentation.rosterPolicy(
+                engine: .legacy,
+                cutoverActive: false,
+                cutoverSettingsLocked: true,
+                cutoverLockReason: "Ignored in legacy",
+                gatewaySnapshot: unreachable,
+                gatewayPhase: .crashed
+            ),
+            EmbeddedMenuRosterPolicy(isEnabled: true, caption: "", disabledReason: nil)
+        )
+        XCTAssertEqual(
+            GatewayMenuPresentation.rosterPolicy(
+                engine: .legacy,
+                cutoverActive: true,
+                cutoverSettingsLocked: false,
+                cutoverLockReason: nil,
+                gatewaySnapshot: reachable,
+                gatewayPhase: .running
+            ),
+            EmbeddedMenuRosterPolicy(isEnabled: false, caption: "", disabledReason: CutoverPresentation.switchingLockReason)
+        )
+
+        // Gateway reachable unlocked.
+        XCTAssertEqual(
+            GatewayMenuPresentation.rosterPolicy(
+                engine: .gateway,
+                cutoverActive: false,
+                cutoverSettingsLocked: false,
+                cutoverLockReason: nil,
+                gatewaySnapshot: reachable,
+                gatewayPhase: .running
+            ),
+            EmbeddedMenuRosterPolicy(
+                isEnabled: true,
+                caption: GatewayMenuPresentation.embeddedRosterCaption,
+                disabledReason: nil
+            )
+        )
+
+        // Gateway cutover active / settings locked.
+        XCTAssertEqual(
+            GatewayMenuPresentation.rosterPolicy(
+                engine: .gateway,
+                cutoverActive: true,
+                cutoverSettingsLocked: false,
+                cutoverLockReason: nil,
+                gatewaySnapshot: reachable,
+                gatewayPhase: .running
+            ),
+            EmbeddedMenuRosterPolicy(
+                isEnabled: false,
+                caption: CutoverPresentation.switchingLockReason,
+                disabledReason: CutoverPresentation.switchingLockReason
+            )
+        )
+        XCTAssertEqual(
+            GatewayMenuPresentation.rosterPolicy(
+                engine: .gateway,
+                cutoverActive: false,
+                cutoverSettingsLocked: true,
+                cutoverLockReason: "Finish or roll back the interrupted engine switch.",
+                gatewaySnapshot: reachable,
+                gatewayPhase: .running
+            ),
+            EmbeddedMenuRosterPolicy(
+                isEnabled: false,
+                caption: "Finish or roll back the interrupted engine switch.",
+                disabledReason: "Finish or roll back the interrupted engine switch."
+            )
+        )
+
+        // Gateway unreachable, starting, and crashed.
+        XCTAssertEqual(
+            GatewayMenuPresentation.rosterPolicy(
+                engine: .gateway,
+                cutoverActive: false,
+                cutoverSettingsLocked: false,
+                cutoverLockReason: nil,
+                gatewaySnapshot: unreachable,
+                gatewayPhase: .running
+            ),
+            EmbeddedMenuRosterPolicy(
+                isEnabled: false,
+                caption: "Embedded engine — Unreachable",
+                disabledReason: "Embedded gateway: Unreachable"
+            )
+        )
+        XCTAssertEqual(
+            GatewayMenuPresentation.rosterPolicy(
+                engine: .gateway,
+                cutoverActive: false,
+                cutoverSettingsLocked: false,
+                cutoverLockReason: nil,
+                gatewaySnapshot: unreachable,
+                gatewayPhase: .starting
+            ),
+            EmbeddedMenuRosterPolicy(
+                isEnabled: false,
+                caption: "Embedded engine — Starting…",
+                disabledReason: "Embedded gateway: Starting…"
+            )
+        )
+        XCTAssertEqual(
+            GatewayMenuPresentation.rosterPolicy(
+                engine: .gateway,
+                cutoverActive: false,
+                cutoverSettingsLocked: false,
+                cutoverLockReason: nil,
+                gatewaySnapshot: notConfigured,
+                gatewayPhase: .crashed
+            ),
+            EmbeddedMenuRosterPolicy(
+                isEnabled: false,
+                caption: "Embedded engine — Gateway crashed",
+                disabledReason: "Embedded gateway: Gateway crashed"
+            )
+        )
+    }
+
+    func testRoutingDetailsTitlesForEmbeddedMode() {
+        XCTAssertEqual(
+            GatewayMenuPresentation.routingDetailsTitles(pinnedAlias: nil),
+            ["Routing: Embedded gateway", "Pinned account: none"]
+        )
+        XCTAssertEqual(
+            GatewayMenuPresentation.routingDetailsTitles(pinnedAlias: "alpha"),
+            ["Routing: Embedded gateway", "Pinned account: alpha · highest priority until released or unavailable"]
+        )
+    }
+
+    func testMenuPinToggleGateEnforcesEngineLocksReachabilityAndInFlightExclusivity() {
+        var gate = MenuPinToggleGate()
+
+        // Legacy mode ignores gateway-only locks, respects cutoverActive and inFlight.
+        XCTAssertTrue(gate.canBegin(
+            engine: .legacy,
+            cutoverActive: false,
+            cutoverSettingsLocked: true,
+            gatewayReachable: false,
+            accountOperationInFlight: true
+        ))
+        XCTAssertFalse(gate.canBegin(
+            engine: .legacy,
+            cutoverActive: true,
+            cutoverSettingsLocked: false,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        ))
+
+        // Gateway mode enforces every gate condition.
+        XCTAssertFalse(gate.canBegin(
+            engine: .gateway,
+            cutoverActive: true,
+            cutoverSettingsLocked: false,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        ))
+        XCTAssertFalse(gate.canBegin(
+            engine: .gateway,
+            cutoverActive: false,
+            cutoverSettingsLocked: true,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        ))
+        XCTAssertFalse(gate.canBegin(
+            engine: .gateway,
+            cutoverActive: false,
+            cutoverSettingsLocked: false,
+            gatewayReachable: false,
+            accountOperationInFlight: false
+        ))
+        XCTAssertFalse(gate.canBegin(
+            engine: .gateway,
+            cutoverActive: false,
+            cutoverSettingsLocked: false,
+            gatewayReachable: true,
+            accountOperationInFlight: true
+        ))
+        XCTAssertTrue(gate.tryBegin(
+            engine: .gateway,
+            cutoverActive: false,
+            cutoverSettingsLocked: false,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        ))
+        XCTAssertTrue(gate.inFlight)
+        XCTAssertFalse(gate.tryBegin(
+            engine: .gateway,
+            cutoverActive: false,
+            cutoverSettingsLocked: false,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        ))
+        XCTAssertFalse(gate.canBegin(
+            engine: .legacy,
+            cutoverActive: false,
+            cutoverSettingsLocked: false,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        ))
+
+        gate.finish()
+        XCTAssertFalse(gate.inFlight)
+        XCTAssertTrue(gate.canBegin(
+            engine: .gateway,
+            cutoverActive: false,
+            cutoverSettingsLocked: false,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        ))
     }
 }

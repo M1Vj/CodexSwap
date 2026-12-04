@@ -597,18 +597,39 @@ private struct AccountCard: View {
         }
     }
 
+    private var routingMutationDisabledReason: String? {
+        guard usesGateway else { return nil }
+        if !gateway.canEditRouting {
+            return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+        }
+        if gateway.snapshot.status != .reachable {
+            return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
+        }
+        if gateway.accountOperationInFlight {
+            return gateway.accountOperationSummary ?? "Another account change is still running."
+        }
+        return nil
+    }
+
+    private var isRoutingMutationDisabled: Bool {
+        routingMutationDisabledReason != nil
+    }
+
     @ViewBuilder
     private var routingControl: some View {
         if account.routingEnabled {
             Button(AccountRoutingPresentation.action(routingEnabled: true)) {
                 model.actions.setAccountRouting(account.alias, false)
             }
-            .help("Hide from menu rotation and exclude from automatic switching")
+            .disabled(isRoutingMutationDisabled)
+            .help(routingMutationDisabledReason ?? "Hide from menu rotation and exclude from automatic switching")
             .accessibilityLabel("Disable routing for \(account.alias)")
         } else {
             Button(AccountRoutingPresentation.action(routingEnabled: false)) {
                 model.actions.setAccountRouting(account.alias, true)
             }
+            .disabled(isRoutingMutationDisabled)
+            .help(routingMutationDisabledReason ?? "Return this account to menu rotation and automatic switching")
             .accessibilityLabel("Enable routing for \(account.alias)")
         }
     }

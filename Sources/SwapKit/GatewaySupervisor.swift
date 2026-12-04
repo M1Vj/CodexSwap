@@ -224,6 +224,15 @@ public actor GatewaySupervisor {
         return snapshot
     }
 
+    func managementSession() async throws -> (GatewaySnapshot, GatewayAccountManagement) {
+        guard let (instance, client) = managedInstance, process?.isRunning == true else { throw GatewayError.unavailable }
+        let snapshot = await probe(client)
+        try Task.checkCancellation()
+        guard managedInstance?.0.secret == instance.secret, process?.isRunning == true,
+              snapshot.status == .reachable else { throw GatewayError.unavailable }
+        return (snapshot, try client.accountManagement())
+    }
+
     func managesPort(_ port: Int) -> Bool { managedInstance?.0.port == port && process?.isRunning == true }
     func hasBundledExecutable() -> Bool { FileManager.default.isExecutableFile(atPath: binary.path) }
 

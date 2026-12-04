@@ -273,9 +273,15 @@ public struct GatewayAccountManagement: Sendable {
 
     @discardableResult
     public func clearSessionAffinity(for account: GatewayAccount) async throws -> Int {
-        var query = [URLQueryItem(name: "name", value: try name(for: account))]
+        var query: [URLQueryItem] = []
+        if let credentialName = account.credentialName {
+            query.append(URLQueryItem(name: "name", value: credentialName))
+        }
         if let authIndex = account.authIndex, !authIndex.isEmpty {
             query.append(URLQueryItem(name: "auth_index", value: authIndex))
+        }
+        guard !query.isEmpty else {
+            throw GatewayError.accountNotFound
         }
         struct Response: Decodable {
             let status: String
