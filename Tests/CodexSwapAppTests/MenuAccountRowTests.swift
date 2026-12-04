@@ -1,6 +1,6 @@
 import AppKit
 import XCTest
-import SwapKit
+@testable import SwapKit
 @testable import CodexSwapApp
 
 @MainActor
@@ -480,6 +480,154 @@ final class MenuAccountRowTests: XCTestCase {
         XCTAssertFalse(disabledStickyCappedEmbedded.accessibilitySummary.contains("double-click to release"))
         XCTAssertFalse(disabledStickyCappedEmbedded.accessibilitySummary.contains("sticky manual override"))
         XCTAssertFalse(disabledStickyCappedEmbedded.statusHelp.contains("double-click to release"))
+    }
+
+    func testSynchronizeCustomViewWidthsStretchesSummaryAndAccountRowsToWiderMenuWithoutGrowingIt() throws {
+        let menu = NSMenu()
+        let summaryView = MenuSummaryView(
+            title: "● Embedded · Working — gateway · 11s ago",
+            detail: "5/5 accounts available"
+        ).makeMenuView(width: 360)
+        let summaryItem = NSMenuItem(title: "Summary", action: nil, keyEquivalent: "")
+        summaryItem.view = summaryView
+        menu.addItem(summaryItem)
+
+        let caption = NSMenuItem(title: GatewayMenuPresentation.embeddedRosterCaption, action: nil, keyEquivalent: "")
+        caption.isEnabled = false
+        menu.addItem(caption)
+
+        let row = MenuAccountRow(
+            rank: 1,
+            alias: "gateway-alpha",
+            isActive: false,
+            isSticky: false,
+            isEnabled: true,
+            needsLogin: false,
+            isDraining: false,
+            cooldownUntil: nil,
+            windows: [
+                UsageWindow(label: "5h", usedPercent: 2, windowSeconds: 18_000, resetAt: nil),
+                UsageWindow(label: "Weekly", usedPercent: 48, windowSeconds: 604_800, resetAt: nil),
+            ],
+            costEstimate: nil,
+            selectionLabel: "Pinned",
+            allowsSingleClick: false
+        )
+        let rowContainer = MenuRowContainer(row: row, width: 360, isEnabled: true, onSelect: {}, onDoubleClick: {})
+        let rowItem = NSMenuItem(title: "gateway-alpha", action: nil, keyEquivalent: "")
+        rowItem.view = rowContainer
+        menu.addItem(rowItem)
+
+        let providers = NSMenuItem(title: "Providers · Reachable · v8.1.14", action: nil, keyEquivalent: "")
+        providers.submenu = NSMenu()
+        menu.addItem(providers)
+
+        let taskBoard = NSMenuItem(title: "Task Board…", action: nil, keyEquivalent: "t")
+        taskBoard.keyEquivalentModifierMask = [.command]
+        menu.addItem(taskBoard)
+
+        menu.update()
+        let resolvedWidth = ceil(menu.size.width)
+        XCTAssertGreaterThan(resolvedWidth, 360)
+        let initialSummaryHeight = summaryView.frame.height
+        let initialRowHeight = rowContainer.frame.height
+        XCTAssertGreaterThan(initialSummaryHeight, 0)
+        XCTAssertGreaterThan(initialRowHeight, 36)
+
+        MenuAccountPresentation.synchronizeCustomViewWidths(in: menu)
+
+        XCTAssertEqual(summaryView.frame.width, resolvedWidth)
+        XCTAssertEqual(summaryView.subviews.first?.frame.width, resolvedWidth)
+        XCTAssertGreaterThan(summaryView.frame.height, 0)
+        XCTAssertEqual(rowContainer.frame.width, resolvedWidth)
+        XCTAssertEqual(rowContainer.subviews.first?.frame.width, resolvedWidth)
+        XCTAssertGreaterThanOrEqual(rowContainer.frame.height, 36)
+        XCTAssertEqual(rowContainer.subviews.first?.frame.height, rowContainer.frame.height)
+        menu.update()
+        XCTAssertEqual(ceil(menu.size.width), resolvedWidth)
+
+        // Menus with narrow native items, submenus, and shortcuts keep custom views at their initial 360pt width.
+        let compactMenu = NSMenu()
+        let compactSummary = MenuSummaryView(
+            title: "● Ready — idle · 5 served",
+            detail: "5/5 accounts available"
+        ).makeMenuView(width: 360)
+        let compactSummaryItem = NSMenuItem(title: "Summary", action: nil, keyEquivalent: "")
+        compactSummaryItem.view = compactSummary
+        compactMenu.addItem(compactSummaryItem)
+        let compactContainer = MenuRowContainer(row: row, width: 360, isEnabled: true, onSelect: {}, onDoubleClick: {})
+        let compactItem = NSMenuItem(title: "gateway-alpha", action: nil, keyEquivalent: "")
+        compactItem.view = compactContainer
+        compactMenu.addItem(compactItem)
+        let details = NSMenuItem(title: "Routing & Task Details", action: nil, keyEquivalent: "")
+        details.submenu = NSMenu()
+        compactMenu.addItem(details)
+        compactMenu.addItem(NSMenuItem(title: "Refresh Usage", action: nil, keyEquivalent: ""))
+        let quit = NSMenuItem(title: "Quit CodexSwap", action: nil, keyEquivalent: "q")
+        quit.keyEquivalentModifierMask = [.command]
+        compactMenu.addItem(quit)
+
+        let compactSummaryHeight = compactSummary.frame.height
+        let compactRowHeight = compactContainer.frame.height
+        MenuAccountPresentation.synchronizeCustomViewWidths(in: compactMenu)
+        XCTAssertEqual(ceil(compactMenu.size.width), 360)
+        XCTAssertEqual(compactSummary.frame.width, 360)
+        XCTAssertEqual(compactSummary.subviews.first?.frame.width, 360)
+        XCTAssertEqual(compactSummary.frame.height, compactSummaryHeight)
+        XCTAssertEqual(compactContainer.frame.width, 360)
+        XCTAssertEqual(compactContainer.subviews.first?.frame.width, 360)
+        XCTAssertEqual(compactContainer.frame.height, compactRowHeight)
+
+        // Unmanaged GatewayAccountRow stretches both inline on a wider main menu and inside a wide Providers submenu.
+        let unmanaged = GatewayAccount(id: "u-1", provider: "codex", email: "unmanaged@example.test", disabled: false)
+        let longManaged = GatewayAccount(
+            id: "m-1",
+            provider: "codex",
+            email: "very-long-organization-service-account-identifier@example.test",
+            disabled: false,
+            success: 1,
+            failed: 0,
+            recentRequests: [],
+            quota: nil,
+            modelQuotas: [:],
+            credentialName: "codex-long.json",
+            authIndex: "idx-long"
+        )
+        let inlineMenu = NSMenu()
+        let wideCaption = NSMenuItem(title: GatewayMenuPresentation.embeddedRosterCaption, action: nil, keyEquivalent: "")
+        wideCaption.isEnabled = false
+        inlineMenu.addItem(wideCaption)
+        let inlineQuit = NSMenuItem(title: "Quit CodexSwap", action: nil, keyEquivalent: "q")
+        inlineQuit.keyEquivalentModifierMask = [.command]
+        inlineMenu.addItem(inlineQuit)
+        GatewayMenuPresentation(GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: [unmanaged]))
+            .append(to: inlineMenu)
+        MenuAccountPresentation.synchronizeCustomViewWidths(in: inlineMenu)
+        let inlineWidth = ceil(inlineMenu.size.width)
+        XCTAssertGreaterThan(inlineWidth, 360)
+        let inlineGatewayView = try XCTUnwrap(inlineMenu.items.compactMap(\.view).first)
+        XCTAssertEqual(inlineGatewayView.frame.width, inlineWidth)
+        XCTAssertEqual(inlineGatewayView.subviews.first?.frame.width, inlineWidth)
+
+        let collapsedAccounts = [unmanaged, longManaged] + (0..<5).map {
+            GatewayAccount(id: "extra-\($0)", provider: "antigravity", email: "ag-\($0)@example.test", disabled: false)
+        }
+        let collapsedSnapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: collapsedAccounts)
+        let collapsedModel = GatewayViewModel(runtime: GatewayRuntime(.running, connection: collapsedSnapshot))
+        let collapsedMenu = NSMenu()
+        GatewayMenuPresentation(collapsedSnapshot, phase: .running, engine: .gateway)
+            .append(to: collapsedMenu, model: collapsedModel)
+        MenuAccountPresentation.synchronizeCustomViewWidths(in: collapsedMenu)
+        let providersSubmenu = try XCTUnwrap(collapsedMenu.items.first?.submenu)
+        let submenuWidth = ceil(providersSubmenu.size.width)
+        XCTAssertGreaterThan(submenuWidth, 360)
+        let submenuGatewayViews = providersSubmenu.items.compactMap(\.view)
+        XCTAssertFalse(submenuGatewayViews.isEmpty)
+        for view in submenuGatewayViews {
+            XCTAssertEqual(view.frame.width, submenuWidth)
+            XCTAssertEqual(view.subviews.first?.frame.width, submenuWidth)
+            XCTAssertGreaterThan(view.frame.height, 0)
+        }
     }
 
     private func invokeAccessibilityCustomAction(_ action: NSAccessibilityCustomAction) -> Bool {

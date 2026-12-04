@@ -1218,6 +1218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         quitItem.keyEquivalentModifierMask = [.command]
         menu.addItem(quitItem)
+        MenuAccountPresentation.synchronizeCustomViewWidths(in: menu)
     }
 
     private func performProvidersRecovery(_ action: ProvidersRecoveryAction) {

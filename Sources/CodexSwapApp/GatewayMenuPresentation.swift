@@ -344,8 +344,7 @@ struct GatewayMenuPresentation {
             list.addItem(heading)
             for account in group.accounts {
                 let row = GatewayAccountRow(provider: provider, account: account)
-                let view = NSHostingView(rootView: row)
-                view.frame = NSRect(origin: .zero, size: view.fittingSize)
+                let view = MenuFluidContainer(content: row, initialWidth: 360)
                 let item = NSMenuItem(title: account.email ?? provider, action: nil, keyEquivalent: "")
                 item.view = view
                 guard let model, account.canManage else {
@@ -433,7 +432,7 @@ private struct GatewayAccountRow: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 16)
         .padding(.vertical, 4)
-        .frame(width: 360)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .help(GatewayMenuPresentation.accountHelp(account, now: now))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(GatewayMenuPresentation.accountAccessibilityLabel(provider: provider, account: account, now: now))
