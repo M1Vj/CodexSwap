@@ -369,12 +369,29 @@ public actor AppEngine {
         return port
     }
 
-    func restartCutoverListener(engine: CodexRoutingEngine) async throws {
+    func configuredCutoverProxyPort() async -> Int {
+        (await settingsStore.get()).proxyPort
+    }
+
+    func restartCutoverListener(engine: CodexRoutingEngine, expectedProxyPort: Int? = nil) async throws {
         guard (engine == .gateway) == (gatewayAccounts != nil) else { throw CutoverError.invalidState }
+        let confirmedSettings: Settings?
+        if let expectedProxyPort {
+            let current = await settingsStore.get()
+            guard current.proxyPort == expectedProxyPort else { throw CutoverError.configChanged }
+            confirmedSettings = current
+        } else {
+            confirmedSettings = nil
+        }
         RuntimeHandoff.clearProxyURL()
         await proxy?.stop()
         proxy = nil
-        try await startListener(await settingsStore.get())
+        if let confirmedSettings {
+            // Bind from the same settings validated before stopping the old listener.
+            try await startListener(confirmedSettings)
+        } else {
+            try await startListener(await settingsStore.get())
+        }
         updateCodexBarWatcher()
         if engine == .gateway {
             credentialRenewalTask?.cancel()

@@ -15,9 +15,9 @@ extension CutoverOrchestrator {
                 guard CutoverPorts.isFree(port) else { throw CutoverError.portUnavailable }
             },
             gatewayCredentials: { Set(try await gateway.cutoverSnapshot().accounts.compactMap(\.credentialName)) },
-            setEngine: {
+            setEngine: { targetEngine, expectedPort in
                 do {
-                    try await engine.restartCutoverListener(engine: $0)
+                    try await engine.restartCutoverListener(engine: targetEngine, expectedProxyPort: expectedPort)
                 } catch {
                     let classified = CutoverError.classify(error)
                     throw classified == .unavailable ? CutoverError.routingUnavailable : classified
@@ -28,6 +28,7 @@ extension CutoverOrchestrator {
                 return await CutoverRuntime.catalogHealthy(port)
             },
             proxyPort: { try await engine.cutoverListenerPort() },
+            configuredProxyPort: { await engine.configuredCutoverProxyPort() },
             localProxyPort: local.port,
             validateLocalProxy: { url in
                 if let url { try OpenCodeProxySupervisor.validateExistingStateDirectory(url) }

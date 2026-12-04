@@ -476,7 +476,15 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(phase2Plan.accounts, phase1Journal.accounts)
         XCTAssertEqual(fixture.runtime.events, [])
 
-        let phase2Applied = await fixture.makeOrchestrator(diagnosticsLog: diagLog).run(.apply)
+        let rejectedEngineSwitch = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: false
+        )
+        XCTAssertEqual(rejectedEngineSwitch.failureCode, CutoverError.invalidState.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+
+        let phase2Applied = await fixture.makeOrchestrator(diagnosticsLog: diagLog).run(
+            .apply, expectedApplyLocalProxyAdoption: true
+        )
         XCTAssertEqual(phase2Applied.status, .applied)
         XCTAssertNil(phase2Applied.failureCode)
         XCTAssertEqual(phase2Applied.steps, [.localProxy, .finalize])
@@ -974,7 +982,25 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         )
         try CutoverFiles.write(interruptedPhase2, to: resumeFixture.journalURL)
 
-        let resumedResult = await resumeFixture.makeOrchestrator().run(.apply)
+        let preview = await resumeFixture.makeOrchestrator().planApplyConfirmation()
+        XCTAssertEqual(preview.plan.status, .applying)
+        let confirmation = try XCTUnwrap(preview.confirmation)
+        let before = try Data(contentsOf: resumeFixture.journalURL)
+        resumeFixture.runtime.setProxyPort(49_252)
+        resumeFixture.runtime.clearEvents()
+        let rejected = await resumeFixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true, expectedApplyConfirmation: confirmation
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertEqual(resumeFixture.runtime.events, [])
+        XCTAssertEqual(try Data(contentsOf: resumeFixture.journalURL), before)
+
+        resumeFixture.runtime.setProxyPort(interruptedPhase2.proxyPort)
+        let unchanged = await resumeFixture.makeOrchestrator().planApplyConfirmation()
+        let unchangedConfirmation = try XCTUnwrap(unchanged.confirmation)
+        let resumedResult = await resumeFixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true, expectedApplyConfirmation: unchangedConfirmation
+        )
         XCTAssertEqual(resumedResult.status, .applied)
         XCTAssertEqual(resumedResult.steps, [.localProxy, .finalize])
         XCTAssertEqual(resumedResult.completedSteps, [.localProxy, .finalize])
@@ -1175,6 +1201,151 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         })
         XCTAssertEqual(phase2Fixture.runtime.disabledServices, ["fixture-gateway", "fixture-proxy"])
         XCTAssertEqual(phase2Fixture.runtime.gatewaySettings.engine, .gateway)
+    }
+
+    func testGivenLocalProxyAdoptionConfirmationWhenRoutingPortChangesThenApplyRefusesSameScopeDrift() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let journalDir = fixture.journalURL.deletingLastPathComponent()
+        let phase1 = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase1.status, .applied)
+        let phase1Journal = try XCTUnwrap(CutoverJournal.read(in: journalDir))
+        try writePhase2LocalConfig(for: fixture, existing: phase1Journal.configuration)
+        fixture.runtime.setLocalProxyPort(49_155)
+
+        let original = await fixture.makeOrchestrator().planApplyConfirmation()
+        XCTAssertEqual(original.plan.steps, [.localProxy, .finalize])
+        let originalConfirmation = try XCTUnwrap(original.confirmation)
+        let priorJournal = try Data(contentsOf: fixture.journalURL)
+
+        fixture.runtime.setProxyPort(49_252)
+        fixture.runtime.clearEvents()
+        let refused = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true,
+            expectedApplyConfirmation: originalConfirmation
+        )
+        XCTAssertEqual(refused.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(try Data(contentsOf: fixture.journalURL), priorJournal)
+
+        let refreshed = await fixture.makeOrchestrator().planApplyConfirmation()
+        let refreshedConfirmation = try XCTUnwrap(refreshed.confirmation)
+        let applied = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true,
+            expectedApplyConfirmation: refreshedConfirmation
+        )
+        XCTAssertEqual(applied.status, .applied)
+        XCTAssertNil(applied.failureCode)
+        XCTAssertEqual(try CutoverJournal.read(in: journalDir)?.proxyPort, 49_252)
+    }
+
+    func testGivenInterruptedFullCutoverConfirmationWhenListenerPortChangesThenResumeRefusesBeforeEffects() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let directory = fixture.journalURL.deletingLastPathComponent()
+        let established = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(established.status, .applied)
+        var interrupted = try XCTUnwrap(CutoverJournal.read(in: directory))
+        interrupted.status = .applying
+        interrupted.completed = [.preflight, .gatewayAccounts, .retireExternalGateway]
+        interrupted.pending = .engine
+        try CutoverFiles.write(interrupted, to: fixture.journalURL)
+
+        let preview = await fixture.makeOrchestrator().planApplyConfirmation()
+        XCTAssertEqual(preview.plan.status, .applying)
+        let confirmation = try XCTUnwrap(preview.confirmation)
+        let before = try Data(contentsOf: fixture.journalURL)
+        fixture.runtime.setProxyPort(49_252)
+        fixture.runtime.clearEvents()
+
+        let rejected = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: false, expectedApplyConfirmation: confirmation
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(try Data(contentsOf: fixture.journalURL), before)
+    }
+
+    func testGivenScopedCutoverWhenPortChangesAtListenerFenceThenNoImplicitRestartOccurs() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let directory = fixture.journalURL.deletingLastPathComponent()
+        let preview = await fixture.makeOrchestrator().planApplyConfirmation()
+        let confirmation = try XCTUnwrap(preview.confirmation)
+        fixture.runtime.setOnSetEngine { [weak runtime = fixture.runtime] engine in
+            if engine == .gateway { runtime?.setProxyPort(49_252) }
+        }
+
+        let rejected = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: false, expectedApplyConfirmation: confirmation
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertFalse(fixture.runtime.events.contains("engine:gateway"))
+        XCTAssertFalse(fixture.runtime.events.contains("engine:legacy"))
+        let recoverable = try XCTUnwrap(CutoverJournal.read(in: directory))
+        XCTAssertEqual(recoverable.status, .applying)
+        XCTAssertEqual(recoverable.pending, .engine)
+    }
+
+    func testGivenLocalProxyAdoptionConfirmationWhenEmbeddedGatewayPortChangesThenApplyRequiresFreshPlan() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let directory = fixture.journalURL.deletingLastPathComponent()
+        let phase1 = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase1.status, .applied)
+        let originalJournal = try XCTUnwrap(CutoverJournal.read(in: directory))
+        try writePhase2LocalConfig(for: fixture, existing: originalJournal.configuration)
+        fixture.runtime.setLocalProxyPort(49_155)
+
+        let preview = await fixture.makeOrchestrator().planApplyConfirmation()
+        XCTAssertEqual(preview.plan.steps, [.localProxy, .finalize])
+        let original = try XCTUnwrap(preview.confirmation)
+        let before = try Data(contentsOf: fixture.journalURL)
+        let newGateway = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 49_253, engine: .gateway)
+        fixture.runtime.setGatewaySettings(newGateway)
+        fixture.runtime.clearEvents()
+
+        let rejected = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true, expectedApplyConfirmation: original
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(try Data(contentsOf: fixture.journalURL), before)
+
+        let newPlan = await fixture.makeOrchestrator().planApplyConfirmation()
+        let fresh = try XCTUnwrap(newPlan.confirmation)
+        let applied = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true, expectedApplyConfirmation: fresh
+        )
+        XCTAssertEqual(applied.status, .applied)
+        XCTAssertNil(applied.failureCode)
+        XCTAssertEqual(fixture.runtime.startedGatewaySettings, [newGateway, newGateway])
+        XCTAssertEqual(try CutoverJournal.read(in: directory)?.originalGateway, originalJournal.originalGateway)
+    }
+
+    func testGivenStaleLocalProxyAdoptionConfirmationWhenPhase1RolledBackThenApplyRefusesFullCutover() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let journalDir = fixture.journalURL.deletingLastPathComponent()
+        let phase1 = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase1.status, .applied)
+        let phase1Journal = try XCTUnwrap(CutoverJournal.read(in: journalDir))
+        try writePhase2LocalConfig(for: fixture, existing: phase1Journal.configuration)
+        fixture.runtime.setLocalProxyPort(49_155)
+
+        let adoptionPlan = await fixture.makeOrchestrator().run(.plan)
+        XCTAssertEqual(adoptionPlan.steps, [.localProxy, .finalize])
+
+        let rollback = await fixture.makeOrchestrator().run(.rollback)
+        XCTAssertEqual(rollback.status, .rolledBack)
+        let priorJournal = try Data(contentsOf: fixture.journalURL)
+        let priorSettings = fixture.runtime.gatewaySettings
+        let priorAccounts = fixture.runtime.importedNames
+        fixture.runtime.clearEvents()
+
+        let rejected = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.invalidState.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(fixture.runtime.gatewaySettings, priorSettings)
+        XCTAssertEqual(fixture.runtime.importedNames, priorAccounts)
+        XCTAssertEqual(try Data(contentsOf: fixture.journalURL), priorJournal)
     }
 
     func testGivenLocalProxyAdoptionOnlyRollbackWhenPhase2AlreadySettledThenRefusesWithInvalidStateWithoutTouchingPhase1() async throws {
@@ -1547,14 +1718,19 @@ private final class StubRuntime: CutoverServiceControlling, @unchecked Sendable 
             let names = self.importedNames
             if !names.isEmpty { self.lock.withLock { self.state.importedCredentialsChecked = true } }
             return self.failing == .gatewayAccounts ? [] : names
-        }, setEngine: { engine in
+        }, setEngine: { engine, expectedPort in
             let hook = self.lock.withLock { self.state.onSetEngine }
             try await hook?(engine)
+            if let expectedPort, self.lock.withLock({ self.state.proxyPort }) != expectedPort {
+                throw CutoverError.configChanged
+            }
             self.record("engine:\(engine.rawValue)")
         }, catalogHealthy: { port, engine in
             self.lock.withLock { self.state.verifiedCatalogPorts.append(port) }
             return engine == .legacy || self.failing != .engine
-        }, proxyPort: { self.lock.withLock { self.state.proxyPort } }, localProxyPort: configuredLocalPort, validateLocalProxy: { _ in }, startLocalProxy: { _, _ in
+        }, proxyPort: { self.lock.withLock { self.state.proxyPort } },
+           configuredProxyPort: { self.lock.withLock { self.state.proxyPort } },
+           localProxyPort: configuredLocalPort, validateLocalProxy: { _ in }, startLocalProxy: { _, _ in
             try self.lock.withLock {
                 guard !self.state.localProxyShutDownForTermination else { throw CutoverError.unavailable }
                 self.state.events.append("local:start")

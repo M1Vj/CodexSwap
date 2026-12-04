@@ -1,6 +1,6 @@
 import Foundation
 
-struct CutoverJournal: Codable, Sendable {
+struct CutoverJournal: Codable, Equatable, Sendable {
     struct Phase1Baseline: Codable, Equatable, Sendable {
         let configuration: CutoverConfiguration
         let loadedServices: [String]
@@ -157,15 +157,32 @@ struct CutoverJournal: Codable, Sendable {
 }
 
 public actor CutoverOrchestrator {
+    /// An in-memory snapshot, never written to the journal or included in CLI JSON.
+    public struct ApplyConfirmation: Sendable, CustomReflectable {
+        fileprivate let baseline: CutoverJournal?
+        fileprivate let candidate: CutoverJournal
+        fileprivate let phase2Gateway: EmbeddedGatewaySettings?
+
+        public var customMirror: Mirror { Mirror(self, children: [Mirror.Child]()) }
+
+        fileprivate func matches(_ candidate: CutoverJournal) -> Bool {
+            var comparable = candidate
+            // Full preparation allocates an ID that is not part of the confirmed destination.
+            comparable.id = self.candidate.id
+            return comparable == self.candidate
+        }
+    }
+
     struct Actions: Sendable {
         let gatewaySettings: @Sendable () throws -> EmbeddedGatewaySettings
         let saveGatewaySettings: @Sendable (EmbeddedGatewaySettings) throws -> Void
         let startGateway: @Sendable (EmbeddedGatewaySettings) async throws -> Void
         let stopGateway: @Sendable () async throws -> Void
         let gatewayCredentials: @Sendable () async throws -> Set<String>
-        let setEngine: @Sendable (CodexRoutingEngine) async throws -> Void
+        let setEngine: @Sendable (CodexRoutingEngine, Int?) async throws -> Void
         let catalogHealthy: @Sendable (Int, CodexRoutingEngine) async -> Bool
         let proxyPort: @Sendable () async throws -> Int
+        let configuredProxyPort: @Sendable () async -> Int
         let localProxyPort: Int?
         let validateLocalProxy: @Sendable (URL?) throws -> Void
         let startLocalProxy: @Sendable (Int, URL?) async throws -> Void
@@ -182,9 +199,10 @@ public actor CutoverOrchestrator {
             startGateway: @escaping @Sendable (EmbeddedGatewaySettings) async throws -> Void,
             stopGateway: @escaping @Sendable () async throws -> Void,
             gatewayCredentials: @escaping @Sendable () async throws -> Set<String>,
-            setEngine: @escaping @Sendable (CodexRoutingEngine) async throws -> Void,
+            setEngine: @escaping @Sendable (CodexRoutingEngine, Int?) async throws -> Void,
             catalogHealthy: @escaping @Sendable (Int, CodexRoutingEngine) async -> Bool,
             proxyPort: @escaping @Sendable () async throws -> Int,
+            configuredProxyPort: @escaping @Sendable () async -> Int,
             localProxyPort: Int?,
             validateLocalProxy: @escaping @Sendable (URL?) throws -> Void,
             startLocalProxy: @escaping @Sendable (Int, URL?) async throws -> Void,
@@ -203,6 +221,7 @@ public actor CutoverOrchestrator {
             self.setEngine = setEngine
             self.catalogHealthy = catalogHealthy
             self.proxyPort = proxyPort
+            self.configuredProxyPort = configuredProxyPort
             self.localProxyPort = localProxyPort
             self.validateLocalProxy = validateLocalProxy
             self.startLocalProxy = startLocalProxy
@@ -239,31 +258,15 @@ public actor CutoverOrchestrator {
 
     public func run(
         _ operation: CutoverOperation,
-        expectingLocalProxyAdoptionOnly: Bool = false
+        expectingLocalProxyAdoptionOnly: Bool = false,
+        expectedApplyLocalProxyAdoption: Bool? = nil,
+        expectedApplyConfirmation: ApplyConfirmation? = nil
     ) async -> CutoverPlan {
         let startedAt = ContinuousClock.now
         let runCorrelationID = UUID()
         do {
             if operation == .plan {
-                if let journal = try read(), journal.status != .rolledBack {
-                    if let adopted = try await phase2Candidate(from: journal) {
-                        logLifecycle(outcome: .succeeded, correlationID: adopted.id,
-                                     durationMilliseconds: Self.elapsedMilliseconds(since: startedAt), count: 2)
-                        return .init(schemaVersion: 1, operation: .plan, status: .planned,
-                                     steps: [.localProxy, .finalize], completedSteps: [],
-                                     accounts: journal.accounts, failureStep: nil, failureCode: nil)
-                    }
-                    logLifecycle(outcome: .succeeded, correlationID: journal.id,
-                                 durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
-                                 count: journal.completed.count)
-                    return report(journal, for: .plan)
-                }
-                let input = try await prepare()
-                logLifecycle(outcome: .succeeded, correlationID: input.id,
-                             durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
-                             count: input.steps.count)
-                return .init(schemaVersion: 1, operation: .plan, status: .planned, steps: input.steps,
-                             completedSteps: [], accounts: input.accounts, failureStep: nil, failureCode: nil)
+                return try await previewApply(startedAt: startedAt).plan
             }
             let lock = try CutoverLock(directory: directory, exclusive: true)
             defer { withExtendedLifetime(lock) {} }
@@ -285,21 +288,43 @@ public actor CutoverOrchestrator {
                 if journal.status != .rolledBack { await rollback(&journal) }
                 return report(journal, for: operation)
             }
+            if let expectedApplyConfirmation, expectedApplyConfirmation.baseline != existing {
+                throw CutoverError.configChanged
+            }
             var journal: CutoverJournal
             var adoptedPhase2 = false
             switch existing?.status {
             case .applied:
                 if let adopted = try await phase2Candidate(from: existing!) {
-                    journal = adopted
+                    guard expectedApplyLocalProxyAdoption != false else { throw CutoverError.invalidState }
+                    if let expectedApplyConfirmation {
+                        guard expectedApplyConfirmation.matches(adopted.journal),
+                              expectedApplyConfirmation.phase2Gateway == adopted.gateway else {
+                            throw CutoverError.configChanged
+                        }
+                        _ = try targetGatewaySettings(for: adopted.journal,
+                                                      confirmedPhase2Gateway: expectedApplyConfirmation.phase2Gateway)
+                    }
+                    journal = adopted.journal
                     adoptedPhase2 = true
                     try save(journal)
                 } else {
+                    guard expectedApplyLocalProxyAdoption != true else { throw CutoverError.invalidState }
+                    if expectedApplyConfirmation != nil { throw CutoverError.configChanged }
                     return report(existing!, for: operation)
                 }
             case .applying:
                 journal = existing!
+                if let expectedApplyLocalProxyAdoption,
+                   expectedApplyLocalProxyAdoption != (journal.phase2Baseline != nil) {
+                    throw CutoverError.invalidState
+                }
                 if let baseline = journal.phase2Baseline {
                     adoptedPhase2 = true
+                    if let expectedApplyConfirmation {
+                        _ = try targetGatewaySettings(for: journal,
+                                                      confirmedPhase2Gateway: expectedApplyConfirmation.phase2Gateway)
+                    }
                     guard let loaded = try CutoverConfiguration.loadLocalProxyAdoption(configurationURL),
                           try Self.mergePhase2Configuration(existing: baseline.configuration, loaded: loaded) == journal.configuration else {
                         throw CutoverError.configChanged
@@ -309,10 +334,19 @@ public actor CutoverOrchestrator {
                         throw CutoverError.configChanged
                     }
                 }
+                if expectedApplyConfirmation != nil,
+                   await actions.configuredProxyPort() != journal.proxyPort {
+                    throw CutoverError.configChanged
+                }
             case .rollingBack, .rollbackFailed:
                 throw CutoverError.invalidState
             default:
+                // A confirmation for local-proxy adoption never permits full cutover.
+                guard expectedApplyLocalProxyAdoption != true else { throw CutoverError.invalidState }
                 journal = try await prepare()
+                if let expectedApplyConfirmation, !expectedApplyConfirmation.matches(journal) {
+                    throw CutoverError.configChanged
+                }
                 if journal.accounts.conflict > 0 {
                     return failedPlan(operation: operation, error: .accountConflict,
                                       accounts: journal.accounts, correlationID: journal.id, startedAt: startedAt)
@@ -328,11 +362,19 @@ public actor CutoverOrchestrator {
                 try save(journal)
             }
             logLifecycle(outcome: .started, correlationID: journal.id, count: journal.steps.count)
+            let expectedEnginePort = expectedApplyConfirmation != nil ? journal.proxyPort : nil
             for step in journal.steps.dropFirst(journal.completed.count) {
+                // A confirmation invalidated between steps must not mark an unattempted
+                // step pending or trigger rollback as though it already ran.
+                if let expectedEnginePort, await actions.configuredProxyPort() != expectedEnginePort {
+                    throw CutoverError.configChanged
+                }
                 do {
                     journal.pending = step
                     try save(journal)
-                    try await apply(step, journal: &journal)
+                    try await apply(step, journal: &journal,
+                                    confirmedPhase2Gateway: expectedApplyConfirmation?.phase2Gateway,
+                                    expectedEnginePort: expectedEnginePort)
                     var finalized = journal
                     finalized.completed.append(step)
                     finalized.pending = nil
@@ -344,6 +386,12 @@ public actor CutoverOrchestrator {
                     journal = finalized
                 } catch {
                     let cutoverError = CutoverError.classify(error)
+                    // If the listener destination changed during this step, preserve
+                    // its durable pending marker for explicitly authorized recovery.
+                    // Implicit rollback must not restart at an unconfirmed destination.
+                    if let expectedEnginePort, await actions.configuredProxyPort() != expectedEnginePort {
+                        throw CutoverError.configChanged
+                    }
                     journal.failureStep = step
                     journal.failureCode = cutoverError.rawValue
                     logLifecycle(outcome: .failed, level: .error, code: cutoverError.diagnosticCode,
@@ -353,7 +401,7 @@ public actor CutoverOrchestrator {
                     if let baseline = journal.phase2Baseline {
                         return await rollbackPhase2(&journal, baseline: baseline, operation: operation, startedAt: startedAt)
                     }
-                    await rollback(&journal)
+                    await rollback(&journal, expectedEnginePort: expectedEnginePort)
                     break
                 }
             }
@@ -368,6 +416,46 @@ public actor CutoverOrchestrator {
             return failedPlan(operation: operation, error: cutoverError, accounts: .init(),
                               correlationID: runCorrelationID, startedAt: startedAt)
         }
+    }
+
+    /// Preview the exact candidate that will be revalidated under the apply lock.
+    public func planApplyConfirmation() async -> (plan: CutoverPlan, confirmation: ApplyConfirmation?) {
+        let startedAt = ContinuousClock.now
+        do {
+            return try await previewApply(startedAt: startedAt)
+        } catch {
+            return (failedPlan(operation: .plan, error: CutoverError.classify(error), accounts: .init(),
+                               correlationID: UUID(), startedAt: startedAt), nil)
+        }
+    }
+
+    private func previewApply(startedAt: ContinuousClock.Instant) async throws
+        -> (plan: CutoverPlan, confirmation: ApplyConfirmation?) {
+        let existing = try read()
+        if let journal = existing, journal.status != .rolledBack {
+            if let adopted = try await phase2Candidate(from: journal) {
+                logLifecycle(outcome: .succeeded, correlationID: adopted.journal.id,
+                             durationMilliseconds: Self.elapsedMilliseconds(since: startedAt), count: 2)
+                let plan = CutoverPlan(schemaVersion: 1, operation: .plan, status: .planned,
+                                       steps: [.localProxy, .finalize], completedSteps: [],
+                                       accounts: journal.accounts, failureStep: nil, failureCode: nil)
+                return (plan, ApplyConfirmation(baseline: existing, candidate: adopted.journal,
+                                                 phase2Gateway: adopted.gateway))
+            }
+            logLifecycle(outcome: .succeeded, correlationID: journal.id,
+                         durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                         count: journal.completed.count)
+            guard journal.status == .applying else { return (report(journal, for: .plan), nil) }
+            let phase2Gateway = journal.phase2Baseline != nil ? try targetGatewaySettings(for: journal) : nil
+            return (report(journal, for: .plan),
+                    ApplyConfirmation(baseline: existing, candidate: journal, phase2Gateway: phase2Gateway))
+        }
+        let input = try await prepare()
+        logLifecycle(outcome: .succeeded, correlationID: input.id,
+                     durationMilliseconds: Self.elapsedMilliseconds(since: startedAt), count: input.steps.count)
+        let plan = CutoverPlan(schemaVersion: 1, operation: .plan, status: .planned, steps: input.steps,
+                               completedSteps: [], accounts: input.accounts, failureStep: nil, failureCode: nil)
+        return (plan, ApplyConfirmation(baseline: existing, candidate: input, phase2Gateway: nil))
     }
 
     /// A completed cutover is the durable owner of the optional bundled proxy after app restart.
@@ -496,7 +584,8 @@ public actor CutoverOrchestrator {
         )
     }
 
-    private func phase2Candidate(from existing: CutoverJournal) async throws -> CutoverJournal? {
+    private func phase2Candidate(from existing: CutoverJournal) async throws
+        -> (journal: CutoverJournal, gateway: EmbeddedGatewaySettings)? {
         guard existing.status == .applied, existing.localProxyPort == nil,
               let localPort = actions.localProxyPort else { return nil }
         guard let loaded = try CutoverConfiguration.loadLocalProxyAdoption(configurationURL) else { return nil }
@@ -543,7 +632,7 @@ public actor CutoverOrchestrator {
             stoppedServices: existing.stoppedServices,
             proxyPort: existing.proxyPort
         )
-        return adopted
+        return (adopted, gateway)
     }
 
     private func prepare() async throws -> CutoverJournal {
@@ -595,7 +684,9 @@ public actor CutoverOrchestrator {
                      localProxyPort: localPort, loadedServices: loaded, imports: imports, accounts: counts)
     }
 
-    private func apply(_ step: CutoverStep, journal: inout CutoverJournal) async throws {
+    private func apply(_ step: CutoverStep, journal: inout CutoverJournal,
+                       confirmedPhase2Gateway: EmbeddedGatewaySettings?,
+                       expectedEnginePort: Int?) async throws {
         var gateway = journal.originalGateway
         gateway.embeddedGatewayEnabled = true
         switch step {
@@ -630,24 +721,28 @@ public actor CutoverOrchestrator {
             gateway.engine = .gateway
             try await actions.startGateway(gateway)
             try actions.saveGatewaySettings(gateway)
-            try await actions.setEngine(.gateway)
+            try await actions.setEngine(.gateway, expectedEnginePort)
             try await verifyCatalog(journal.proxyPort, engine: .gateway)
             _ = try await actions.gatewayCredentials()
         case .localProxy:
             guard let port = journal.localProxyPort else { throw CutoverError.invalidConfig }
-            try await actions.startGateway(try targetGatewaySettings(for: journal))
+            try await actions.startGateway(try targetGatewaySettings(for: journal, confirmedPhase2Gateway: confirmedPhase2Gateway))
             try await stopServices(localServices(journal), journal: &journal, verifyPort: false)
             try await startLocalProxy(port, journal: journal)
         case .finalize:
-            try await actions.startGateway(try targetGatewaySettings(for: journal))
+            try await actions.startGateway(try targetGatewaySettings(for: journal, confirmedPhase2Gateway: confirmedPhase2Gateway))
             try await verifyCatalog(journal.proxyPort, engine: .gateway)
         }
     }
 
-    private func targetGatewaySettings(for journal: CutoverJournal) throws -> EmbeddedGatewaySettings {
+    private func targetGatewaySettings(for journal: CutoverJournal,
+                                       confirmedPhase2Gateway: EmbeddedGatewaySettings? = nil) throws -> EmbeddedGatewaySettings {
         if journal.phase2Baseline != nil {
             let live = try actions.gatewaySettings()
             guard live.engine == .gateway, live.embeddedGatewayEnabled else { throw CutoverError.invalidState }
+            if let confirmedPhase2Gateway, live != confirmedPhase2Gateway {
+                throw CutoverError.configChanged
+            }
             return live
         }
         var gateway = journal.originalGateway
@@ -712,7 +807,7 @@ public actor CutoverOrchestrator {
         }
     }
 
-    private func rollback(_ journal: inout CutoverJournal) async {
+    private func rollback(_ journal: inout CutoverJournal, expectedEnginePort: Int? = nil) async {
         let startedAt = ContinuousClock.now
         journal.status = .rollingBack
         logLifecycle(outcome: .retrying, level: .warning,
@@ -721,7 +816,7 @@ public actor CutoverOrchestrator {
         do {
             try save(journal)
             while let step = journal.pending ?? journal.completed.last {
-                try await undo(step, journal: &journal)
+                try await undo(step, journal: &journal, expectedEnginePort: expectedEnginePort)
                 if journal.pending == nil { journal.completed.removeLast() }
                 journal.pending = nil
                 try save(journal)
@@ -743,14 +838,18 @@ public actor CutoverOrchestrator {
         }
     }
 
-    private func undo(_ step: CutoverStep, journal: inout CutoverJournal) async throws {
+    private func undo(_ step: CutoverStep, journal: inout CutoverJournal,
+                      expectedEnginePort: Int? = nil) async throws {
         switch step {
         case .localProxy:
             try await actions.stopLocalProxy()
             try await restoreServices(localServices(journal), journal: &journal)
         case .engine:
+            if let expectedEnginePort, await actions.configuredProxyPort() != expectedEnginePort {
+                throw CutoverError.configChanged
+            }
             try actions.saveGatewaySettings(journal.originalGateway)
-            try await actions.setEngine(.legacy)
+            try await actions.setEngine(.legacy, expectedEnginePort)
             try await verifyCatalog(journal.proxyPort, engine: .legacy)
         case .gatewayAccounts:
             try await actions.stopGateway()
