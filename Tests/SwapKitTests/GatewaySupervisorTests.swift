@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import NIO
+import NIOHTTP1
 import XCTest
 @testable import SwapKit
 
@@ -17,7 +19,222 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertEqual(migrated.port, 58_433)
         XCTAssertEqual(migrated.pollSeconds, 45)
         XCTAssertEqual(migrated.engine, .legacy)
+        XCTAssertEqual(migrated.routing, GatewayRoutingOptions())
         XCTAssertEqual(migrated.connection.endpoint, "http://127.0.0.1:58433")
+    }
+
+    func testRoutingOptionsDecodePartialClampOutOfRangeAndRoundTripThroughStore() throws {
+        let directory = try temporaryDirectory()
+        let file = directory.appendingPathComponent("settings.json")
+        let store = GatewaySettingsStore(url: file)
+
+        let partial = Data(#"{"embeddedGatewayEnabled":true,"port":59001,"routing":{"strategy":"fill-first","requestRetry":99,"maxRetryInterval":-4}}"#.utf8)
+        let decodedPartial = try JSONDecoder().decode(EmbeddedGatewaySettings.self, from: partial)
+        XCTAssertEqual(decodedPartial.routing.strategy, .fillFirst)
+        XCTAssertFalse(decodedPartial.routing.sessionAffinity)
+        XCTAssertEqual(decodedPartial.routing.sessionAffinityTTL, .oneHour)
+        XCTAssertTrue(decodedPartial.routing.sessionAffinitySubagents)
+        XCTAssertEqual(decodedPartial.routing.sessionAffinityRebindOn, .any)
+        XCTAssertEqual(decodedPartial.routing.requestRetry, 5)
+        XCTAssertEqual(decodedPartial.routing.maxRetryInterval, 0)
+        XCTAssertFalse(decodedPartial.routing.disableCooling)
+
+        let unknownEnum = Data(#"{"strategy":"future-strategy","sessionAffinityTTL":"99h","sessionAffinityRebindOn":"future","requestRetry":-3,"maxRetryInterval":500}"#.utf8)
+        let decodedFallback = try JSONDecoder().decode(GatewayRoutingOptions.self, from: unknownEnum)
+        XCTAssertEqual(decodedFallback.strategy, .roundRobin)
+        XCTAssertEqual(decodedFallback.sessionAffinityTTL, .oneHour)
+        XCTAssertEqual(decodedFallback.sessionAffinityRebindOn, .any)
+        XCTAssertEqual(decodedFallback.requestRetry, 0)
+        XCTAssertEqual(decodedFallback.maxRetryInterval, 120)
+
+        var customRouting = GatewayRoutingOptions(
+            strategy: .weightedRoundRobin,
+            sessionAffinity: true,
+            sessionAffinityTTL: .sixHours,
+            sessionAffinitySubagents: false,
+            sessionAffinityRebindOn: .quota,
+            requestRetry: 4,
+            maxRetryInterval: 75,
+            disableCooling: true
+        )
+        customRouting.requestRetry = 42
+        customRouting.maxRetryInterval = 999
+        var settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 59_111, pollSeconds: 60, engine: .gateway)
+        settings.routing = customRouting
+        try store.save(settings)
+
+        let loaded = try XCTUnwrap(store.load())
+        XCTAssertEqual(loaded.routing.strategy, .weightedRoundRobin)
+        XCTAssertTrue(loaded.routing.sessionAffinity)
+        XCTAssertEqual(loaded.routing.sessionAffinityTTL, .sixHours)
+        XCTAssertFalse(loaded.routing.sessionAffinitySubagents)
+        XCTAssertEqual(loaded.routing.sessionAffinityRebindOn, .quota)
+        XCTAssertEqual(loaded.routing.requestRetry, 5)
+        XCTAssertEqual(loaded.routing.maxRetryInterval, 120)
+        XCTAssertTrue(loaded.routing.disableCooling)
+    }
+
+    func testRoutingChangeRegeneratesYAMLAndRestartsGateway() async throws {
+        let directory = try temporaryDirectory()
+        let keys = TestGatewayKeys()
+        let supervisor = try fixtureSupervisor(directory, keys: keys)
+        addTeardownBlock { await supervisor.stop() }
+        let port = try freePort()
+
+        let initial = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port)
+        await supervisor.configure(initial)
+        try await eventually { await supervisor.runtime.phase == .running }
+        let rawFirstPID = await supervisor.processIdentifier
+        let firstPID = try XCTUnwrap(rawFirstPID)
+        let configURL = directory.appendingPathComponent("config.yaml")
+        let initialYAML = try String(contentsOf: configURL, encoding: .utf8)
+        XCTAssertTrue(initialYAML.contains(#"strategy: "round-robin""#))
+        XCTAssertTrue(initialYAML.contains("session-affinity: false"))
+        XCTAssertTrue(initialYAML.contains(#"session-affinity-ttl: "1h""#))
+        XCTAssertTrue(initialYAML.contains("session-affinity-subagents: true"))
+        XCTAssertTrue(initialYAML.contains(#"session-affinity-rebind-on: "any""#))
+        XCTAssertTrue(initialYAML.contains("request-retry: 3"))
+        XCTAssertTrue(initialYAML.contains("max-retry-interval: 30"))
+        XCTAssertTrue(initialYAML.contains("disable-cooling: false"))
+
+        var updated = initial
+        updated.routing = GatewayRoutingOptions(
+            strategy: .weightedRoundRobin,
+            sessionAffinity: true,
+            sessionAffinityTTL: .twentyFourHours,
+            sessionAffinitySubagents: false,
+            sessionAffinityRebindOn: .never,
+            requestRetry: 5,
+            maxRetryInterval: 90,
+            disableCooling: true
+        )
+        await supervisor.configure(updated)
+        try await eventually {
+            let pid = await supervisor.processIdentifier
+            let phase = await supervisor.runtime.phase
+            return phase == .running && pid != nil && pid != firstPID
+        }
+        XCTAssertEqual(kill(firstPID, 0), -1)
+
+        let updatedYAML = try String(contentsOf: configURL, encoding: .utf8)
+        XCTAssertTrue(updatedYAML.contains(#"strategy: "weighted-round-robin""#))
+        XCTAssertTrue(updatedYAML.contains("session-affinity: true"))
+        XCTAssertTrue(updatedYAML.contains(#"session-affinity-ttl: "24h""#))
+        XCTAssertTrue(updatedYAML.contains("session-affinity-subagents: false"))
+        XCTAssertTrue(updatedYAML.contains(#"session-affinity-rebind-on: "never""#))
+        XCTAssertTrue(updatedYAML.contains("request-retry: 5"))
+        XCTAssertTrue(updatedYAML.contains("max-retry-interval: 90"))
+        XCTAssertTrue(updatedYAML.contains("disable-cooling: true"))
+        // Security invariants remain intact.
+        XCTAssertTrue(updatedYAML.contains(#"host: "127.0.0.1""#))
+        XCTAssertTrue(updatedYAML.contains("allow-remote: false"))
+        XCTAssertTrue(updatedYAML.contains("disable-control-panel: true"))
+        XCTAssertTrue(updatedYAML.contains("disable-auto-update-panel: true"))
+        XCTAssertTrue(updatedYAML.contains("logging-to-file: false"))
+        XCTAssertTrue(updatedYAML.contains("request-log: false"))
+        XCTAssertTrue(updatedYAML.contains("usage-statistics-enabled: false"))
+    }
+
+    func testClientAccessReturnsConfiguredLoopbackURLsAndRedactsKey() async throws {
+        let directory = try temporaryDirectory()
+        let keys = TestGatewayKeys()
+        let supervisor = try fixtureSupervisor(directory, keys: keys)
+        addTeardownBlock { await supervisor.stop() }
+
+        let initialAccess = try await supervisor.clientAccess()
+        XCTAssertEqual(initialAccess.baseURL, "http://127.0.0.1:\(EmbeddedGatewaySettings.defaultPort)")
+        XCTAssertEqual(initialAccess.openAIBaseURL, "http://127.0.0.1:\(EmbeddedGatewaySettings.defaultPort)/v1")
+        XCTAssertEqual(initialAccess.anthropicBaseURL, "http://127.0.0.1:\(EmbeddedGatewaySettings.defaultPort)")
+        XCTAssertEqual(initialAccess.geminiBaseURL, "http://127.0.0.1:\(EmbeddedGatewaySettings.defaultPort)/v1beta")
+        let expectedKey = try await supervisor.embeddedClientAPIKey()
+        XCTAssertEqual(initialAccess.apiKey, expectedKey)
+        XCTAssertFalse(String(describing: initialAccess).contains(expectedKey))
+        XCTAssertFalse(String(reflecting: initialAccess).contains(expectedKey))
+        XCTAssertTrue(String(describing: initialAccess).contains("[redacted]"))
+
+        let customPort = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: customPort))
+        try await eventually { await supervisor.runtime.phase == .running }
+        let runningAccess = try await supervisor.clientAccess()
+        XCTAssertEqual(runningAccess.baseURL, "http://127.0.0.1:\(customPort)")
+        XCTAssertEqual(runningAccess.openAIBaseURL, "http://127.0.0.1:\(customPort)/v1")
+        XCTAssertEqual(runningAccess.anthropicBaseURL, "http://127.0.0.1:\(customPort)")
+        XCTAssertEqual(runningAccess.geminiBaseURL, "http://127.0.0.1:\(customPort)/v1beta")
+        XCTAssertEqual(runningAccess.apiKey, expectedKey)
+
+        await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: false, port: 0))
+        do {
+            _ = try await supervisor.clientAccess()
+            XCTFail("Expected invalidEndpoint for port 0")
+        } catch {
+            XCTAssertEqual(error as? GatewayError, .invalidEndpoint)
+        }
+    }
+
+    func testListModelsFetchesSanitizesDeduplicatesSortsAndBlocksRedirects() async throws {
+        let directory = try temporaryDirectory()
+        let keys = TestGatewayKeys()
+        let supervisor = try fixtureSupervisor(directory, keys: keys)
+        addTeardownBlock { await supervisor.stop() }
+
+        do {
+            _ = try await supervisor.listModels()
+            XCTFail("Expected unavailable when gateway is stopped")
+        } catch {
+            XCTAssertEqual(error as? GatewayError, .unavailable)
+        }
+
+        let clientKey = try await supervisor.embeddedClientAPIKey()
+        let overlongID = String(repeating: "x", count: 161)
+        let responseBody = """
+        {"object":"list","data":[
+          null,
+          {"id":"gpt-5.4","owned_by":"openai"},
+          {"id":"claude-sonnet-5-5","owned_by":"anthropic"},
+          {"id":"gpt-5.4"},
+          {"id":"bare-model"},
+          {"id":"bare-model","owned_by":"custom"},
+          {"id":"leaked-\(clientKey)","owned_by":"openai"},
+          {"id":"clean-model","owned_by":"leaked-\(clientKey)"},
+          {"id":"bad\\ncontrol","owned_by":"openai"},
+          {"id":"bad\\u0000null","owned_by":"openai"},
+          {"id":"\(overlongID)","owned_by":"openai"},
+          {"id":"bad owner newline","owned_by":"openai"},
+          {"id":"gemini-2.5-pro","owned_by":"google"}
+        ]}
+        """
+
+        try await withModelsStub(expectedAuth: "Bearer \(clientKey)", status: .ok, body: responseBody) { port, observedAuth in
+            await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port))
+            try await self.eventually { await supervisor.runtime.phase == .running }
+            let models = try await supervisor.listModels()
+            XCTAssertEqual(observedAuth.headers(), ["Bearer \(clientKey)"])
+            XCTAssertEqual(models, [
+                GatewayModelDescriptor(id: "clean-model", ownedBy: nil),
+                GatewayModelDescriptor(id: "claude-sonnet-5-5", ownedBy: "anthropic"),
+                GatewayModelDescriptor(id: "bare-model", ownedBy: "custom"),
+                GatewayModelDescriptor(id: "gemini-2.5-pro", ownedBy: "google"),
+                GatewayModelDescriptor(id: "gpt-5.4", ownedBy: "openai"),
+            ])
+            XCTAssertFalse(String(reflecting: models).contains(clientKey))
+        }
+
+        try await withModelsStub(expectedAuth: nil, status: .ok, body: #"{"data":[{"id":"should-not-follow"}]}"#) { destPort, destAuth in
+            try await self.withModelsStub(
+                expectedAuth: nil,
+                status: .temporaryRedirect,
+                body: "",
+                location: "http://127.0.0.1:\(destPort)/v1/models"
+            ) { redirectPort, _ in
+                do {
+                    _ = try await GatewaySupervisor.fetchModels(port: redirectPort, clientKey: clientKey)
+                    XCTFail("Redirect must not be followed")
+                } catch {
+                    XCTAssertEqual(error as? GatewayError, .unavailable)
+                }
+                XCTAssertTrue(destAuth.headers().isEmpty)
+            }
+        }
     }
 
     func testGeneratedConfigUsesPrivatePathsAndSeparateClientKeyAndManagementHash() async throws {
@@ -658,7 +875,21 @@ final class GatewaySupervisorTests: XCTestCase {
                                            diagnosticsLog: DiagnosticsLog(url: directory.appendingPathComponent("diagnostics.jsonl")))
         addTeardownBlock { await supervisor.stop() }
         let port = try freePort()
-        let settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port, engine: .gateway)
+        let settings = EmbeddedGatewaySettings(
+            embeddedGatewayEnabled: true,
+            port: port,
+            engine: .gateway,
+            routing: GatewayRoutingOptions(
+                strategy: .weightedRoundRobin,
+                sessionAffinity: true,
+                sessionAffinityTTL: .twoHours,
+                sessionAffinitySubagents: false,
+                sessionAffinityRebindOn: .quota,
+                requestRetry: 4,
+                maxRetryInterval: 45,
+                disableCooling: true
+            )
+        )
         let syntheticCatalog = Data(#"{"models":[{"slug":"synthetic-gateway-model"}]}"#.utf8)
         try await supervisor.writeModelCatalog(syntheticCatalog)
         await supervisor.configure(settings)
@@ -714,6 +945,11 @@ final class GatewaySupervisorTests: XCTestCase {
         inferenceRequest.setValue("Bearer \(clientKey)", forHTTPHeaderField: "Authorization")
         let (_, allowedInference) = try await session.data(for: inferenceRequest)
         XCTAssertEqual((allowedInference as? HTTPURLResponse)?.statusCode, 200)
+        let listedModels = try await supervisor.listModels()
+        XCTAssertTrue(listedModels.allSatisfy { !$0.id.isEmpty && !$0.id.contains(clientKey) })
+        let clientAccess = try await supervisor.clientAccess()
+        XCTAssertEqual(clientAccess.openAIBaseURL, "http://127.0.0.1:\(port)/v1")
+        XCTAssertEqual(clientAccess.apiKey, clientKey)
 
         let catalogURL = settings.connection.endpoint + "/backend-api/codex/models"
         let body = try runCurl(directory: directory, arguments: ["--fail", catalogURL])
@@ -866,10 +1102,19 @@ final class GatewaySupervisorTests: XCTestCase {
         let enabled = await supervisor.runtime.connection.accounts.first?.disabled
         XCTAssertEqual(enabled, false)
         try await management.setPriority(7, for: account)
+        try await management.setWeight(5, for: account)
         let savedCredential = try XCTUnwrap(
             JSONSerialization.jsonObject(with: Data(contentsOf: authFile)) as? [String: Any]
         )
         XCTAssertEqual(savedCredential["priority"] as? Int, 7)
+        XCTAssertEqual(savedCredential["weight"] as? Int, 5)
+        await supervisor.refreshAccounts()
+        let refreshedAccounts = await supervisor.runtime.connection.accounts
+        let updatedAccount = try XCTUnwrap(refreshedAccounts.first)
+        XCTAssertEqual(updatedAccount.priority, 7)
+        XCTAssertEqual(updatedAccount.weight, 5)
+        XCTAssertEqual(updatedAccount.status, "active")
+        _ = try await supervisor.listModels()
         try await management.remove(account)
         await supervisor.refreshAccounts()
         let remaining = await supervisor.runtime.connection.accounts
@@ -975,6 +1220,36 @@ final class GatewaySupervisorTests: XCTestCase {
         }
     }
 
+    private func withModelsStub(
+        expectedAuth: String?,
+        status: HTTPResponseStatus,
+        body: String,
+        location: String? = nil,
+        run: (Int, ModelsStubRecorder) async throws -> Void
+    ) async throws {
+        let recorder = ModelsStubRecorder()
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let listener = try await ServerBootstrap(group: group)
+            .childChannelInitializer { child in
+                child.pipeline.configureHTTPServerPipeline().flatMap {
+                    child.pipeline.addHandler(ModelsStubHandler(
+                        expectedAuth: expectedAuth, status: status, body: body, location: location, recorder: recorder
+                    ))
+                }
+            }
+            .bind(host: "127.0.0.1", port: 0).get()
+        do {
+            let port = try XCTUnwrap(listener.localAddress?.port)
+            try await run(port, recorder)
+        } catch {
+            try? await listener.close()
+            try? await group.shutdownGracefully()
+            throw error
+        }
+        try await listener.close()
+        try await group.shutdownGracefully()
+    }
+
     private enum TestError: Error {
         case timedOut
         case unexpectedCurlExit(Int32)
@@ -1074,5 +1349,72 @@ private actor TestMonitorProbeCounter {
     func next() -> Int {
         count += 1
         return count
+    }
+}
+
+private final class ModelsStubRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var authHeaders: [String] = []
+
+    func record(_ auth: String?) {
+        guard let auth else { return }
+        lock.withLock { authHeaders.append(auth) }
+    }
+
+    func headers() -> [String] { lock.withLock { authHeaders } }
+}
+
+private final class ModelsStubHandler: ChannelInboundHandler, RemovableChannelHandler, @unchecked Sendable {
+    typealias InboundIn = HTTPServerRequestPart
+    typealias OutboundOut = HTTPServerResponsePart
+
+    private let expectedAuth: String?
+    private let status: HTTPResponseStatus
+    private let body: String
+    private let location: String?
+    private let recorder: ModelsStubRecorder
+    private var request: HTTPRequestHead?
+
+    init(expectedAuth: String?, status: HTTPResponseStatus, body: String, location: String?, recorder: ModelsStubRecorder) {
+        self.expectedAuth = expectedAuth
+        self.status = status
+        self.body = body
+        self.location = location
+        self.recorder = recorder
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        switch unwrapInboundIn(data) {
+        case .head(let head):
+            request = head
+        case .body:
+            break
+        case .end:
+            guard let request else { return }
+            self.request = nil
+            let auth = request.headers.first(name: "Authorization")
+            recorder.record(auth)
+            let responseStatus: HTTPResponseStatus
+            let responseBody: String
+            if request.method != .GET || request.uri != "/v1/models" {
+                responseStatus = .notFound
+                responseBody = ""
+            } else if let expectedAuth, auth != expectedAuth {
+                responseStatus = .unauthorized
+                responseBody = ""
+            } else {
+                responseStatus = status
+                responseBody = body
+            }
+            var headers = HTTPHeaders([
+                ("Content-Type", "application/json"),
+                ("Content-Length", String(responseBody.utf8.count)),
+                ("Connection", "close"),
+            ])
+            if let location { headers.add(name: "Location", value: location) }
+            context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: responseStatus, headers: headers))), promise: nil)
+            context.write(wrapOutboundOut(.body(.byteBuffer(ByteBuffer(string: responseBody)))), promise: nil)
+            context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+        }
     }
 }

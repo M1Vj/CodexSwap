@@ -156,6 +156,15 @@ public struct GatewayAccountManagement: Sendable {
         }
     }
 
+    public func setWeight(_ weight: Int, for account: GatewayAccount) async throws {
+        guard (1...1_000_000).contains(weight) else { throw GatewayError.invalidResponse }
+        struct Body: Encodable { let name: String; let weight: Int }
+        let data = try JSONEncoder().encode(Body(name: name(for: account), weight: weight))
+        guard try decode(Status.self, from: await request("PATCH", "credentials/fields", [], data)).status == "ok" else {
+            throw GatewayError.invalidResponse
+        }
+    }
+
     public func remove(_ account: GatewayAccount) async throws {
         let query = [URLQueryItem(name: "name", value: try name(for: account))]
         let data = try await request("DELETE", "credentials", query, nil)

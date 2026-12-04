@@ -260,6 +260,76 @@ final class GatewayAccountImporterTests: XCTestCase {
         XCTAssertTrue(plan.cutoverEntries.isEmpty)
     }
 
+    func testGivenLegacyGeminiFileWhenPlanningThenSkipsWithUnsupportedGatewayProviderWhileAllowingSupportedAndPluginProviders() throws {
+        let directory = try fixtureDirectory()
+        let source = directory.appendingPathComponent("external")
+        let gateway = directory.appendingPathComponent("Gateway")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+
+        try put(
+            Data(#"{"type":"gemini","email":"legacy@example.test","access_token":"\#(secret)","refresh_token":"fixture-refresh"}"#.utf8),
+            "01-legacy-gemini.json",
+            in: source
+        )
+        try put(
+            Data(#"{"type":"GEMINI","email":"\#(secret)","access_token":"\#(secret)"}"#.utf8),
+            "02-legacy-gemini-redacted.json",
+            in: source
+        )
+        try put(
+            Data(#"{"type":"gemini-cli","email":"cli@example.test","access_token":"fixture-token"}"#.utf8),
+            "03-gemini-cli.json",
+            in: source
+        )
+        try put(
+            Data(#"{"type":"vertex","email":"vertex@example.test","private_key":"fixture-key"}"#.utf8),
+            "04-vertex.json",
+            in: source
+        )
+        try put(
+            Data(#"{"type":"antigravity","email":"anti@example.test","access_token":"fixture-token"}"#.utf8),
+            "05-antigravity.json",
+            in: source
+        )
+        try put(credential("codex@example.test"), "06-codex.json", in: source)
+
+        let defaultImporter = GatewayAccountImporter(gatewayDataDirectory: gateway)
+        let defaultPlan = try defaultImporter.plan(.external(source))
+        XCTAssertEqual(
+            defaultPlan.report.accounts.map(\.disposition),
+            [.skipped, .skipped, .ready, .ready, .ready, .ready]
+        )
+        XCTAssertEqual(defaultPlan.report.accounts[0].provider, "gemini")
+        XCTAssertEqual(defaultPlan.report.accounts[0].email, "legacy@example.test")
+        XCTAssertEqual(defaultPlan.report.accounts[0].reason, "unsupportedGatewayProvider")
+        XCTAssertEqual(defaultPlan.report.accounts[1].provider, "gemini")
+        XCTAssertNil(defaultPlan.report.accounts[1].email)
+        XCTAssertEqual(defaultPlan.report.accounts[1].reason, "unsupportedGatewayProvider")
+        XCTAssertEqual(
+            defaultPlan.report.accounts.dropFirst(2).map(\.provider),
+            ["gemini-cli", "vertex", "antigravity", "codex"]
+        )
+        XCTAssertEqual(
+            defaultPlan.cutoverEntries.map(\.name),
+            ["03-gemini-cli.json", "04-vertex.json", "05-antigravity.json", "06-codex.json"]
+        )
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(defaultPlan.report), as: UTF8.self).contains(secret))
+
+        let pluginImporter = GatewayAccountImporter(
+            gatewayDataDirectory: gateway,
+            pluginProviders: [GatewayOAuthProvider(id: "gemini", name: "Gemini")]
+        )
+        let pluginPlan = try pluginImporter.plan(.external(source))
+        XCTAssertEqual(
+            pluginPlan.report.accounts.map(\.disposition),
+            [.ready, .ready, .ready, .ready, .ready, .ready]
+        )
+        XCTAssertEqual(pluginPlan.report.accounts[0].provider, "gemini")
+        XCTAssertEqual(pluginPlan.report.accounts[0].email, "legacy@example.test")
+        XCTAssertNil(pluginPlan.report.accounts[0].reason)
+        XCTAssertEqual(pluginPlan.cutoverEntries.count, 6)
+    }
+
     private func externalFixture() throws -> (source: URL, gateway: URL, importer: GatewayAccountImporter) {
         let directory = try fixtureDirectory()
         let source = directory.appendingPathComponent("external")

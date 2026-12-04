@@ -134,7 +134,7 @@ public struct GatewayAccountImporter: Sendable {
         self.accountStoreFile = accountStoreFile
         self.gatewayDataDirectory = gatewayDataDirectory.standardizedFileURL
         knownProviders = Set((GatewayOAuthProvider.builtIn + pluginProviders).map { $0.id.lowercased() })
-            .union(["gemini", "gemini-cli", "vertex", "anthropic"])
+            .union(["gemini-cli", "vertex", "anthropic"])
     }
 
     public func plan(_ source: Source) throws -> Plan {
@@ -356,7 +356,14 @@ public struct GatewayAccountImporter: Sendable {
         guard let record = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
               let type = record["type"] as? String else { return .init(reason: "malformedCredential") }
         let provider = type.lowercased()
-        guard knownProviders.contains(provider) else { return .init(reason: "unknownProvider") }
+        guard knownProviders.contains(provider) else {
+            if provider == "gemini" {
+                let secrets = Self.secretValues(in: record)
+                let email = Self.email(record["email"] as? String ?? "", excluding: secrets)
+                return .init(provider: provider, email: email, reason: "unsupportedGatewayProvider")
+            }
+            return .init(reason: "unknownProvider")
+        }
         let secrets = Self.secretValues(in: record)
         let email = Self.email(record["email"] as? String ?? "", excluding: secrets)
         guard !secrets.isEmpty,
