@@ -100,6 +100,7 @@ public actor GatewaySupervisor {
     private var configuredSettings: EmbeddedGatewaySettings?
     private var probeGeneration: UInt64 = 0
     private var publishedProbeGeneration: UInt64 = 0
+    private var manualUnreachableNeedsConfirmation = false
 
     static let unhealthyConfirmationDelay: Duration = .seconds(2)
 
@@ -241,7 +242,11 @@ public actor GatewaySupervisor {
         let probeGen = nextProbeGeneration()
         let snapshot = await probe(client)
         guard managedInstance?.0.secret == instance.secret, process?.isRunning == true else { return }
-        publishProbeSnapshot(snapshot, generation: probeGen)
+        let wasUnreachable = runtime.connection.status == .unreachable
+        if publishProbeSnapshot(snapshot, generation: probeGen),
+           snapshot.status == .unreachable, !wasUnreachable {
+            manualUnreachableNeedsConfirmation = true
+        }
     }
 
     private func nextProbeGeneration() -> UInt64 {
@@ -252,12 +257,16 @@ public actor GatewaySupervisor {
     private func invalidateProbeGeneration() {
         probeGeneration += 1
         publishedProbeGeneration = probeGeneration
+        manualUnreachableNeedsConfirmation = false
     }
 
     @discardableResult
     private func publishProbeSnapshot(_ snapshot: GatewaySnapshot, generation probeGen: UInt64) -> Bool {
         guard probeGen >= publishedProbeGeneration else { return false }
         publishedProbeGeneration = probeGen
+        if snapshot.status != .unreachable {
+            manualUnreachableNeedsConfirmation = false
+        }
         publish(GatewayRuntime(.running, connection: snapshot, lastError: connectionError(snapshot)))
         return true
     }
@@ -458,6 +467,12 @@ public actor GatewaySupervisor {
             max(Duration.milliseconds(1), min($0, Duration.milliseconds(150)))
         } ?? .milliseconds(150)
         while child.isRunning && !Task.isCancelled {
+            if identified && manualUnreachableNeedsConfirmation {
+                // Manual probes may close routing before the healthy poll deadline.
+                // Coalesce that transition into one immediate monitor confirmation.
+                manualUnreachableNeedsConfirmation = false
+                nextProbe = .now
+            }
             if .now >= nextProbe {
                 let probeGen = nextProbeGeneration()
                 let snapshot = await probe(client)
