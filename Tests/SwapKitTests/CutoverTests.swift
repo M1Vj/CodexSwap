@@ -1264,6 +1264,26 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try Data(contentsOf: fixture.journalURL), before)
     }
 
+    func testGivenScopedCutoverWhenPortChangesAtListenerFenceThenNoImplicitRestartOccurs() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let directory = fixture.journalURL.deletingLastPathComponent()
+        let preview = await fixture.makeOrchestrator().planApplyConfirmation()
+        let confirmation = try XCTUnwrap(preview.confirmation)
+        fixture.runtime.setOnSetEngine { [weak runtime = fixture.runtime] engine in
+            if engine == .gateway { runtime?.setProxyPort(49_252) }
+        }
+
+        let rejected = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: false, expectedApplyConfirmation: confirmation
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertFalse(fixture.runtime.events.contains("engine:gateway"))
+        XCTAssertFalse(fixture.runtime.events.contains("engine:legacy"))
+        let recoverable = try XCTUnwrap(CutoverJournal.read(in: directory))
+        XCTAssertEqual(recoverable.status, .applying)
+        XCTAssertEqual(recoverable.pending, .engine)
+    }
+
     func testGivenLocalProxyAdoptionConfirmationWhenEmbeddedGatewayPortChangesThenApplyRequiresFreshPlan() async throws {
         let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
         let directory = fixture.journalURL.deletingLastPathComponent()
@@ -1699,11 +1719,11 @@ private final class StubRuntime: CutoverServiceControlling, @unchecked Sendable 
             if !names.isEmpty { self.lock.withLock { self.state.importedCredentialsChecked = true } }
             return self.failing == .gatewayAccounts ? [] : names
         }, setEngine: { engine, expectedPort in
+            let hook = self.lock.withLock { self.state.onSetEngine }
+            try await hook?(engine)
             if let expectedPort, self.lock.withLock({ self.state.proxyPort }) != expectedPort {
                 throw CutoverError.configChanged
             }
-            let hook = self.lock.withLock { self.state.onSetEngine }
-            try await hook?(engine)
             self.record("engine:\(engine.rawValue)")
         }, catalogHealthy: { port, engine in
             self.lock.withLock { self.state.verifiedCatalogPorts.append(port) }

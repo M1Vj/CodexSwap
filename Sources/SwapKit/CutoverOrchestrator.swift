@@ -386,6 +386,12 @@ public actor CutoverOrchestrator {
                     journal = finalized
                 } catch {
                     let cutoverError = CutoverError.classify(error)
+                    // If the listener destination changed during this step, preserve
+                    // its durable pending marker for explicitly authorized recovery.
+                    // Implicit rollback must not restart at an unconfirmed destination.
+                    if let expectedEnginePort, await actions.configuredProxyPort() != expectedEnginePort {
+                        throw CutoverError.configChanged
+                    }
                     journal.failureStep = step
                     journal.failureCode = cutoverError.rawValue
                     logLifecycle(outcome: .failed, level: .error, code: cutoverError.diagnosticCode,
@@ -395,7 +401,7 @@ public actor CutoverOrchestrator {
                     if let baseline = journal.phase2Baseline {
                         return await rollbackPhase2(&journal, baseline: baseline, operation: operation, startedAt: startedAt)
                     }
-                    await rollback(&journal)
+                    await rollback(&journal, expectedEnginePort: expectedEnginePort)
                     break
                 }
             }
@@ -801,7 +807,7 @@ public actor CutoverOrchestrator {
         }
     }
 
-    private func rollback(_ journal: inout CutoverJournal) async {
+    private func rollback(_ journal: inout CutoverJournal, expectedEnginePort: Int? = nil) async {
         let startedAt = ContinuousClock.now
         journal.status = .rollingBack
         logLifecycle(outcome: .retrying, level: .warning,
@@ -810,7 +816,7 @@ public actor CutoverOrchestrator {
         do {
             try save(journal)
             while let step = journal.pending ?? journal.completed.last {
-                try await undo(step, journal: &journal)
+                try await undo(step, journal: &journal, expectedEnginePort: expectedEnginePort)
                 if journal.pending == nil { journal.completed.removeLast() }
                 journal.pending = nil
                 try save(journal)
@@ -832,14 +838,18 @@ public actor CutoverOrchestrator {
         }
     }
 
-    private func undo(_ step: CutoverStep, journal: inout CutoverJournal) async throws {
+    private func undo(_ step: CutoverStep, journal: inout CutoverJournal,
+                      expectedEnginePort: Int? = nil) async throws {
         switch step {
         case .localProxy:
             try await actions.stopLocalProxy()
             try await restoreServices(localServices(journal), journal: &journal)
         case .engine:
+            if let expectedEnginePort, await actions.configuredProxyPort() != expectedEnginePort {
+                throw CutoverError.configChanged
+            }
             try actions.saveGatewaySettings(journal.originalGateway)
-            try await actions.setEngine(.legacy, nil)
+            try await actions.setEngine(.legacy, expectedEnginePort)
             try await verifyCatalog(journal.proxyPort, engine: .legacy)
         case .gatewayAccounts:
             try await actions.stopGateway()
