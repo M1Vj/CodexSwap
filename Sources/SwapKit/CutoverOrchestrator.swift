@@ -179,9 +179,10 @@ public actor CutoverOrchestrator {
         let startGateway: @Sendable (EmbeddedGatewaySettings) async throws -> Void
         let stopGateway: @Sendable () async throws -> Void
         let gatewayCredentials: @Sendable () async throws -> Set<String>
-        let setEngine: @Sendable (CodexRoutingEngine) async throws -> Void
+        let setEngine: @Sendable (CodexRoutingEngine, Int?) async throws -> Void
         let catalogHealthy: @Sendable (Int, CodexRoutingEngine) async -> Bool
         let proxyPort: @Sendable () async throws -> Int
+        let configuredProxyPort: @Sendable () async -> Int
         let localProxyPort: Int?
         let validateLocalProxy: @Sendable (URL?) throws -> Void
         let startLocalProxy: @Sendable (Int, URL?) async throws -> Void
@@ -198,9 +199,10 @@ public actor CutoverOrchestrator {
             startGateway: @escaping @Sendable (EmbeddedGatewaySettings) async throws -> Void,
             stopGateway: @escaping @Sendable () async throws -> Void,
             gatewayCredentials: @escaping @Sendable () async throws -> Set<String>,
-            setEngine: @escaping @Sendable (CodexRoutingEngine) async throws -> Void,
+            setEngine: @escaping @Sendable (CodexRoutingEngine, Int?) async throws -> Void,
             catalogHealthy: @escaping @Sendable (Int, CodexRoutingEngine) async -> Bool,
             proxyPort: @escaping @Sendable () async throws -> Int,
+            configuredProxyPort: @escaping @Sendable () async -> Int,
             localProxyPort: Int?,
             validateLocalProxy: @escaping @Sendable (URL?) throws -> Void,
             startLocalProxy: @escaping @Sendable (Int, URL?) async throws -> Void,
@@ -219,6 +221,7 @@ public actor CutoverOrchestrator {
             self.setEngine = setEngine
             self.catalogHealthy = catalogHealthy
             self.proxyPort = proxyPort
+            self.configuredProxyPort = configuredProxyPort
             self.localProxyPort = localProxyPort
             self.validateLocalProxy = validateLocalProxy
             self.startLocalProxy = startLocalProxy
@@ -330,6 +333,10 @@ public actor CutoverOrchestrator {
                     guard try CutoverConfiguration.load(configurationURL) == journal.configuration else {
                         throw CutoverError.configChanged
                     }
+                    if expectedApplyConfirmation != nil,
+                       await actions.configuredProxyPort() != journal.proxyPort {
+                        throw CutoverError.configChanged
+                    }
                 }
             case .rollingBack, .rollbackFailed:
                 throw CutoverError.invalidState
@@ -355,12 +362,14 @@ public actor CutoverOrchestrator {
                 try save(journal)
             }
             logLifecycle(outcome: .started, correlationID: journal.id, count: journal.steps.count)
+            let expectedEnginePort = expectedApplyConfirmation != nil ? journal.proxyPort : nil
             for step in journal.steps.dropFirst(journal.completed.count) {
                 do {
                     journal.pending = step
                     try save(journal)
                     try await apply(step, journal: &journal,
-                                    confirmedPhase2Gateway: expectedApplyConfirmation?.phase2Gateway)
+                                    confirmedPhase2Gateway: expectedApplyConfirmation?.phase2Gateway,
+                                    expectedEnginePort: expectedEnginePort)
                     var finalized = journal
                     finalized.completed.append(step)
                     finalized.pending = nil
@@ -665,7 +674,8 @@ public actor CutoverOrchestrator {
     }
 
     private func apply(_ step: CutoverStep, journal: inout CutoverJournal,
-                       confirmedPhase2Gateway: EmbeddedGatewaySettings?) async throws {
+                       confirmedPhase2Gateway: EmbeddedGatewaySettings?,
+                       expectedEnginePort: Int?) async throws {
         var gateway = journal.originalGateway
         gateway.embeddedGatewayEnabled = true
         switch step {
@@ -697,10 +707,13 @@ public actor CutoverOrchestrator {
         case .retireExternalGateway:
             try await verifyStopped(externalServices(journal), journal: journal)
         case .engine:
+            if let expectedEnginePort, await actions.configuredProxyPort() != expectedEnginePort {
+                throw CutoverError.configChanged
+            }
             gateway.engine = .gateway
             try await actions.startGateway(gateway)
             try actions.saveGatewaySettings(gateway)
-            try await actions.setEngine(.gateway)
+            try await actions.setEngine(.gateway, expectedEnginePort)
             try await verifyCatalog(journal.proxyPort, engine: .gateway)
             _ = try await actions.gatewayCredentials()
         case .localProxy:
@@ -824,7 +837,7 @@ public actor CutoverOrchestrator {
             try await restoreServices(localServices(journal), journal: &journal)
         case .engine:
             try actions.saveGatewaySettings(journal.originalGateway)
-            try await actions.setEngine(.legacy)
+            try await actions.setEngine(.legacy, nil)
             try await verifyCatalog(journal.proxyPort, engine: .legacy)
         case .gatewayAccounts:
             try await actions.stopGateway()

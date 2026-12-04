@@ -1220,6 +1220,32 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try CutoverJournal.read(in: journalDir)?.proxyPort, 49_252)
     }
 
+    func testGivenInterruptedFullCutoverConfirmationWhenListenerPortChangesThenResumeRefusesBeforeEffects() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let directory = fixture.journalURL.deletingLastPathComponent()
+        let established = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(established.status, .applied)
+        var interrupted = try XCTUnwrap(CutoverJournal.read(in: directory))
+        interrupted.status = .applying
+        interrupted.completed = [.preflight, .gatewayAccounts, .retireExternalGateway]
+        interrupted.pending = .engine
+        try CutoverFiles.write(interrupted, to: fixture.journalURL)
+
+        let preview = await fixture.makeOrchestrator().planApplyConfirmation()
+        XCTAssertEqual(preview.plan.status, .applying)
+        let confirmation = try XCTUnwrap(preview.confirmation)
+        let before = try Data(contentsOf: fixture.journalURL)
+        fixture.runtime.setProxyPort(49_252)
+        fixture.runtime.clearEvents()
+
+        let rejected = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: false, expectedApplyConfirmation: confirmation
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(try Data(contentsOf: fixture.journalURL), before)
+    }
+
     func testGivenLocalProxyAdoptionConfirmationWhenEmbeddedGatewayPortChangesThenApplyRequiresFreshPlan() async throws {
         let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
         let directory = fixture.journalURL.deletingLastPathComponent()
@@ -1654,14 +1680,19 @@ private final class StubRuntime: CutoverServiceControlling, @unchecked Sendable 
             let names = self.importedNames
             if !names.isEmpty { self.lock.withLock { self.state.importedCredentialsChecked = true } }
             return self.failing == .gatewayAccounts ? [] : names
-        }, setEngine: { engine in
+        }, setEngine: { engine, expectedPort in
+            if let expectedPort, self.lock.withLock({ self.state.proxyPort }) != expectedPort {
+                throw CutoverError.configChanged
+            }
             let hook = self.lock.withLock { self.state.onSetEngine }
             try await hook?(engine)
             self.record("engine:\(engine.rawValue)")
         }, catalogHealthy: { port, engine in
             self.lock.withLock { self.state.verifiedCatalogPorts.append(port) }
             return engine == .legacy || self.failing != .engine
-        }, proxyPort: { self.lock.withLock { self.state.proxyPort } }, localProxyPort: configuredLocalPort, validateLocalProxy: { _ in }, startLocalProxy: { _, _ in
+        }, proxyPort: { self.lock.withLock { self.state.proxyPort } },
+           configuredProxyPort: { self.lock.withLock { self.state.proxyPort } },
+           localProxyPort: configuredLocalPort, validateLocalProxy: { _ in }, startLocalProxy: { _, _ in
             try self.lock.withLock {
                 guard !self.state.localProxyShutDownForTermination else { throw CutoverError.unavailable }
                 self.state.events.append("local:start")
