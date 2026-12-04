@@ -45,6 +45,10 @@ final class GatewayRelayCancellation: @unchecked Sendable {
     private var closed = false
     private var active: Task<Void, Error>?
 
+    var isClosed: Bool {
+        lock.withLock { closed }
+    }
+
     func close() {
         lock.withLock {
             closed = true
@@ -72,7 +76,220 @@ final class GatewayRelayCancellation: @unchecked Sendable {
     }
 }
 
+enum GatewayRelayWriteResult: Equatable, Sendable {
+    case completed
+    case completedBeforeClientDisconnect
+}
+
+struct GatewaySSECompletionTracker: Sendable {
+    static let maxEventLineBytes = 128
+    static let maxDataLineBytes = 65_536
+
+    private static let maxDoneCheckBytes = 64
+    private static let eventPrefix: [UInt8] = Array("event:".utf8)
+    private static let dataPrefix: [UInt8] = Array("data:".utf8)
+    private static let doneMarker: [UInt8] = Array("[DONE]".utf8)
+
+    private enum LineMode {
+        case prefix
+        case event
+        case data(captureLimit: Int)
+        case ignore
+    }
+
+    private(set) var hasCompletedEvent = false
+
+    private var lineMode: LineMode = .prefix
+    private var lineBuffer: [UInt8] = []
+    private var lineOverflowed = false
+
+    private var currentEventName: String?
+    private var hasDataLine = false
+    private var sawDoneMarker = false
+    private var sawCompletedJSON = false
+
+    mutating func feed(_ buffer: ByteBuffer) {
+        guard !hasCompletedEvent else { return }
+        let view = buffer.readableBytesView
+        var index = view.startIndex
+        while index < view.endIndex {
+            if case .ignore = lineMode {
+                guard let newlineIndex = view[index...].firstIndex(of: 0x0A) else {
+                    return
+                }
+                finishLine()
+                if hasCompletedEvent { return }
+                index = view.index(after: newlineIndex)
+                continue
+            }
+            let byte = view[index]
+            index = view.index(after: index)
+            if byte == 0x0A {
+                finishLine()
+                if hasCompletedEvent { return }
+            } else {
+                consumeNonNewlineByte(byte)
+            }
+        }
+    }
+
+    private mutating func consumeNonNewlineByte(_ byte: UInt8) {
+        switch lineMode {
+        case .prefix:
+            lineBuffer.append(byte)
+            if lineBuffer.count == Self.dataPrefix.count, lineBuffer == Self.dataPrefix {
+                hasDataLine = true
+                let limit = currentEventName == nil
+                    ? (Self.maxDataLineBytes - Self.dataPrefix.count)
+                    : Self.maxDoneCheckBytes
+                lineMode = .data(captureLimit: limit)
+                lineBuffer.removeAll(keepingCapacity: true)
+            } else if lineBuffer.count == Self.eventPrefix.count {
+                if lineBuffer == Self.eventPrefix {
+                    lineMode = .event
+                    lineBuffer.removeAll(keepingCapacity: true)
+                } else {
+                    lineMode = .ignore
+                    lineBuffer.removeAll(keepingCapacity: false)
+                }
+            }
+
+        case .event:
+            let limit = Self.maxEventLineBytes - Self.eventPrefix.count
+            // Reserve 1 extra byte for a possible trailing '\r' before '\n'.
+            if lineBuffer.count < limit + 1 {
+                lineBuffer.append(byte)
+            } else {
+                lineOverflowed = true
+                currentEventName = nil
+                lineMode = .ignore
+                lineBuffer.removeAll(keepingCapacity: false)
+            }
+
+        case .data(let captureLimit):
+            // Reserve 1 extra byte for a possible trailing '\r' before '\n'.
+            if lineBuffer.count < captureLimit + 1 {
+                lineBuffer.append(byte)
+            } else {
+                lineOverflowed = true
+                lineMode = .ignore
+                lineBuffer.removeAll(keepingCapacity: false)
+            }
+
+        case .ignore:
+            break
+        }
+    }
+
+    private mutating func finishLine() {
+        defer {
+            lineMode = .prefix
+            lineBuffer.removeAll(keepingCapacity: false)
+            lineOverflowed = false
+        }
+
+        switch lineMode {
+        case .prefix:
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            if lineBuffer.isEmpty {
+                finishEventBlock()
+            }
+
+        case .event:
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            let limit = Self.maxEventLineBytes - Self.eventPrefix.count
+            guard !lineOverflowed, lineBuffer.count <= limit else {
+                currentEventName = nil
+                return
+            }
+            var slice = lineBuffer[...]
+            // WHATWG SSE strips a single optional leading U+0020 space after the colon.
+            if slice.first == 0x20 {
+                slice = slice.dropFirst()
+            }
+            var name = String(decoding: slice, as: UTF8.self)
+            while let last = name.unicodeScalars.last, CharacterSet.whitespaces.contains(last) {
+                name.unicodeScalars.removeLast()
+            }
+            currentEventName = name.isEmpty ? nil : name
+
+        case .data(let captureLimit):
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            guard !lineOverflowed, lineBuffer.count <= captureLimit else { return }
+            let trimmed = trimASCIIWhitespace(lineBuffer[...])
+            if trimmed.elementsEqual(Self.doneMarker) {
+                sawDoneMarker = true
+            } else if currentEventName == nil, trimmed.first == 0x7B, trimmed.last == 0x7D {
+                if let object = try? JSONSerialization.jsonObject(with: Data(trimmed)) as? [String: Any],
+                   let type = object["type"] as? String,
+                   Self.isTerminalResponseType(type) {
+                    sawCompletedJSON = true
+                }
+            }
+
+        case .ignore:
+            break
+        }
+    }
+
+    private mutating func finishEventBlock() {
+        defer {
+            currentEventName = nil
+            hasDataLine = false
+            sawDoneMarker = false
+            sawCompletedJSON = false
+        }
+        guard currentEventName != "response.failed", currentEventName != "error" else {
+            return
+        }
+        let isDefaultEvent = currentEventName == nil || currentEventName == "message"
+        let completedNamedEvent = currentEventName.map(Self.isTerminalResponseType) == true
+            && hasDataLine
+        if completedNamedEvent || (isDefaultEvent && sawDoneMarker) || (currentEventName == nil && sawCompletedJSON) {
+            hasCompletedEvent = true
+        }
+    }
+
+    private static func isTerminalResponseType(_ name: String) -> Bool {
+        name == "response.completed" || name == "response.incomplete" || name == "response.done"
+    }
+
+    private func trimASCIIWhitespace(_ slice: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
+        var result = slice
+        while let first = result.first, first == 0x20 || first == 0x09 {
+            result = result.dropFirst()
+        }
+        while let last = result.last, last == 0x20 || last == 0x09 {
+            result = result.dropLast()
+        }
+        return result
+    }
+}
+
 enum GatewayProxyRelay {
+    static func isEventStream(_ headers: HTTPHeaders) -> Bool {
+        guard let contentType = headers.first(name: "Content-Type") else { return false }
+        let mediaType = contentType.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return mediaType == "text/event-stream"
+    }
+
+    static func isUncompressed(_ headers: HTTPHeaders) -> Bool {
+        let rawValues = headers["Content-Encoding"]
+        guard !rawValues.isEmpty else { return true }
+        guard rawValues.count == 1 else { return false }
+        let encodings = rawValues[0]
+            .split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return encodings.count == 1 && encodings[0] == "identity"
+    }
+
     static func request(head: HTTPRequestHead, body: Data, target: GatewayProxyTarget) -> HTTPClientRequest {
         let host = "127.0.0.1:\(target.port)"
         var request = HTTPClientRequest(url: "http://\(host)\(head.uri)")
@@ -89,20 +306,66 @@ enum GatewayProxyRelay {
         }
         request.headers.add(name: "Host", value: host)
         request.headers.add(name: "Authorization", value: "Bearer \(target.clientAPIKey)")
+        // Keep the loopback relay hop uncompressed so SSE framing stays plain UTF-8 for tracking.
+        request.headers.replaceOrAdd(name: "Accept-Encoding", value: "identity")
         if !body.isEmpty || head.headers.contains(name: "Content-Length") {
             request.body = .bytes(ByteBuffer(data: body))
         }
         return request
     }
 
-    static func write(_ response: HTTPClientResponse,
-                      to outbound: NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>) async throws {
+    @discardableResult
+    static func write(
+        _ response: HTTPClientResponse,
+        to outbound: NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>,
+        cancellation: GatewayRelayCancellation? = nil
+    ) async throws -> GatewayRelayWriteResult {
         let headers = endToEndHeaders(response.headers)
         try await outbound.write(.head(.init(version: .http1_1, status: response.status, headers: headers)))
-        for try await chunk in response.body {
-            try await outbound.write(.body(.byteBuffer(chunk)))
+
+        let shouldTrackSSE = response.status.code >= 200 && response.status.code < 300
+            && isEventStream(response.headers)
+            && isUncompressed(response.headers)
+        var sseTracker = shouldTrackSSE ? GatewaySSECompletionTracker() : nil
+        var terminalEventDelivered = false
+
+        var iterator = response.body.makeAsyncIterator()
+        while true {
+            let chunk: ByteBuffer?
+            do {
+                try Task.checkCancellation()
+                chunk = try await iterator.next()
+            } catch {
+                if terminalEventDelivered, cancellation?.isClosed == true {
+                    return .completedBeforeClientDisconnect
+                }
+                throw error
+            }
+            guard let chunk else { break }
+            do {
+                try await outbound.write(.body(.byteBuffer(chunk)))
+            } catch {
+                if terminalEventDelivered {
+                    return .completedBeforeClientDisconnect
+                }
+                throw error
+            }
+            if sseTracker != nil {
+                sseTracker?.feed(chunk)
+                if sseTracker?.hasCompletedEvent == true {
+                    terminalEventDelivered = true
+                }
+            }
         }
-        try await outbound.write(.end(nil))
+        do {
+            try await outbound.write(.end(nil))
+        } catch {
+            if terminalEventDelivered {
+                return .completedBeforeClientDisconnect
+            }
+            throw error
+        }
+        return .completed
     }
 
     static func warmupRequest(head: HTTPRequestHead, body: Data, account: Account, url: URL) -> HTTPClientRequest {

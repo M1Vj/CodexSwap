@@ -27,29 +27,34 @@ struct ModelCatalogSection: View {
                     Button("Open Gateway", action: openGateway)
                 }
             } else {
-                switch gateway.modelCatalog {
-                case .idle, .loading:
-                    if gateway.cutoverSettingsLocked {
-                        ContentUnavailableView {
-                            Label("Models Unavailable", systemImage: "lock.fill")
-                        } description: {
-                            Text(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+                VStack(alignment: .leading, spacing: 10) {
+                    if let status = gateway.modelDefinitionsStatus {
+                        modelDefinitionsStatusBanner(status)
+                    }
+                    switch gateway.modelCatalog {
+                    case .idle, .loading:
+                        if gateway.cutoverSettingsLocked {
+                            ContentUnavailableView {
+                                Label("Models Unavailable", systemImage: "lock.fill")
+                            } description: {
+                                Text(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+                            }
+                        } else {
+                            ProgressView("Loading models…")
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                    } else {
-                        ProgressView("Loading models…")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    case let .failed(message):
+                        ContentUnavailableView {
+                            Label("Couldn't Load Models", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(message)
+                        } actions: {
+                            Button("Retry", action: gateway.refreshModelCatalog)
+                                .disabled(gateway.cutoverSettingsLocked)
+                        }
+                    case let .loaded(models, updatedAt):
+                        catalog(models, updatedAt: updatedAt)
                     }
-                case let .failed(message):
-                    ContentUnavailableView {
-                        Label("Couldn't Load Models", systemImage: "exclamationmark.triangle")
-                    } description: {
-                        Text(message)
-                    } actions: {
-                        Button("Retry", action: gateway.refreshModelCatalog)
-                            .disabled(gateway.cutoverSettingsLocked)
-                    }
-                case let .loaded(models, updatedAt):
-                    catalog(models, updatedAt: updatedAt)
                 }
             }
         }
@@ -59,9 +64,36 @@ struct ModelCatalogSection: View {
                 gateway.refreshModelCatalog()
             }
         }
+        .onChange(of: gateway.modelDefinitionsStatus) { _, status in
+            if let status {
+                AccessibilityNotification.Announcement(status.message).post()
+            }
+        }
         .onDisappear {
             copyFeedbackTask?.cancel()
             copyFeedbackTask = nil
+        }
+    }
+
+    private func modelDefinitionsStatusBanner(_ status: GatewayModelDefinitionsStatus) -> some View {
+        HStack(spacing: 8) {
+            switch status {
+            case .reloaded:
+                TintedStatusLabel(status.message, systemImage: "checkmark.circle.fill", tint: .green,
+                                  font: .callout, emphasized: true)
+            case .failed:
+                TintedStatusLabel(status.message, systemImage: "exclamationmark.triangle.fill", tint: .red,
+                                  font: .callout, emphasized: true)
+            }
+            Spacer()
+            Button {
+                gateway.updateModelDefinitionsStatus(nil)
+            } label: {
+                Label("Dismiss", systemImage: "xmark").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .help("Dismiss")
+            .accessibilityLabel("Dismiss model definitions status")
         }
     }
 
@@ -72,20 +104,44 @@ struct ModelCatalogSection: View {
         let total = ModelCatalogPresentation.groups(models).reduce(0) { $0 + $1.models.count }
         let visible = groups.reduce(0) { $0 + $1.models.count }
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text(ModelCatalogPresentation.countText(total: total, visible: visible))
-                    .font(.headline)
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    Text(ModelCatalogPresentation.updatedText(updatedAt, now: context.date))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ModelCatalogPresentation.countText(total: total, visible: visible))
+                        .font(.headline)
+                        .lineLimit(1)
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text(ModelCatalogPresentation.updatedText(updatedAt, now: context.date))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-                Spacer()
+                Spacer(minLength: 8)
+                Button {
+                    gateway.reloadModelDefinitions()
+                } label: {
+                    if gateway.modelDefinitionsRefreshing {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small).accessibilityHidden(true)
+                            Text("Reloading…")
+                        }
+                    } else {
+                        Label("Reload Definitions", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .fixedSize()
+                .disabled(!gateway.canReloadModelDefinitions)
+                .help(gateway.canEditRouting
+                      ? "Ask the gateway to re-read its model definitions, then refresh the catalog"
+                      : (gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason))
+                .accessibilityLabel(gateway.modelDefinitionsRefreshing
+                                    ? "Reloading model definitions" : "Reload model definitions")
                 Button {
                     gateway.refreshModelCatalog()
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .fixedSize()
                 .disabled(gateway.cutoverSettingsLocked)
                 .help(gateway.cutoverSettingsLocked
                       ? (gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)

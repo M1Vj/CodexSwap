@@ -55,7 +55,10 @@ struct QuotaResetsSettingsView: View {
                 if let banner = EngineScopePresentation.banner(
                     for: .interactiveExhaustionPolicy, engine: gateway.configuration.engine
                 ) {
-                    EngineScopeBanner(copy: banner) { _ in model.requestedPane = .gateway }
+                    EngineScopeBanner(copy: banner) { _ in
+                        gateway.requestedGatewayTab = .routing
+                        model.requestedPane = .gateway
+                    }
                 }
             }
 
@@ -155,7 +158,10 @@ struct TaskBoardSettingsView: View {
 
             SettingsSection(title: "Allowed Accounts") {
                 if let banner = allowedAccountsBanner {
-                    EngineScopeBanner(copy: banner) { _ in model.requestedPane = .gateway }
+                    EngineScopeBanner(copy: banner) { _ in
+                        gateway.requestedGatewayTab = .overview
+                        model.requestedPane = .gateway
+                    }
                 }
                 if model.snapshot.accounts.isEmpty {
                     Text("No accounts available for Task Board automation.").foregroundStyle(.secondary)

@@ -211,6 +211,11 @@ public actor GatewaySupervisor {
         return try client.accountManagement()
     }
 
+    public func refreshModelDefinitions() async throws {
+        try Task.checkCancellation()
+        try await accountManagement().refreshModelDefinitions()
+    }
+
     func cutoverSnapshot() async throws -> GatewaySnapshot {
         guard let (instance, client) = managedInstance, process?.isRunning == true else { throw GatewayError.unavailable }
         let snapshot = await probe(client)
@@ -301,7 +306,14 @@ public actor GatewaySupervisor {
             hashed = try await hash(key, binary, dataDirectory)
             try Task.checkCancellation()
             let yaml = try Self.yaml(
-                port: settings.port, auth: auth, hashedKey: hashed, clientKey: clientKey, routing: settings.routing
+                port: settings.port,
+                auth: auth,
+                hashedKey: hashed,
+                clientKey: clientKey,
+                routing: settings.routing,
+                network: settings.network,
+                providers: settings.providers,
+                modelRules: settings.modelRules
             )
             try Self.writePrivate(Data(yaml.utf8), to: configFile)
         } catch is CancellationError {
@@ -578,60 +590,185 @@ public actor GatewaySupervisor {
         }
     }
 
+    private static func yamlString(_ value: String) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return String(decoding: try encoder.encode(value), as: UTF8.self)
+    }
+
     static func yaml(
         port: Int,
         auth: URL,
         hashedKey: String,
         clientKey: String,
-        routing: GatewayRoutingOptions = .init()
+        routing: GatewayRoutingOptions = .init(),
+        network: GatewayNetworkOptions = .init(),
+        providers: GatewayProviderOptions = .init(),
+        modelRules: GatewayModelRulesOptions = .init()
     ) throws -> String {
         guard hashedKey.range(of: #"^\$2[aby]\$[0-9]{2}\$[./a-zA-Z0-9]{53}$"#, options: .regularExpression) != nil else {
             throw GatewayError.invalidManagementKey
         }
         guard GatewaySecret.decodeHex(clientKey) != nil else { throw GatewayError.keychainUnavailable }
         let normalizedRouting = routing.normalized()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .withoutEscapingSlashes
-        let authPath = String(decoding: try encoder.encode(auth.path), as: UTF8.self)
-        return """
-        config-version: 8
-        server:
-          host: "127.0.0.1"
-          port: \(port)
-          commercial-mode: true
-        oauth:
-          auth-dir: \(authPath)
-          providers:
-            aistudio:
-              ws-auth: true
-        access:
-          api-keys:
-            - "\(clientKey)"
-        routing:
-          strategy: "\(normalizedRouting.strategy.rawValue)"
-          session-affinity: \(normalizedRouting.sessionAffinity)
-          session-affinity-ttl: "\(normalizedRouting.sessionAffinityTTL.rawValue)"
-          session-affinity-subagents: \(normalizedRouting.sessionAffinitySubagents)
-          session-affinity-rebind-on: "\(normalizedRouting.sessionAffinityRebindOn.rawValue)"
-          retry:
-            request-retry: \(normalizedRouting.requestRetry)
-            max-retry-interval: \(normalizedRouting.maxRetryInterval)
-          cooldown:
-            disable-cooling: \(normalizedRouting.disableCooling)
-        management:
-          allow-remote: false
-          secret-key: "\(hashedKey)"
-          disable-control-panel: true
-          disable-auto-update-panel: true
-        observability:
-          logs:
-            debug: false
-            logging-to-file: false
-            request-log: false
-          usage:
-            usage-statistics-enabled: false
+        let normalizedNetwork = network.normalized()
+        let normalizedProviders = providers.normalized()
+        let normalizedModelRules = modelRules.normalized()
 
-        """
+        let authPath = try yamlString(auth.path)
+        let proxyURLYAML = try yamlString(normalizedNetwork.proxyURL)
+
+        var lines: [String] = [
+            "config-version: 8",
+            "server:",
+            "  host: \"127.0.0.1\"",
+            "  port: \(port)",
+            "  commercial-mode: true",
+            "  response-compression:",
+            "    enabled: \(normalizedNetwork.responseCompressionEnabled)",
+            "    min-bytes: \(normalizedNetwork.responseCompressionMinBytes)",
+            "  kv-store:",
+            "    disabled: \(normalizedNetwork.kvStoreDisabled)",
+            "oauth:",
+            "  auth-dir: \(authPath)",
+        ]
+
+        if !normalizedModelRules.aliases.isEmpty {
+            let groupedAliases = Dictionary(grouping: normalizedModelRules.aliases, by: \.channel)
+            lines.append("  model-alias:")
+            for channel in GatewayOAuthChannel.allCases {
+                guard let channelAliases = groupedAliases[channel], !channelAliases.isEmpty else { continue }
+                lines.append("    \(channel.rawValue):")
+                for rule in channelAliases {
+                    lines.append("      - name: \(try yamlString(rule.name))")
+                    lines.append("        alias: \(try yamlString(rule.alias))")
+                    if let displayName = rule.displayName {
+                        lines.append("        display-name: \(try yamlString(displayName))")
+                    }
+                    if rule.fork {
+                        lines.append("        fork: true")
+                    }
+                    if rule.forceMapping {
+                        lines.append("        force-mapping: true")
+                    }
+                }
+            }
+        }
+
+        if !normalizedModelRules.excludedModels.isEmpty {
+            let groupedExclusions = Dictionary(grouping: normalizedModelRules.excludedModels, by: \.channel)
+            lines.append("  excluded-models:")
+            for channel in GatewayOAuthChannel.allCases {
+                guard let channelExclusions = groupedExclusions[channel], !channelExclusions.isEmpty else { continue }
+                lines.append("    \(channel.rawValue):")
+                for rule in channelExclusions {
+                    lines.append("      - \(try yamlString(rule.pattern))")
+                }
+            }
+        }
+
+        lines.append(contentsOf: [
+            "  providers:",
+            "    aistudio:",
+            "      ws-auth: true",
+            "    claude:",
+            "      oauth-include-create-api-key: \(normalizedProviders.claudeOAuthIncludeCreateAPIKey)",
+            "    antigravity:",
+            "      antigravity-credits: \(normalizedProviders.antigravityCredits)",
+            "      aicode-endpoint-mode: \"\(normalizedProviders.antigravityEndpointMode.rawValue)\"",
+            "      connection-pool:",
+            "        enabled: \(normalizedProviders.antigravityConnectionPoolEnabled)",
+            "      skip-refresh-on-tos-violation: \(normalizedProviders.antigravitySkipRefreshOnTOSViolation)",
+            "      tos-pause-window: \"\(normalizedProviders.antigravityTOSPauseWindow.rawValue)\"",
+            "      signature-cache-enabled: \(normalizedProviders.antigravitySignatureCacheEnabled)",
+            "    devin:",
+            "      model-level-cooling: \(normalizedProviders.devinModelLevelCooling)",
+            "access:",
+            "  api-keys:",
+            "    - \"\(clientKey)\"",
+            "routing:",
+            "  strategy: \"\(normalizedRouting.strategy.rawValue)\"",
+            "  session-affinity: \(normalizedRouting.sessionAffinity)",
+            "  session-affinity-ttl: \"\(normalizedRouting.sessionAffinityTTL.rawValue)\"",
+            "  session-affinity-subagents: \(normalizedRouting.sessionAffinitySubagents)",
+            "  session-affinity-rebind-on: \"\(normalizedRouting.sessionAffinityRebindOn.rawValue)\"",
+        ])
+
+        if !normalizedRouting.sessionAffinityRebindOnModels.isEmpty {
+            lines.append("  session-affinity-rebind-on-models:")
+            for model in normalizedRouting.sessionAffinityRebindOnModels {
+                lines.append("    - \(try yamlString(model))")
+            }
+        }
+
+        lines.append(contentsOf: [
+            "  force-model-prefix: \(normalizedRouting.forceModelPrefix)",
+            "  retry:",
+            "    request-retry: \(normalizedRouting.requestRetry)",
+            "    max-retry-credentials: \(normalizedRouting.maxRetryCredentials)",
+            "    max-retry-interval: \(normalizedRouting.maxRetryInterval)",
+            "  cooldown:",
+            "    disable-cooling: \(normalizedRouting.disableCooling)",
+            "    save-cooldown-status: \(normalizedRouting.saveCooldownStatus)",
+            "    transient-error-cooldown-seconds: \(normalizedRouting.transientErrorCooldownSeconds)",
+            "requests:",
+            "  proxy-url: \(proxyURLYAML)",
+            "  tls-handshake-timeout-seconds: \(normalizedNetwork.tlsHandshakeTimeoutSeconds)",
+            "  passthrough-headers: \(normalizedNetwork.passthroughHeaders)",
+            "  nonstream-keepalive-interval: \(normalizedNetwork.nonstreamKeepaliveInterval)",
+            "  streaming:",
+            "    keepalive-seconds: \(normalizedNetwork.streamKeepaliveSeconds)",
+            "    bootstrap-retries: \(normalizedNetwork.streamBootstrapRetries)",
+            "    send-keepalive-before-ft: \(normalizedNetwork.sendKeepaliveBeforeFirstToken)",
+            "client:",
+            "  codex:",
+            "    enable-apply-patch: \(normalizedProviders.codexEnableApplyPatch)",
+            "    optimize-multi-agent-v2: \(normalizedProviders.codexOptimizeMultiAgentV2)",
+            "    web-search-result-cache:",
+            "      enabled: \(normalizedProviders.codexWebSearchCacheEnabled)",
+            "      ttl: \"\(normalizedProviders.codexWebSearchCacheTTL.rawValue)\"",
+            "      limit: \(normalizedProviders.codexWebSearchCacheLimit)",
+            "  claude:",
+            "    show-codex-commentary: \(normalizedProviders.claudeShowCodexCommentary)",
+            "upstream:",
+            "  codex:",
+            "    response-steering: \(normalizedProviders.codexResponseSteering)",
+            "    upstream-request-compression: \(normalizedProviders.codexUpstreamRequestCompression)",
+            "    upstream-request-compression-min-bytes: \(normalizedProviders.codexUpstreamRequestCompressionMinBytes)",
+            "    websocket-compression: \(normalizedProviders.codexWebsocketCompression)",
+            "    disable-codex-cloaking: \(normalizedProviders.codexDisableCloaking)",
+            "    stream-bootstrap-buffering: \(normalizedProviders.codexStreamBootstrapBuffering)",
+            "    stream-bootstrap-timeout: \"\(normalizedProviders.codexStreamBootstrapTimeout.rawValue)\"",
+            "    orphan-delegation-compatibility: \(normalizedProviders.codexOrphanDelegationCompatibility)",
+            "    model-level-cooling: \(normalizedProviders.codexModelLevelCooling)",
+            "  claude:",
+            "    model-level-cooling: \(normalizedProviders.claudeModelLevelCooling)",
+            "    tool-search: \(normalizedProviders.claudeToolSearch)",
+            "    server-side-fallback: \(normalizedProviders.claudeServerSideFallback)",
+            "    session-date-pin-days: \(normalizedProviders.claudeSessionDatePinDays)",
+            "    disable-claude-cloak-mode: \(normalizedProviders.claudeDisableCloakMode)",
+            "    disable-cloaking-model-list: \(normalizedProviders.claudeDisableCloakingModelList)",
+            "  xai:",
+            "    inject-x-search: \(normalizedProviders.xaiInjectXSearch)",
+            "multimedia:",
+            "  disable-image-generation: \(normalizedProviders.disableImageGeneration.yamlScalar)",
+            "  video-result-auth-cache-ttl: \"\(normalizedProviders.videoResultAuthCacheTTL.rawValue)\"",
+            "management:",
+            "  allow-remote: false",
+            "  secret-key: \"\(hashedKey)\"",
+            "  disable-control-panel: true",
+            "  disable-auto-update-panel: true",
+            "observability:",
+            "  logs:",
+            "    debug: false",
+            "    logging-to-file: false",
+            "    request-log: false",
+            "  usage:",
+            "    usage-statistics-enabled: false",
+            "",
+        ])
+
+        return lines.joined(separator: "\n")
     }
 
     static func fetchModels(port: Int, clientKey: String) async throws -> [GatewayModelDescriptor] {

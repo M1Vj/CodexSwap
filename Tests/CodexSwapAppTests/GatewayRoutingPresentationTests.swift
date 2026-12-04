@@ -81,7 +81,76 @@ final class GatewayRoutingPresentationTests: XCTestCase {
         XCTAssertNil(GatewayRoutingSaveStatus.idle.message)
         XCTAssertEqual(GatewayRoutingSaveStatus.applied.message, "Applied")
         XCTAssertEqual(GatewayRoutingSaveStatus.failed("Nope").message, "Nope")
-        XCTAssertNotNil(GatewayRoutingSaveStatus.savedPendingRestart.message)
+        XCTAssertEqual(GatewayRoutingSaveStatus.pending.message, "Saving…")
+        XCTAssertEqual(GatewayRoutingSaveStatus.savedPendingRestart.message,
+                       "Saved — takes effect when the gateway starts")
+    }
+
+    func testGivenMaxRetryCredentialsWhenLabeledThenZeroMeansAllAvailable() {
+        XCTAssertEqual(GatewayRoutingPresentation.maxRetryCredentialsLabel(0), "All available")
+        XCTAssertEqual(GatewayRoutingPresentation.maxRetryCredentialsLabel(1), "1 account")
+        XCTAssertEqual(GatewayRoutingPresentation.maxRetryCredentialsLabel(50), "50 accounts")
+    }
+
+    func testGivenTransientCooldownValuesWhenLabeledThenSentinelsReadClearly() {
+        XCTAssertEqual(GatewayRoutingPresentation.transientCooldownLabel(-1), "Disabled")
+        XCTAssertEqual(GatewayRoutingPresentation.transientCooldownLabel(0), "Default (60s)")
+        XCTAssertEqual(GatewayRoutingPresentation.transientCooldownLabel(45), "45s")
+        XCTAssertEqual(GatewayRoutingPresentation.transientCooldownLabel(120), "2 min")
+        XCTAssertEqual(GatewayRoutingPresentation.transientCooldownLabel(3600), "60 min")
+        XCTAssertEqual(GatewayRoutingPresentation.transientCooldownLabel(90), "1 min 30s")
+    }
+
+    func testGivenTransientCooldownPresetsWhenListedThenTheyCoverSentinelsAndStayInRange() {
+        let presets = GatewayRoutingPresentation.transientCooldownPresets
+        XCTAssertEqual(presets.map(\.value), [-1, 0, 15, 30, 120, 300])
+        XCTAssertEqual(presets.first?.title, "Disabled")
+        XCTAssertEqual(presets[1].title, "Default (60s)")
+        XCTAssertTrue(presets.allSatisfy { GatewayRoutingOptions.transientErrorCooldownSecondsRange.contains($0.value) })
+        XCTAssertEqual(Set(presets.map(\.title)).count, presets.count)
+    }
+
+    func testGivenCustomTransientCooldownWhenParsedThenOnlyOneToThirtySixHundredIsAccepted() {
+        XCTAssertEqual(GatewayRoutingPresentation.parseTransientCooldown("45"), .valid(45))
+        XCTAssertEqual(GatewayRoutingPresentation.parseTransientCooldown(" 3600 "), .valid(3600))
+        XCTAssertEqual(GatewayRoutingPresentation.parseTransientCooldown("1"), .valid(1))
+        for bad in ["0", "-1", "3601", "", "abc", "4.5"] {
+            XCTAssertEqual(GatewayRoutingPresentation.parseTransientCooldown(bad),
+                           .invalid(GatewayRoutingPresentation.transientCooldownError), bad)
+        }
+    }
+
+    func testGivenPinnedModelEntryWhenValidatedThenTrimmedValueIsAccepted() {
+        XCTAssertEqual(GatewayRoutingPresentation.validatePinnedModel("  gpt-5-codex ", existing: []), .valid("gpt-5-codex"))
+    }
+
+    func testGivenInvalidPinnedModelWhenValidatedThenInlineErrorExplainsTheRule() {
+        for bad in ["", "   ", "two words", "tab\tmodel", "line\nbreak", String(repeating: "a", count: 161), "modèle"] {
+            XCTAssertEqual(GatewayRoutingPresentation.validatePinnedModel(bad, existing: []),
+                           .invalid(GatewayRoutingPresentation.pinnedModelInvalidError), bad)
+        }
+    }
+
+    func testGivenDuplicatePinnedModelWhenValidatedThenCaseInsensitiveDuplicateIsRejected() {
+        XCTAssertEqual(GatewayRoutingPresentation.validatePinnedModel("GPT-5", existing: ["gpt-5"]),
+                       .invalid(GatewayRoutingPresentation.pinnedModelDuplicateError("GPT-5")))
+    }
+
+    func testGivenFullPinnedListWhenValidatedThenCapIsEnforced() {
+        let full = (0..<GatewayRoutingOptions.maxSessionAffinityRebindOnModels).map { "model-\($0)" }
+        XCTAssertEqual(GatewayRoutingPresentation.validatePinnedModel("model-new", existing: full),
+                       .invalid(GatewayRoutingPresentation.pinnedModelCapError))
+        XCTAssertEqual(GatewayRoutingPresentation.pinnedModelCapError, "You can pin up to 100 models.")
+        XCTAssertEqual(GatewayRoutingPresentation.pinnedModelsCount(3), "3 of 100")
+    }
+
+    func testGivenNewRoutingFieldsWhenChangedThenOptionsAreNoLongerDefault() {
+        XCTAssertFalse(GatewayRoutingPresentation.isDefault(GatewayRoutingOptions(forceModelPrefix: true)))
+        XCTAssertFalse(GatewayRoutingPresentation.isDefault(GatewayRoutingOptions(maxRetryCredentials: 2)))
+        XCTAssertFalse(GatewayRoutingPresentation.isDefault(GatewayRoutingOptions(saveCooldownStatus: true)))
+        XCTAssertFalse(GatewayRoutingPresentation.isDefault(GatewayRoutingOptions(transientErrorCooldownSeconds: -1)))
+        XCTAssertFalse(GatewayRoutingPresentation.isDefault(GatewayRoutingOptions(sessionAffinityRebindOnModels: ["a"])))
+        XCTAssertTrue(GatewayRoutingPresentation.isDefault(GatewayRoutingOptions(sessionAffinityRebindOnModels: [" "])))
     }
 }
 
@@ -101,7 +170,12 @@ final class GatewayRoutingSaveTests: XCTestCase {
     }
 
     private func makeModel(locked: Bool = false) -> GatewayViewModel {
-        GatewayViewModel(runtime: GatewayRuntime(), cutoverSettingsLocked: locked, settingsStore: store)
+        GatewayViewModel(
+            runtime: GatewayRuntime(),
+            cutoverSettingsLocked: locked,
+            settingsStore: store,
+            actions: GatewayViewModelActions()
+        )
     }
 
     private func waitForSave(_ model: GatewayViewModel) async throws {
@@ -180,7 +254,7 @@ final class GatewayRoutingSaveTests: XCTestCase {
 
         model.setPort("59123")
         XCTAssertNil(model.routingSaveTask)
-        XCTAssertEqual(model.routingSaveStatus, .idle)
+        XCTAssertEqual(model.routingSaveStatus, .savedPendingRestart)
         let stored = try XCTUnwrap(store.load())
         XCTAssertEqual(stored.port, 59_123)
         XCTAssertEqual(stored.routing.strategy, .fillFirst)

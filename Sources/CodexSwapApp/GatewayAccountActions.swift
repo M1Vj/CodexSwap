@@ -23,6 +23,16 @@ enum GatewayMenuAccountAction: Equatable {
         case .remove: "Remove Account…"
         }
     }
+
+    func operationSummary(for identity: String) -> String {
+        switch self {
+        case .setDisabled(true): "Disabling \(identity)…"
+        case .setDisabled(false): "Enabling \(identity)…"
+        case .setPriority: "Updating priority for \(identity)…"
+        case .refresh: "Refreshing credentials for \(identity)…"
+        case .remove: "Removing \(identity)…"
+        }
+    }
 }
 
 struct GatewayMenuAccountCommand {
@@ -43,6 +53,110 @@ struct GatewayMenuAccountCommand {
     }
 }
 
+/// Per-credential CLIProxyAPI v8 maintenance actions offered only in Settings, kept apart from
+/// `GatewayMenuAccountAction` so the status-menu action list stays unchanged.
+enum GatewaySettingsAccountAction: Equatable, CaseIterable {
+    case verify
+    case resetCooldown
+    case clearStickySessions
+
+    static let resetCooldownUnavailableHelp =
+        "The gateway hasn’t assigned this credential an auth index yet, so its cooldown can’t be reset."
+
+    var title: String {
+        switch self {
+        case .verify: "Verify Credential"
+        case .resetCooldown: "Reset Cooldown"
+        case .clearStickySessions: "Clear Sticky Sessions"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .verify: "checkmark.shield"
+        case .resetCooldown: "timer"
+        case .clearStickySessions: "pin.slash"
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .verify: "Ask the gateway to verify this credential with its provider."
+        case .resetCooldown: "Make this credential eligible for requests again right away."
+        case .clearStickySessions: "Let conversations pinned to this credential move to other accounts."
+        }
+    }
+
+    func operationSummary(for identity: String) -> String {
+        switch self {
+        case .verify: "Verifying \(identity)…"
+        case .resetCooldown: "Resetting cooldown for \(identity)…"
+        case .clearStickySessions: "Clearing sticky sessions for \(identity)…"
+        }
+    }
+
+    func unavailableReason(for account: GatewayAccount) -> String? {
+        switch self {
+        case .verify, .clearStickySessions:
+            account.canManage ? nil : GatewayAccountListPresentation.unmanagedHelp
+        case .resetCooldown:
+            account.hasAuthIndex ? nil : Self.resetCooldownUnavailableHelp
+        }
+    }
+}
+
+struct GatewayAccountActionFeedback: Equatable {
+    enum Tone: Equatable {
+        case success
+        case warning
+        case failure
+    }
+
+    let tone: Tone
+    let message: String
+}
+
+/// Short, non-secret result lines for Settings account actions. Raw gateway bodies never reach the UI.
+enum GatewayAccountActionPresentation {
+    static let genericFailure = "The gateway request failed."
+
+    static func verification(_ result: GatewayCredentialVerificationResult, identity: String) -> GatewayAccountActionFeedback {
+        var notes: [String] = []
+        if result.quotaBlocked == true { notes.append("quota blocked") }
+        if let stage = result.recoveryStage { notes.append("stage: \(stage)") }
+        if let renewal = result.renewalState { notes.append("renewal: \(renewal)") }
+        let headline = result.verified ? "Verified \(identity)" : "Verification failed for \(identity)"
+        let message = ([headline] + notes).joined(separator: " · ")
+        let tone: GatewayAccountActionFeedback.Tone =
+            !result.verified ? .failure : (result.quotaBlocked == true ? .warning : .success)
+        return GatewayAccountActionFeedback(tone: tone, message: message)
+    }
+
+    static func cooldownReset(identity: String) -> GatewayAccountActionFeedback {
+        GatewayAccountActionFeedback(tone: .success, message: "Cooldown reset for \(identity)")
+    }
+
+    static func stickySessionsCleared(_ count: Int, identity: String) -> GatewayAccountActionFeedback {
+        guard count > 0 else {
+            return GatewayAccountActionFeedback(tone: .success, message: "No active sticky sessions for \(identity)")
+        }
+        let noun = count == 1 ? "sticky session" : "sticky sessions"
+        return GatewayAccountActionFeedback(tone: .success, message: "Cleared \(count) \(noun) for \(identity)")
+    }
+
+    static func failure(
+        _ action: GatewaySettingsAccountAction, identity: String, error: Error
+    ) -> GatewayAccountActionFeedback {
+        let lead = switch action {
+        case .verify: "Couldn’t verify \(identity)."
+        case .resetCooldown: "Couldn’t reset the cooldown for \(identity)."
+        case .clearStickySessions: "Couldn’t clear sticky sessions for \(identity)."
+        }
+        let detail = (error as? GatewayError)?.localizedDescription ?? genericFailure
+        return GatewayAccountActionFeedback(tone: .failure, message: "\(lead) \(detail)")
+    }
+}
+
 struct GatewaySignInPresentation {
     let provider: String
     var session: GatewayOAuthSession?
@@ -58,18 +172,18 @@ extension GatewayViewModel {
     }
 
     func beginSignIn(provider: GatewayOAuthProvider) {
-        guard !cutoverSettingsLocked else { return }
+        guard canEditRouting else { return }
         guard signInTask == nil else { return }
         updateSignIn(GatewaySignInPresentation(provider: provider.name))
         showGatewaySignIn()
-        signInTask = Task { [weak self, supervisor] in
+        signInTask = Task { [weak self, supervisor, actions] in
             guard let self else { return }
             defer {
                 self.signInWindow?.orderOut(nil)
                 self.signInWindow = nil
                 self.updateSignIn(nil)
                 self.signInTask = nil
-                Task { await supervisor.refreshAccounts() }
+                Task { await actions.refreshAccounts() }
             }
             do {
                 let management = try await supervisor.accountManagement()
@@ -125,48 +239,107 @@ extension GatewayViewModel {
 
     /// Runs one account command; `confirmRemoval` defaults to the modal alert used by the menu.
     func perform(_ command: GatewayMenuAccountCommand, confirmRemoval: ((String) -> Bool)? = nil) {
-        guard !cutoverSettingsLocked else { return }
+        guard canEditRouting else { return }
         guard credentialTask == nil else { return }
-        credentialTask = Task { [weak self, supervisor] in
+        let identity = GatewayAccountListPresentation.identity(command.account)
+        updateAccountActionFeedback(nil)
+        updateAccountOperationSummary(command.action.operationSummary(for: identity))
+        credentialTask = Task { [weak self, actions] in
             guard let self else { return }
-            defer { credentialTask = nil }
+            defer {
+                self.credentialTask = nil
+                self.updateAccountOperationSummary(nil)
+            }
             do {
                 try await command.run(confirmRemoval: confirmRemoval ?? confirmGatewayRemoval) { action, account in
-                    let management = try await supervisor.accountManagement()
+                    try Task.checkCancellation()
                     switch action {
-                    case .setDisabled(let disabled): try await management.setDisabled(disabled, for: account)
+                    case .setDisabled(let disabled): try await actions.setDisabled(disabled, account)
                     case .setPriority:
                         guard let priority = requestGatewayPriority() else { return }
-                        try await management.setPriority(priority, for: account)
-                    case .refresh: try await management.refresh(account)
-                    case .remove: try await management.remove(account)
+                        try Task.checkCancellation()
+                        try await actions.setPriority(priority, account)
+                    case .refresh: try await actions.refreshCredential(account)
+                    case .remove: try await actions.removeAccount(account)
                     }
-                    await supervisor.refreshAccounts()
+                    guard !Task.isCancelled else { return }
+                    await actions.refreshAccounts()
                 }
+            } catch is CancellationError {
+                return
             } catch {
-                await supervisor.refreshAccounts()
+                guard !Task.isCancelled else { return }
+                await actions.refreshAccounts()
+                guard !Task.isCancelled else { return }
                 showGatewayError(error, title: "Couldn’t manage gateway account")
             }
         }
     }
 
+    /// Runs one Settings-only maintenance action and reports a sanitized result line.
+    func perform(_ action: GatewaySettingsAccountAction, on account: GatewayAccount) {
+        guard canEditRouting, credentialTask == nil else { return }
+        let identity = GatewayAccountListPresentation.identity(account)
+        if let reason = action.unavailableReason(for: account) {
+            updateAccountActionFeedback(GatewayAccountActionFeedback(tone: .failure, message: reason))
+            return
+        }
+        updateAccountActionFeedback(nil)
+        updateAccountOperationSummary(action.operationSummary(for: identity))
+        credentialTask = Task { [weak self, actions] in
+            guard let self else { return }
+            defer {
+                self.credentialTask = nil
+                self.updateAccountOperationSummary(nil)
+            }
+            var feedback: GatewayAccountActionFeedback?
+            do {
+                try Task.checkCancellation()
+                switch action {
+                case .verify:
+                    let result = try await actions.verifyAccount(account)
+                    feedback = GatewayAccountActionPresentation.verification(result, identity: identity)
+                case .resetCooldown:
+                    try await actions.resetCooldown(account)
+                    feedback = GatewayAccountActionPresentation.cooldownReset(identity: identity)
+                case .clearStickySessions:
+                    let removed = try await actions.clearSessionAffinity(account)
+                    feedback = GatewayAccountActionPresentation.stickySessionsCleared(removed, identity: identity)
+                }
+            } catch is CancellationError {
+                feedback = nil
+            } catch {
+                feedback = GatewayAccountActionPresentation.failure(action, identity: identity, error: error)
+            }
+            guard !Task.isCancelled else { return }
+            await actions.refreshAccounts()
+            guard !Task.isCancelled, let feedback else { return }
+            updateAccountActionFeedback(feedback)
+        }
+    }
+
+    func dismissAccountActionFeedback() {
+        updateAccountActionFeedback(nil)
+    }
+
     /// Applies priority and weight edits from Settings; returns a user-facing error or nil on success.
     func updateGatewayAccountRouting(_ account: GatewayAccount, priority: Int, weight: Int) async -> String? {
-        guard !cutoverSettingsLocked else { return cutoverLockReason ?? CutoverPresentation.switchingLockReason }
+        guard canEditRouting else { return cutoverLockReason ?? CutoverPresentation.switchingLockReason }
         guard account.canManage else { return GatewayAccountListPresentation.unmanagedHelp }
         guard credentialTask == nil else { return "Another account change is still running." }
-        let work = Task { [supervisor] () -> String? in
+        let identity = GatewayAccountListPresentation.identity(account)
+        updateAccountOperationSummary("Saving priority and weight for \(identity)…")
+        let work = Task { [actions] () -> String? in
             var failure: String?
             do {
                 try Task.checkCancellation()
-                let management = try await supervisor.accountManagement()
                 if priority != (account.priority ?? 0) {
                     try Task.checkCancellation()
-                    try await management.setPriority(priority, for: account)
+                    try await actions.setPriority(priority, account)
                 }
                 if weight != (account.weight ?? 1) {
                     try Task.checkCancellation()
-                    try await management.setWeight(weight, for: account)
+                    try await actions.setWeight(weight, account)
                 }
             } catch is CancellationError {
                 failure = CutoverPresentation.switchingLockReason
@@ -174,7 +347,7 @@ extension GatewayViewModel {
                 failure = (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
             }
             if !Task.isCancelled {
-                await supervisor.refreshAccounts()
+                await actions.refreshAccounts()
             }
             return failure
         }
@@ -187,21 +360,24 @@ extension GatewayViewModel {
         }
         credentialTask = tracked
         defer {
-            if credentialTask == tracked { credentialTask = nil }
+            if credentialTask == tracked {
+                credentialTask = nil
+                updateAccountOperationSummary(nil)
+            }
         }
         let result = await withTaskCancellationHandler {
             await work.value
         } onCancel: {
             work.cancel()
         }
-        if work.isCancelled, cutoverSettingsLocked {
+        if work.isCancelled, !canEditRouting {
             return cutoverLockReason ?? CutoverPresentation.switchingLockReason
         }
         return result
     }
 
     func refreshGatewayAccounts() {
-        Task { [supervisor] in await supervisor.refreshAccounts() }
+        Task { [actions] in await actions.refreshAccounts() }
     }
 
     private func requestGatewayPriority() -> Int? {

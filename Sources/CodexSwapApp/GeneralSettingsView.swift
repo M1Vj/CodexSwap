@@ -26,7 +26,10 @@ struct GeneralSettingsView: View {
                             engine: engine,
                             gatewayVersion: gateway.runtime.connection.version ?? gateway.upstreamVersion
                         ))
-                        Button("Change…") { model.requestedPane = .gateway }
+                        Button("Change…") {
+                            gateway.requestedGatewayTab = .overview
+                            model.requestedPane = .gateway
+                        }
                             .controlSize(.small)
                             .accessibilityLabel("Change routing engine in Gateway settings")
                     }
@@ -43,7 +46,10 @@ struct GeneralSettingsView: View {
                         Text(GatewayRoutingPresentation.summary(gateway.configuration.routing))
                             .multilineTextAlignment(.trailing)
                     }
-                    Button("Edit in Gateway…") { model.requestedPane = .gateway }
+                    Button("Edit in Gateway…") {
+                        gateway.requestedGatewayTab = .routing
+                        model.requestedPane = .gateway
+                    }
                     DisclosureGroup("Legacy rotation (inactive — used after rollback)", isExpanded: $legacyRotationExpanded) {
                         VStack(alignment: .leading, spacing: 12) {
                             if let banner = EngineScopePresentation.banner(for: .legacyRotation, engine: engine) {
