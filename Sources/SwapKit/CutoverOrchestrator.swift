@@ -333,10 +333,10 @@ public actor CutoverOrchestrator {
                     guard try CutoverConfiguration.load(configurationURL) == journal.configuration else {
                         throw CutoverError.configChanged
                     }
-                    if expectedApplyConfirmation != nil,
-                       await actions.configuredProxyPort() != journal.proxyPort {
-                        throw CutoverError.configChanged
-                    }
+                }
+                if expectedApplyConfirmation != nil,
+                   await actions.configuredProxyPort() != journal.proxyPort {
+                    throw CutoverError.configChanged
                 }
             case .rollingBack, .rollbackFailed:
                 throw CutoverError.invalidState
@@ -364,6 +364,11 @@ public actor CutoverOrchestrator {
             logLifecycle(outcome: .started, correlationID: journal.id, count: journal.steps.count)
             let expectedEnginePort = expectedApplyConfirmation != nil ? journal.proxyPort : nil
             for step in journal.steps.dropFirst(journal.completed.count) {
+                // A confirmation invalidated between steps must not mark an unattempted
+                // step pending or trigger rollback as though it already ran.
+                if let expectedEnginePort, await actions.configuredProxyPort() != expectedEnginePort {
+                    throw CutoverError.configChanged
+                }
                 do {
                     journal.pending = step
                     try save(journal)
@@ -707,9 +712,6 @@ public actor CutoverOrchestrator {
         case .retireExternalGateway:
             try await verifyStopped(externalServices(journal), journal: journal)
         case .engine:
-            if let expectedEnginePort, await actions.configuredProxyPort() != expectedEnginePort {
-                throw CutoverError.configChanged
-            }
             gateway.engine = .gateway
             try await actions.startGateway(gateway)
             try actions.saveGatewaySettings(gateway)

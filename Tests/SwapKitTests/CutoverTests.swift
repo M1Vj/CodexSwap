@@ -982,7 +982,25 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         )
         try CutoverFiles.write(interruptedPhase2, to: resumeFixture.journalURL)
 
-        let resumedResult = await resumeFixture.makeOrchestrator().run(.apply)
+        let preview = await resumeFixture.makeOrchestrator().planApplyConfirmation()
+        XCTAssertEqual(preview.plan.status, .applying)
+        let confirmation = try XCTUnwrap(preview.confirmation)
+        let before = try Data(contentsOf: resumeFixture.journalURL)
+        resumeFixture.runtime.setProxyPort(49_252)
+        resumeFixture.runtime.clearEvents()
+        let rejected = await resumeFixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true, expectedApplyConfirmation: confirmation
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertEqual(resumeFixture.runtime.events, [])
+        XCTAssertEqual(try Data(contentsOf: resumeFixture.journalURL), before)
+
+        resumeFixture.runtime.setProxyPort(interruptedPhase2.proxyPort)
+        let unchanged = await resumeFixture.makeOrchestrator().planApplyConfirmation()
+        let unchangedConfirmation = try XCTUnwrap(unchanged.confirmation)
+        let resumedResult = await resumeFixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true, expectedApplyConfirmation: unchangedConfirmation
+        )
         XCTAssertEqual(resumedResult.status, .applied)
         XCTAssertEqual(resumedResult.steps, [.localProxy, .finalize])
         XCTAssertEqual(resumedResult.completedSteps, [.localProxy, .finalize])
