@@ -4,6 +4,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     case general
     case accounts
     case gateway
+    case models
     case quotaAndResets
     case taskBoard
     case diagnostics
@@ -24,7 +25,8 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .general: "gearshape"
         case .accounts: "person.2"
-        case .gateway: "network"
+        case .gateway: "arrow.triangle.branch"
+        case .models: "square.stack.3d.up"
         case .quotaAndResets: "gauge.with.dots.needle.67percent"
         case .taskBoard: "rectangle.3.group"
         case .diagnostics: "waveform.path.ecg"
@@ -41,19 +43,25 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(SettingsPane.allCases, selection: $selection) { pane in
-                Label(pane.title, systemImage: pane.symbol)
-                    .tag(pane)
+            List(selection: $selection) {
+                ForEach(SettingsSidebarPresentation.groups) { group in
+                    if let title = group.title {
+                        Section(title) { sidebarRows(group.panes) }
+                    } else {
+                        sidebarRows(group.panes)
+                    }
+                }
             }
-            .navigationSplitViewColumnWidth(min: 155, ideal: 175)
+            .navigationSplitViewColumnWidth(min: 170, ideal: 190)
         } detail: {
             Group {
                 switch selection {
-                case .general: GeneralSettingsView(model: model)
-                case .accounts: AccountsSettingsView(model: model)
+                case .general: GeneralSettingsView(model: model, gateway: gateway)
+                case .accounts: AccountsSettingsView(model: model, gateway: gateway)
                 case .gateway: GatewaySettingsView(model: gateway)
-                case .quotaAndResets: QuotaResetsSettingsView(model: model)
-                case .taskBoard: TaskBoardSettingsView(model: model)
+                case .models: ModelsSettingsView(model: model, gateway: gateway)
+                case .quotaAndResets: QuotaResetsSettingsView(model: model, gateway: gateway)
+                case .taskBoard: TaskBoardSettingsView(model: model, gateway: gateway)
                 case .diagnostics: DiagnosticsView(onBackToSettings: { selection = .general })
                 case .advanced: AdvancedSettingsView(model: model)
                 }
@@ -63,7 +71,7 @@ struct SettingsView: View {
             .navigationTitle(selection.title)
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 780, minHeight: 520)
+        .frame(minWidth: 820, minHeight: 560)
         .onChange(of: model.requestedPane) { _, pane in
             applyRequestedPane(pane)
         }
@@ -82,6 +90,13 @@ struct SettingsView: View {
             get: { model.message != nil },
             set: { if !$0 { model.message = nil } }
         )
+    }
+
+    private func sidebarRows(_ panes: [SettingsPane]) -> some View {
+        ForEach(panes) { pane in
+            Label(pane.title, systemImage: pane.symbol)
+                .tag(pane)
+        }
     }
 
     private func applyRequestedPane(_ pane: SettingsPane?) {

@@ -3,14 +3,17 @@ import SwapKit
 
 struct AccountsSettingsView: View {
     @ObservedObject var model: SettingsViewModel
+    @ObservedObject var gateway: GatewayViewModel
     @State private var rankingSheetPresented = false
     private var usesGateway: Bool { model.snapshot.routingEngine == .gateway }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                Text("Codex Accounts")
+                    .font(.headline)
                 Text(usesGateway
-                    ? "Manage gateway credentials and priority in the menu bar under Providers."
+                    ? "Codex quota and resets per account. Priority, weight, and every other provider are managed under Gateway Accounts below."
                     : "CodexBar manages account credentials when available. CodexSwap imports its roster automatically.")
                     .foregroundStyle(.secondary)
 
@@ -18,7 +21,7 @@ struct AccountsSettingsView: View {
                     ContentUnavailableView(
                         "No Accounts",
                         systemImage: "person.crop.circle.badge.plus",
-                        description: Text(usesGateway ? "Add a Codex account under Providers."
+                        description: Text(usesGateway ? "Add a Codex account in Gateway Accounts below."
                             : "Add an account through CodexBar or use the standalone fallback.")
                     )
                     .padding(.top, 40)
@@ -41,6 +44,8 @@ struct AccountsSettingsView: View {
                         AccountCard(
                             account: account,
                             model: model,
+                            gatewayAccount: usesGateway ? gatewayAccount(for: account) : nil,
+                            gateway: gateway,
                             openRankingSheet: { rankingSheetPresented = true }
                         )
                     }
@@ -82,6 +87,14 @@ struct AccountsSettingsView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
+
+                Divider()
+                    .padding(.vertical, 4)
+
+                GatewayAccountsSection(gateway: gateway) {
+                    gateway.requestedGatewayTab = .overview
+                    model.requestedPane = .gateway
+                }
             }
             .padding(.horizontal, 4)
             .padding(.bottom, 8)
@@ -89,6 +102,15 @@ struct AccountsSettingsView: View {
         .sheet(isPresented: $rankingSheetPresented) {
             RankingSheet(model: model)
         }
+    }
+
+    /// The gateway credential backing a Codex card, matched unambiguously by email.
+    private func gatewayAccount(for row: AccountSettingsRow) -> GatewayAccount? {
+        guard !row.email.isEmpty, gateway.snapshot.status == .reachable else { return nil }
+        let matches = gateway.snapshot.accounts.filter {
+            $0.provider == "codex" && $0.email?.caseInsensitiveCompare(row.email) == .orderedSame
+        }
+        return matches.count == 1 ? matches[0] : nil
     }
 }
 
@@ -133,14 +155,11 @@ private struct RankingSheet: View {
                         }
                         Spacer()
                         if row.isActive {
-                            Label("Active", systemImage: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
+                            TintedStatusLabel("Active", systemImage: "checkmark.circle.fill", tint: .green,
+                                              emphasized: true)
                         }
                         if !row.routingEnabled {
-                            Text("Paused")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
+                            TintedStatusLabel("Paused", systemImage: "pause.circle.fill", tint: .orange)
                         }
                     }
                     .padding(.vertical, 2)
@@ -173,6 +192,8 @@ private struct RankingSheet: View {
 private struct AccountCard: View {
     let account: AccountSettingsRow
     @ObservedObject var model: SettingsViewModel
+    let gatewayAccount: GatewayAccount?
+    @ObservedObject var gateway: GatewayViewModel
     let openRankingSheet: () -> Void
     @State private var resetConfirmationPresented = false
     @State private var archiveConfirmationPresented = false
@@ -245,20 +266,23 @@ private struct AccountCard: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            chip(
-                usesGateway ? "CLIProxyAPI" : account.ownership == .codexBarManaged
+            StatusChip(
+                text: usesGateway ? "Gateway" : account.ownership == .codexBarManaged
                     ? "CodexBar"
                     : (account.canRemoveStandalone ? "Standalone" : "External / Unknown"),
-                color: .secondary
+                tint: .secondary
             )
+            if let gatewayAccount {
+                GatewayPriorityWeightChip(account: gatewayAccount, gateway: gateway)
+            }
             if account.isDraining {
-                chip("Draining by others", color: .orange)
+                StatusChip(text: "Draining by others", tint: .orange)
             }
             if account.needsLogin {
-                chip("Needs sign-in", color: .red)
+                StatusChip(text: "Needs sign-in", tint: .red)
             }
             if account.isActive {
-                chip("Active", color: .green)
+                StatusChip(text: "Active", tint: .green)
             }
         }
     }
@@ -317,9 +341,8 @@ private struct AccountCard: View {
                 )
 
                 if account.isPausedByUsageLimit {
-                    Label(usageLimitPauseDescription, systemImage: "pause.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    TintedStatusLabel(usageLimitPauseDescription, systemImage: "pause.circle.fill", tint: .orange,
+                                      emphasized: true)
                         .accessibilityLabel(usageLimitPauseDescription)
                 } else if account.usageLimitSettings.enabled {
                     Label("Usage caps active", systemImage: "checkmark.circle")
@@ -337,9 +360,8 @@ private struct AccountCard: View {
                 Label("Usage limits", systemImage: "gauge.with.dots.needle.67percent")
                     .font(.callout.weight(.medium))
                 if account.isPausedByUsageLimit {
-                    Text("Paused by cap")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.orange)
+                    TintedStatusLabel("Paused by cap", systemImage: "pause.circle.fill", tint: .orange,
+                                      font: .caption2.weight(.medium), emphasized: true)
                 } else if account.usageLimitSettings.enabled {
                     Text("Enabled")
                         .font(.caption2)
@@ -393,9 +415,7 @@ private struct AccountCard: View {
             .foregroundStyle(.secondary)
 
             if let validationError {
-                Label(validationError, systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                TintedStatusLabel(validationError, systemImage: "exclamationmark.triangle", tint: .red, emphasized: true)
                     .accessibilityLabel(validationError)
             }
         }
@@ -491,18 +511,20 @@ private struct AccountCard: View {
 
     private var statusLine: some View {
         HStack(spacing: 14) {
-            Label(resetCreditDescription, systemImage: resetCreditIcon)
-                .font(.caption)
-                .foregroundStyle(resetCreditColor)
+            Label {
+                Text(resetCreditDescription)
+                    .foregroundStyle(resetCreditColor)
+            } icon: {
+                Image(systemName: resetCreditIcon)
+                    .foregroundStyle(resetCreditIconColor)
+            }
+            .font(.caption)
             if account.isPausedByUsageLimit {
-                Label(usageLimitPauseDescription, systemImage: "pause.circle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                TintedStatusLabel(usageLimitPauseDescription, systemImage: "pause.circle", tint: .orange)
             }
             if account.isManuallyRoutingDisabled {
-                Label("Routing disabled manually — hidden from the menu rotation", systemImage: "pause.circle")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                TintedStatusLabel("Routing disabled manually — hidden from the menu rotation",
+                                  systemImage: "pause.circle", tint: .orange)
             }
             Spacer()
             Toggle("Protect from Automatic Reset", isOn: resetProtectionBinding)
@@ -560,9 +582,8 @@ private struct AccountCard: View {
             usageLimitReached: account.isPausedByUsageLimit
         ) {
             if account.isPausedByUsageLimit {
-                Label("Paused by usage cap", systemImage: "pause.circle.fill")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
+                TintedStatusLabel("Paused by usage cap", systemImage: "pause.circle.fill", tint: .orange,
+                                  font: .callout, emphasized: true)
                     .help("This account reached a configured usage cap. Double-click it in the menu to pin a manual override.")
                     .accessibilityHint("Double-click this account in the menu to pin a manual override.")
             } else {
@@ -572,10 +593,26 @@ private struct AccountCard: View {
             Button("Make Active") { model.actions.switchAccount(account.alias) }
                 .accessibilityLabel("Make \(account.alias) active")
         } else {
-            Label("In use", systemImage: "checkmark")
-                .font(.callout)
-                .foregroundStyle(.green)
+            TintedStatusLabel("In use", systemImage: "checkmark", tint: .green, font: .callout, emphasized: true)
         }
+    }
+
+    private var routingMutationDisabledReason: String? {
+        guard usesGateway else { return nil }
+        if !gateway.canEditRouting {
+            return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+        }
+        if gateway.snapshot.status != .reachable {
+            return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
+        }
+        if gateway.accountOperationInFlight {
+            return gateway.accountOperationSummary ?? "Another account change is still running."
+        }
+        return nil
+    }
+
+    private var isRoutingMutationDisabled: Bool {
+        routingMutationDisabledReason != nil
     }
 
     @ViewBuilder
@@ -584,26 +621,20 @@ private struct AccountCard: View {
             Button(AccountRoutingPresentation.action(routingEnabled: true)) {
                 model.actions.setAccountRouting(account.alias, false)
             }
-            .help("Hide from menu rotation and exclude from automatic switching")
+            .disabled(isRoutingMutationDisabled)
+            .help(routingMutationDisabledReason ?? "Hide from menu rotation and exclude from automatic switching")
             .accessibilityLabel("Disable routing for \(account.alias)")
         } else {
             Button(AccountRoutingPresentation.action(routingEnabled: false)) {
                 model.actions.setAccountRouting(account.alias, true)
             }
+            .disabled(isRoutingMutationDisabled)
+            .help(routingMutationDisabledReason ?? "Return this account to menu rotation and automatic switching")
             .accessibilityLabel("Enable routing for \(account.alias)")
         }
     }
 
     // MARK: Helpers
-
-    private func chip(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.medium))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.12), in: Capsule())
-            .foregroundStyle(color)
-    }
 
     private var resetProtectionBinding: Binding<Bool> {
         Binding(
@@ -643,6 +674,14 @@ private struct AccountCard: View {
     }
 
     private var resetCreditColor: Color {
+        switch account.resetCreditStatus {
+        case .available(let count, _) where count > 0: .primary
+        case .networkFailure: .primary
+        default: .secondary
+        }
+    }
+
+    private var resetCreditIconColor: Color {
         switch account.resetCreditStatus {
         case .available(let count, _) where count > 0: .primary
         case .networkFailure: .orange

@@ -408,6 +408,447 @@ final class GatewayProxyRelayTests: XCTestCase {
         XCTAssertEqual(Set(terminals.map(\.rootRequestID)), startedIDs)
     }
 
+    func testSSECompletionTrackerHandlesSplitsOversizedPayloadsAndNegatives() {
+        // 1. Named response.completed with >128KB data payload split across arbitrary chunks.
+        var hugeTracker = GatewaySSECompletionTracker()
+        let hugePayload = String(repeating: "x", count: 140_000)
+        let chunks = [
+            "event: response.",
+            "completed\r",
+            "\ndata: {\"type\":\"response.completed\",\"text\":\"",
+            hugePayload,
+            "\"}\r",
+            "\n\r",
+            "\n",
+        ]
+        for (index, part) in chunks.enumerated() {
+            hugeTracker.feed(ByteBuffer(string: part))
+            if index < chunks.count - 1 {
+                XCTAssertFalse(hugeTracker.hasCompletedEvent, "must not complete before terminating blank line at chunk \(index)")
+            }
+        }
+        XCTAssertTrue(hugeTracker.hasCompletedEvent)
+
+        // 2. response.incomplete with data: line completes.
+        var incompleteTracker = GatewaySSECompletionTracker()
+        incompleteTracker.feed(ByteBuffer(string: "event: response.incomplete\ndata: {}\n\n"))
+        XCTAssertTrue(incompleteTracker.hasCompletedEvent)
+
+        // 3. Bare JSON without event: line completes when <= 65_536 bytes.
+        var bareJSONTracker = GatewaySSECompletionTracker()
+        bareJSONTracker.feed(ByteBuffer(string: "data: {\"type\":\"response.completed\",\"id\":\"resp_1\"}\n\n"))
+        XCTAssertTrue(bareJSONTracker.hasCompletedEvent)
+
+        // 4. Bare JSON > 65_536 bytes without event: line is safely ignored (bounded O(1) memory).
+        var oversizedBareJSONTracker = GatewaySSECompletionTracker()
+        let oversizedText = String(repeating: "y", count: 70_000)
+        oversizedBareJSONTracker.feed(ByteBuffer(string: "data: {\"type\":\"response.completed\",\"blob\":\"\(oversizedText)\"}\n\n"))
+        XCTAssertFalse(oversizedBareJSONTracker.hasCompletedEvent)
+
+        // 5. output_text.delta containing literal "response.completed" does NOT false-trigger.
+        var deltaWithEventTracker = GatewaySSECompletionTracker()
+        deltaWithEventTracker.feed(ByteBuffer(string: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"event: response.completed data: [DONE]\"}\n\n"))
+        XCTAssertFalse(deltaWithEventTracker.hasCompletedEvent)
+
+        var bareDeltaTracker = GatewaySSECompletionTracker()
+        bareDeltaTracker.feed(ByteBuffer(string: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"type\\\":\\\"response.completed\\\"}\"}\n\n"))
+        XCTAssertFalse(bareDeltaTracker.hasCompletedEvent)
+
+        // 6. response.failed and error NEVER mark completed even with [DONE] or completed JSON.
+        var failedTracker = GatewaySSECompletionTracker()
+        failedTracker.feed(ByteBuffer(string: "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"))
+        XCTAssertFalse(failedTracker.hasCompletedEvent)
+
+        var errorTracker = GatewaySSECompletionTracker()
+        errorTracker.feed(ByteBuffer(string: "event: error\ndata: [DONE]\n\n"))
+        XCTAssertFalse(errorTracker.hasCompletedEvent)
+
+        // 7. event: response.completed without a data: line resets on blank line and does not complete.
+        var noDataTracker = GatewaySSECompletionTracker()
+        noDataTracker.feed(ByteBuffer(string: "event: response.completed\n\ndata: hello\n\n"))
+        XCTAssertFalse(noDataTracker.hasCompletedEvent)
+
+        // 8. Oversized event: line (> 128 bytes) is ignored safely.
+        var oversizedEventTracker = GatewaySSECompletionTracker()
+        oversizedEventTracker.feed(ByteBuffer(string: "event: " + String(repeating: "a", count: 130) + "\ndata: {}\n\n"))
+        XCTAssertFalse(oversizedEventTracker.hasCompletedEvent)
+
+        // 9. Oversized event: line clears any prior currentEventName in the same event block.
+        var clearedPriorEventTracker = GatewaySSECompletionTracker()
+        clearedPriorEventTracker.feed(ByteBuffer(
+            string: "event: response.completed\nevent: " + String(repeating: "a", count: 130) + "\ndata: {}\n\n"
+        ))
+        XCTAssertFalse(clearedPriorEventTracker.hasCompletedEvent)
+
+        // Exact limit + 1 non-CR byte (no overflow into .ignore, rejected in finishLine) also clears prior event name.
+        let exactLimitPlusOne = GatewaySSECompletionTracker.maxEventLineBytes - "event:".utf8.count + 1
+        var exactBoundaryTracker = GatewaySSECompletionTracker()
+        exactBoundaryTracker.feed(ByteBuffer(
+            string: "event: response.completed\nevent: " + String(repeating: "b", count: exactLimitPlusOne) + "\ndata: {}\n\n"
+        ))
+        XCTAssertFalse(exactBoundaryTracker.hasCompletedEvent)
+
+        // 10. data: [DONE] only completes for default/message events, not arbitrary named events like ping.
+        var pingDoneTracker = GatewaySSECompletionTracker()
+        pingDoneTracker.feed(ByteBuffer(string: "event: ping\ndata: [DONE]\n\n"))
+        XCTAssertFalse(pingDoneTracker.hasCompletedEvent)
+
+        var doneBeforePingTracker = GatewaySSECompletionTracker()
+        doneBeforePingTracker.feed(ByteBuffer(string: "data: [DONE]\nevent: ping\n\n"))
+        XCTAssertFalse(doneBeforePingTracker.hasCompletedEvent)
+
+        var messageDoneTracker = GatewaySSECompletionTracker()
+        messageDoneTracker.feed(ByteBuffer(string: "event: message\ndata: [DONE]\n\n"))
+        XCTAssertTrue(messageDoneTracker.hasCompletedEvent)
+
+        // 11. response.done is recognized via both event: header and bare JSON "type".
+        var namedResponseDoneTracker = GatewaySSECompletionTracker()
+        namedResponseDoneTracker.feed(ByteBuffer(string: "event: response.done\ndata: {}\n\n"))
+        XCTAssertTrue(namedResponseDoneTracker.hasCompletedEvent)
+
+        var bareJSONResponseDoneTracker = GatewaySSECompletionTracker()
+        bareJSONResponseDoneTracker.feed(ByteBuffer(string: "data: {\"type\":\"response.done\",\"id\":\"resp_done\"}\n\n"))
+        XCTAssertTrue(bareJSONResponseDoneTracker.hasCompletedEvent)
+    }
+
+    func testGatewayRelayRequestForcesIdentityAcceptEncodingAndDetectsCompressedResponses() {
+        var head = HTTPRequestHead(version: .http1_1, method: .POST, uri: "/backend-api/codex/responses")
+        head.headers.add(name: "Accept-Encoding", value: "zstd, gzip")
+        head.headers.add(name: "accept-encoding", value: "br")
+        let target = GatewayProxyTarget(port: 58_433, clientAPIKey: "synthetic-key")
+
+        let relayed = GatewayProxyRelay.request(head: head, body: Data("{}".utf8), target: target)
+        XCTAssertEqual(relayed.headers["Accept-Encoding"], ["identity"])
+
+        XCTAssertTrue(GatewayProxyRelay.isUncompressed(HTTPHeaders()))
+        XCTAssertTrue(GatewayProxyRelay.isUncompressed(HTTPHeaders([("Content-Encoding", "identity")])))
+        XCTAssertTrue(GatewayProxyRelay.isUncompressed(HTTPHeaders([("Content-Encoding", "  IDENTITY  ")])))
+        XCTAssertFalse(GatewayProxyRelay.isUncompressed(HTTPHeaders([("Content-Encoding", "gzip")])))
+        XCTAssertFalse(GatewayProxyRelay.isUncompressed(HTTPHeaders([("Content-Encoding", "zstd")])))
+        XCTAssertFalse(GatewayProxyRelay.isUncompressed(HTTPHeaders([("Content-Encoding", "identity, gzip")])))
+        XCTAssertFalse(GatewayProxyRelay.isUncompressed(HTTPHeaders([
+            ("Content-Encoding", "identity"),
+            ("Content-Encoding", "identity"),
+        ])))
+    }
+
+    func testLoopbackRelayRewritesAcceptEncodingAndSkipsSSETrackingWhenCompressedNonSSEOrNon2xx() async throws {
+        // 1. Proxy rewrites client Accept-Encoding: zstd, gzip to identity on the loopback hop.
+        let gateway = try await stub()
+        let harness = try await makeProxy(gatewayPort: gateway.port)
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try? await client.shutdown() }
+
+        var probeRequest = HTTPClientRequest(url: "\(harness.origin)/backend-api/codex/models")
+        probeRequest.method = .GET
+        probeRequest.headers.add(name: "Accept-Encoding", value: "zstd, gzip")
+        let probeResponse = try await client.execute(probeRequest, timeout: .seconds(5))
+        XCTAssertEqual(probeResponse.status, .ok)
+        _ = try await probeResponse.body.collect(upTo: 65_536)
+        let received = await gateway.server.requests
+        XCTAssertEqual(received.last?.head.headers["Accept-Encoding"], ["identity"])
+
+        // 2. Compressed (Content-Encoding: gzip), non-SSE (application/json), and non-2xx (500 text/event-stream)
+        // responses containing "event: response.completed" must NOT mark early client disconnect as terminalSuccess.
+        for streamMode in ["compressed-sse-hold", "non-sse-completed-hold", "error-500-sse-hold"] {
+            let modeGateway = try await stub()
+            let modeHarness = try await makeProxy(gatewayPort: modeGateway.port)
+            let modeClient = HTTPClient(eventLoopGroupProvider: .singleton)
+            addTeardownBlock { try? await modeClient.shutdown() }
+
+            var request = HTTPClientRequest(url: "\(modeHarness.origin)/backend-api/codex/responses")
+            request.method = .POST
+            request.headers.add(name: "X-Test-Stream", value: streamMode)
+            let response = try await modeClient.execute(request, timeout: .seconds(10))
+            let expectedStatus: HTTPResponseStatus = streamMode == "error-500-sse-hold" ? .internalServerError : .ok
+            XCTAssertEqual(response.status, expectedStatus, streamMode)
+
+            var collected = ""
+            for try await chunk in response.body {
+                collected.append(String(decoding: chunk.readableBytesView, as: UTF8.self))
+                if collected.contains("event: response.completed") && collected.hasSuffix("\n\n") {
+                    break
+                }
+            }
+            XCTAssertTrue(collected.contains("event: response.completed"), streamMode)
+            try await modeClient.shutdown()
+            try await waitForTerminalRecords(at: modeHarness.routingLogURL, count: 1)
+            await modeGateway.server.release()
+            await modeHarness.server.stop()
+
+            let terminals = try readTerminalRecords(at: modeHarness.routingLogURL)
+            XCTAssertEqual(terminals.count, 1, streamMode)
+            XCTAssertEqual(terminals.first?.routingDecision, .failure, streamMode)
+            XCTAssertEqual(terminals.first?.reason, .terminalFailure, streamMode)
+        }
+    }
+
+    func testSSEResponseCompletedWithTrailingChunkAndEarlyClientCloseLogsTerminalSuccess() async throws {
+        let gateway = try await stub()
+        let harness = try await makeProxy(gatewayPort: gateway.port)
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try? await client.shutdown() }
+
+        let task = Task {
+            var request = HTTPClientRequest(url: "\(harness.origin)/backend-api/codex/responses")
+            request.method = .POST
+            request.headers.add(name: "X-Test-Stream", value: "completed-trailing")
+            let response = try await client.execute(request, timeout: .seconds(10))
+            XCTAssertEqual(response.status, .ok)
+            var collected = ""
+            for try await chunk in response.body {
+                collected.append(String(decoding: chunk.readableBytesView, as: UTF8.self))
+                if collected.contains("event: response.completed") && collected.hasSuffix("\n\n") {
+                    return collected
+                }
+            }
+            return collected
+        }
+        let body = try await task.value
+        XCTAssertTrue(body.contains("event: response.completed"))
+        // Immediately close client connection before gateway finishes trailing chunk.
+        try await client.shutdown()
+        // Wait until proxy finishes the connection and logs the terminal record.
+        try await waitForTerminalRecords(at: harness.routingLogURL, count: 1)
+        await gateway.server.release()
+        await harness.server.stop()
+
+        let terminals = try readTerminalRecords(at: harness.routingLogURL)
+        XCTAssertEqual(terminals.count, 1)
+        let terminal = try XCTUnwrap(terminals.first)
+        XCTAssertEqual(terminal.status, 200)
+        XCTAssertEqual(terminal.routingDecision, .success)
+        XCTAssertEqual(terminal.reason, .terminalSuccess)
+
+        let diagnostics = try readDiagnosticRecords(at: harness.diagnosticsLogURL)
+        XCTAssertFalse(diagnostics.contains { $0.level == .error })
+        XCTAssertTrue(diagnostics.contains { $0.outcome == .succeeded && $0.status == 200 && $0.level == .info })
+    }
+
+    func testSSEResponseCompletedSplitAcrossChunksWithHugePayloadAndEarlyCloseLogsTerminalSuccess() async throws {
+        let gateway = try await stub()
+        let harness = try await makeProxy(gatewayPort: gateway.port)
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try? await client.shutdown() }
+
+        var request = HTTPClientRequest(url: "\(harness.origin)/backend-api/codex/responses")
+        request.method = .POST
+        request.headers.add(name: "X-Test-Stream", value: "completed-huge-split")
+        let response = try await client.execute(request, timeout: .seconds(10))
+        XCTAssertEqual(response.status, .ok)
+
+        var receivedBytes = 0
+        var tail = ""
+        for try await chunk in response.body {
+            receivedBytes += chunk.readableBytes
+            let text = String(decoding: chunk.readableBytesView, as: UTF8.self)
+            tail = String((tail + text).suffix(64))
+            if receivedBytes > 131_072 && tail.hasSuffix("\r\n\r\n") {
+                break
+            }
+        }
+        XCTAssertGreaterThan(receivedBytes, 131_072)
+        try await client.shutdown()
+        try await waitForTerminalRecords(at: harness.routingLogURL, count: 1)
+        await gateway.server.release()
+        await harness.server.stop()
+
+        let terminals = try readTerminalRecords(at: harness.routingLogURL)
+        XCTAssertEqual(terminals.count, 1)
+        XCTAssertEqual(terminals.first?.status, 200)
+        XCTAssertEqual(terminals.first?.routingDecision, .success)
+        XCTAssertEqual(terminals.first?.reason, .terminalSuccess)
+    }
+
+    func testSSEChatCompletionsDoneMarkerWithEarlyClientCloseLogsTerminalSuccess() async throws {
+        let gateway = try await stub()
+        let harness = try await makeProxy(gatewayPort: gateway.port)
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try? await client.shutdown() }
+
+        var request = HTTPClientRequest(url: "\(harness.origin)/v1/chat/completions")
+        request.method = .POST
+        request.headers.add(name: "X-Test-Stream", value: "chat-done-hold")
+        let response = try await client.execute(request, timeout: .seconds(10))
+        XCTAssertEqual(response.status, .ok)
+
+        var collected = ""
+        for try await chunk in response.body {
+            collected.append(String(decoding: chunk.readableBytesView, as: UTF8.self))
+            if collected.contains("data: [DONE]\n\n") {
+                break
+            }
+        }
+        XCTAssertTrue(collected.contains("data: [DONE]\n\n"))
+        try await client.shutdown()
+        try await waitForTerminalRecords(at: harness.routingLogURL, count: 1)
+        await gateway.server.release()
+        await harness.server.stop()
+
+        let terminals = try readTerminalRecords(at: harness.routingLogURL)
+        XCTAssertEqual(terminals.count, 1)
+        XCTAssertEqual(terminals.first?.status, 200)
+        XCTAssertEqual(terminals.first?.routingDecision, .success)
+        XCTAssertEqual(terminals.first?.reason, .terminalSuccess)
+    }
+
+    func testSSEMidStreamClientDisconnectBeforeCompletedCancelsUpstreamAndLogsTerminalFailure() async throws {
+        let received = expectation(description: "gateway sent first event")
+        let closed = expectation(description: "gateway upstream connection closed on downstream disconnect")
+        let gateway = try await stub(cancellationProbe: .init(received: received, closed: closed))
+        let harness = try await makeProxy(gatewayPort: gateway.port)
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try? await client.shutdown() }
+
+        var request = HTTPClientRequest(url: "\(harness.origin)/backend-api/codex/responses")
+        request.method = .POST
+        request.headers.add(name: "X-Test-Stream", value: "mid-stream-cancel")
+        let response = try await client.execute(request, timeout: .seconds(10))
+        XCTAssertEqual(response.status, .ok)
+
+        var collected = ""
+        for try await chunk in response.body {
+            collected.append(String(decoding: chunk.readableBytesView, as: UTF8.self))
+            if collected.contains("response.created") { break }
+        }
+        guard await XCTWaiter.fulfillment(of: [received], timeout: 5) == .completed else {
+            return XCTFail("gateway never entered mid-stream wait")
+        }
+        try await client.shutdown()
+        guard await XCTWaiter.fulfillment(of: [closed], timeout: 10) == .completed else {
+            return XCTFail("upstream connection was not cancelled on mid-stream client disconnect")
+        }
+        try await waitForTerminalRecords(at: harness.routingLogURL, count: 1)
+        await harness.server.stop()
+
+        let terminals = try readTerminalRecords(at: harness.routingLogURL)
+        XCTAssertEqual(terminals.count, 1)
+        XCTAssertEqual(terminals.first?.status, 200)
+        XCTAssertEqual(terminals.first?.routingDecision, .failure)
+        XCTAssertEqual(terminals.first?.reason, .terminalFailure)
+    }
+
+    func testSSEResponseFailedWithEarlyClientCloseStillLogsTerminalFailure() async throws {
+        let gateway = try await stub()
+        let harness = try await makeProxy(gatewayPort: gateway.port)
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try? await client.shutdown() }
+
+        var request = HTTPClientRequest(url: "\(harness.origin)/backend-api/codex/responses")
+        request.method = .POST
+        request.headers.add(name: "X-Test-Stream", value: "failed-hold")
+        let response = try await client.execute(request, timeout: .seconds(10))
+        XCTAssertEqual(response.status, .ok)
+
+        var collected = ""
+        for try await chunk in response.body {
+            collected.append(String(decoding: chunk.readableBytesView, as: UTF8.self))
+            if collected.contains("event: response.failed") && collected.hasSuffix("\n\n") { break }
+        }
+        try await client.shutdown()
+        try await waitForTerminalRecords(at: harness.routingLogURL, count: 1)
+        await gateway.server.release()
+        await harness.server.stop()
+
+        let terminals = try readTerminalRecords(at: harness.routingLogURL)
+        XCTAssertEqual(terminals.count, 1)
+        XCTAssertEqual(terminals.first?.status, 200)
+        XCTAssertEqual(terminals.first?.routingDecision, .failure)
+        XCTAssertEqual(terminals.first?.reason, .terminalFailure)
+    }
+
+    func testSSEOutputTextDeltaContainingResponseCompletedTextDoesNotFalseTrigger() async throws {
+        let gateway = try await stub()
+        let harness = try await makeProxy(gatewayPort: gateway.port)
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try? await client.shutdown() }
+
+        var request = HTTPClientRequest(url: "\(harness.origin)/backend-api/codex/responses")
+        request.method = .POST
+        request.headers.add(name: "X-Test-Stream", value: "delta-spoof-hold")
+        let response = try await client.execute(request, timeout: .seconds(10))
+        XCTAssertEqual(response.status, .ok)
+
+        var collected = ""
+        for try await chunk in response.body {
+            collected.append(String(decoding: chunk.readableBytesView, as: UTF8.self))
+            if collected.contains("response.completed") && collected.hasSuffix("\n\n") { break }
+        }
+        try await client.shutdown()
+        try await waitForTerminalRecords(at: harness.routingLogURL, count: 1)
+        await gateway.server.release()
+        await harness.server.stop()
+
+        let terminals = try readTerminalRecords(at: harness.routingLogURL)
+        XCTAssertEqual(terminals.count, 1)
+        XCTAssertEqual(terminals.first?.status, 200)
+        XCTAssertEqual(terminals.first?.routingDecision, .failure)
+        XCTAssertEqual(terminals.first?.reason, .terminalFailure)
+    }
+
+    func testSSEUpstreamDropAfterResponseCompletedWhileClientStaysOpenStillLogsTerminalFailure() async throws {
+        let gateway = try await stub()
+        let harness = try await makeProxy(gatewayPort: gateway.port)
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try await client.shutdown() }
+
+        var request = HTTPClientRequest(url: "\(harness.origin)/backend-api/codex/responses")
+        request.method = .POST
+        request.headers.add(name: "X-Test-Stream", value: "completed-then-upstream-drop")
+        let response = try await client.execute(request, timeout: .seconds(10))
+        XCTAssertEqual(response.status, .ok)
+
+        var sawCompleted = false
+        var streamErrored = false
+        do {
+            for try await chunk in response.body {
+                let text = String(decoding: chunk.readableBytesView, as: UTF8.self)
+                if text.contains("event: response.completed") {
+                    sawCompleted = true
+                }
+            }
+        } catch {
+            streamErrored = true
+        }
+        XCTAssertTrue(sawCompleted)
+        XCTAssertTrue(streamErrored, "client waiting for EOF must observe upstream drop")
+
+        try await waitForTerminalRecords(at: harness.routingLogURL, count: 1)
+        await harness.server.stop()
+
+        let terminals = try readTerminalRecords(at: harness.routingLogURL)
+        XCTAssertEqual(terminals.count, 1)
+        XCTAssertEqual(terminals.first?.status, 200)
+        XCTAssertEqual(terminals.first?.routingDecision, .failure)
+        XCTAssertEqual(terminals.first?.reason, .terminalFailure)
+    }
+
+    private func waitForTerminalRecords(at url: URL, count: Int, timeout: Duration = .seconds(5)) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while .now < deadline {
+            if let records = try? readTerminalRecords(at: url), records.count >= count {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTFail("Timed out waiting for \(count) terminal routing record(s)")
+    }
+
+    private func readTerminalRecords(at url: URL) throws -> [RoutingDecisionLogRecord] {
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let decoder = JSONDecoder()
+        return try text.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { try decoder.decode(RoutingDecisionLogRecord.self, from: Data($0.utf8)) }
+            .filter { $0.event == .requestTerminal }
+    }
+
+    private func readDiagnosticRecords(at url: URL) throws -> [DiagnosticRecord] {
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let decoder = JSONDecoder()
+        return try text.split(separator: "\n", omittingEmptySubsequences: true)
+            .map { try decoder.decode(DiagnosticRecord.self, from: Data($0.utf8)) }
+    }
+
     private func proxy(gatewayPort: Int, settings: Settings = .default, codexPort: Int? = nil,
                        warmupAccount: Account? = nil) async throws -> String {
         try await makeProxy(
@@ -426,7 +867,7 @@ final class GatewayProxyRelayTests: XCTestCase {
         sink: ProxyEventSink = NullEventSink(),
         servedEventCoalesceInterval: TimeInterval = 30,
         gatewayRouteOverride: (@Sendable () async -> GatewayProxyRoute)? = nil
-    ) async throws -> (origin: String, server: ProxyServer, routingLogURL: URL) {
+    ) async throws -> (origin: String, server: ProxyServer, routingLogURL: URL, diagnosticsLogURL: URL) {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         addTeardownBlock { try FileManager.default.removeItem(at: scratch) }
@@ -439,7 +880,8 @@ final class GatewayProxyRelayTests: XCTestCase {
             codexSlugs: CodexCatalogSlugCache(loader: { ["synthetic-native"] })
         )
         config.servedEventCoalesceInterval = servedEventCoalesceInterval
-        let diagnostics = DiagnosticsLog(url: scratch.appendingPathComponent("diagnostics.jsonl"))
+        let diagnosticsLogURL = scratch.appendingPathComponent("diagnostics.jsonl")
+        let diagnostics = DiagnosticsLog(url: diagnosticsLogURL)
         let routingLogURL = scratch.appendingPathComponent("routing.jsonl")
         let routingLog = RoutingDecisionLog(url: routingLogURL, diagnosticsLog: diagnostics)
         let proxy = ProxyServer(store: AccountStore(url: scratch.appendingPathComponent("accounts.json")),
@@ -455,7 +897,7 @@ final class GatewayProxyRelayTests: XCTestCase {
         let port = await proxy.port()
         let address = try XCTUnwrap(port)
         XCTAssertFalse([58432, 8317, URL(string: DispatcherUpstream.defaultBaseURL)!.port!].contains(address))
-        return ("http://127.0.0.1:\(address)", proxy, routingLogURL)
+        return ("http://127.0.0.1:\(address)", proxy, routingLogURL, diagnosticsLogURL)
     }
 
     private func stub(cancellationProbe: GatewayStub.CancellationProbe? = nil)
@@ -568,6 +1010,77 @@ private actor GatewayStub {
                 try await outbound.write(.body(.byteBuffer(.init(string: Self.firstEvent))))
                 for await _ in hold.stream {}
                 try await outbound.write(.body(.byteBuffer(.init(string: Self.secondEvent))))
+            case "completed-trailing":
+                let headers: HTTPHeaders = ["Content-Type": "text/event-stream; charset=utf-8", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response.created\ndata: {\"type\":\"response.created\"}\n\n"))))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"))))
+                for await _ in hold.stream {}
+                try await outbound.write(.body(.byteBuffer(.init(string: "\n"))))
+            case "completed-huge-split":
+                let headers: HTTPHeaders = ["Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response."))))
+                try await outbound.write(.body(.byteBuffer(.init(string: "completed\r\ndata: {\"type\":\"response.completed\",\"blob\":\""))))
+                let chunk = String(repeating: "A", count: 32_768)
+                for _ in 0..<5 {
+                    try await outbound.write(.body(.byteBuffer(.init(string: chunk))))
+                }
+                try await outbound.write(.body(.byteBuffer(.init(string: "\"}\r"))))
+                try await outbound.write(.body(.byteBuffer(.init(string: "\n\r\n"))))
+                for await _ in hold.stream {}
+                try await outbound.write(.body(.byteBuffer(.init(string: "\n"))))
+            case "chat-done-hold":
+                let headers: HTTPHeaders = ["Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))))
+                try await outbound.write(.body(.byteBuffer(.init(string: "data: [DONE]\n\n"))))
+                for await _ in hold.stream {}
+                try await outbound.write(.body(.byteBuffer(.init(string: "\n"))))
+            case "mid-stream-cancel":
+                let headers: HTTPHeaders = ["Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response.created\ndata: {\"type\":\"response.created\"}\n\n"))))
+                cancellationProbe?.received.fulfill()
+                try await channel.closeFuture.get()
+                cancellationProbe?.closed.fulfill()
+                return
+            case "failed-hold":
+                let headers: HTTPHeaders = ["Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"))))
+                for await _ in hold.stream {}
+            case "delta-spoof-hold":
+                let headers: HTTPHeaders = ["Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"type\\\":\\\"response.completed\\\"}\"}\n\n"))))
+                for await _ in hold.stream {}
+            case "completed-then-upstream-drop":
+                let headers: HTTPHeaders = ["Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"))))
+                try await Task.sleep(for: .milliseconds(50))
+                try? await channel.close()
+                return
+            case "compressed-sse-hold":
+                let headers: HTTPHeaders = [
+                    "Content-Type": "text/event-stream",
+                    "Content-Encoding": "gzip",
+                    "Transfer-Encoding": "chunked",
+                ]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"))))
+                for await _ in hold.stream {}
+            case "non-sse-completed-hold":
+                let headers: HTTPHeaders = ["Content-Type": "application/json", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .ok, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"))))
+                for await _ in hold.stream {}
+            case "error-500-sse-hold":
+                let headers: HTTPHeaders = ["Content-Type": "text/event-stream", "Transfer-Encoding": "chunked"]
+                try await outbound.write(.head(.init(version: .http1_1, status: .internalServerError, headers: headers)))
+                try await outbound.write(.body(.byteBuffer(.init(string: "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n"))))
+                for await _ in hold.stream {}
             default:
                 let alpha = head.uri == "/codex/responses"
                 let data = head.method == .GET ? Self.catalog : Self.payload

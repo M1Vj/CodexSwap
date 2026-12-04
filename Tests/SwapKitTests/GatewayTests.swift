@@ -55,7 +55,62 @@ final class GatewayTests: XCTestCase {
             XCTAssertNil(account.disabled)
             XCTAssertNil(account.failed)
             XCTAssertNil(account.quota)
+            XCTAssertNil(account.priority)
+            XCTAssertNil(account.weight)
+            XCTAssertNil(account.status)
+            XCTAssertNil(account.statusMessage)
             XCTAssertTrue(account.modelQuotas.isEmpty)
+        }
+    }
+
+    func testDecodesPriorityWeightStatusAndSanitizesStatusMessage() async throws {
+        let overlongMessage = String(repeating: "m", count: 220)
+        let overlongStatus = String(repeating: "s", count: 49)
+        let splitKey = Self.key.prefix(10) + "\n" + Self.key.dropFirst(10)
+        let body = """
+        {"files":[
+          {"id":"valid-1","type":"codex","email":"valid@example.test","priority":0,"weight":1,"status":"active","status_message":""},
+          {"id":"valid-2","type":"claude","priority":7,"weight":1000000,"status":"error","status_message":"quota exceeded\\r\\nretry in 5m\\n"},
+          {"id":"overlong-msg","type":"codex","priority":2,"weight":42,"status":"disabled","status_message":"\(overlongMessage)"},
+          {"id":"invalid-bounds","type":"antigravity","priority":-1,"weight":0,"status":"\(overlongStatus)","status_message":"contains \(Self.key) secret"},
+          {"id":"invalid-controls","type":"codex","weight":1000001,"status":"active\\n","status_message":"escape\\u001bcode"},
+          {"id":"split-secret","type":"codex","status":"\(Self.key)","status_message":"\(splitKey)"}
+        ]}
+        """
+        try await withStub([Self.credentials: .ok(body)]) { endpoint in
+            let snapshot = try await Self.client(endpoint).snapshot()
+            XCTAssertEqual(snapshot.status, .reachable)
+            XCTAssertEqual(snapshot.accounts.count, 6)
+
+            XCTAssertEqual(snapshot.accounts[0].priority, 0)
+            XCTAssertEqual(snapshot.accounts[0].weight, 1)
+            XCTAssertEqual(snapshot.accounts[0].status, "active")
+            XCTAssertNil(snapshot.accounts[0].statusMessage)
+
+            XCTAssertEqual(snapshot.accounts[1].priority, 7)
+            XCTAssertEqual(snapshot.accounts[1].weight, 1_000_000)
+            XCTAssertEqual(snapshot.accounts[1].status, "error")
+            XCTAssertEqual(snapshot.accounts[1].statusMessage, "quota exceeded retry in 5m")
+
+            XCTAssertEqual(snapshot.accounts[2].priority, 2)
+            XCTAssertEqual(snapshot.accounts[2].weight, 42)
+            XCTAssertEqual(snapshot.accounts[2].status, "disabled")
+            let capped = try XCTUnwrap(snapshot.accounts[2].statusMessage)
+            XCTAssertLessThanOrEqual(capped.utf8.count, 160)
+            XCTAssertEqual(capped.utf8.count, 160)
+
+            XCTAssertNil(snapshot.accounts[3].priority)
+            XCTAssertNil(snapshot.accounts[3].weight)
+            XCTAssertNil(snapshot.accounts[3].status)
+            XCTAssertNil(snapshot.accounts[3].statusMessage)
+
+            XCTAssertNil(snapshot.accounts[4].weight)
+            XCTAssertNil(snapshot.accounts[4].status)
+            XCTAssertNil(snapshot.accounts[4].statusMessage)
+
+            XCTAssertNil(snapshot.accounts[5].status)
+            XCTAssertNil(snapshot.accounts[5].statusMessage)
+            XCTAssertFalse(String(reflecting: snapshot).contains(Self.key))
         }
     }
 

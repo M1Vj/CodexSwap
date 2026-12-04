@@ -92,27 +92,38 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectab
     public let recentRequests: [GatewayRequestBucket]
     public let quota: GatewayQuota?
     public let modelQuotas: [String: GatewayQuota]
+    public let priority: Int?
+    public let weight: Int?
+    public let status: String?
+    public let statusMessage: String?
     let credentialName: String?
     let authIndex: String?
     public var canManage: Bool { credentialName != nil }
+    public var hasAuthIndex: Bool { !(authIndex ?? "").isEmpty }
     public var customMirror: Mirror {
         Mirror(self, children: ["id": id, "provider": provider, "email": email as Any,
-                                "disabled": disabled as Any, "canManage": canManage])
+                                "disabled": disabled as Any, "priority": priority as Any,
+                                "weight": weight as Any, "status": status as Any,
+                                "statusMessage": statusMessage as Any, "canManage": canManage,
+                                "hasAuthIndex": hasAuthIndex])
     }
 
     public init(
         id: String, provider: String, email: String? = nil, disabled: Bool? = nil, success: Int? = nil,
         failed: Int? = nil, recentRequests: [GatewayRequestBucket] = [],
-        quota: GatewayQuota? = nil, modelQuotas: [String: GatewayQuota] = [:]
+        quota: GatewayQuota? = nil, modelQuotas: [String: GatewayQuota] = [:],
+        priority: Int? = nil, weight: Int? = nil, status: String? = nil, statusMessage: String? = nil
     ) {
         self.init(id: id, provider: provider, email: email, disabled: disabled, success: success, failed: failed,
                   recentRequests: recentRequests, quota: quota, modelQuotas: modelQuotas,
+                  priority: priority, weight: weight, status: status, statusMessage: statusMessage,
                   credentialName: nil, authIndex: nil)
     }
 
     init(
         id: String, provider: String, email: String?, disabled: Bool?, success: Int?, failed: Int?,
         recentRequests: [GatewayRequestBucket], quota: GatewayQuota?, modelQuotas: [String: GatewayQuota],
+        priority: Int? = nil, weight: Int? = nil, status: String? = nil, statusMessage: String? = nil,
         credentialName: String?, authIndex: String?
     ) {
         self.id = id
@@ -124,6 +135,10 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectab
         self.recentRequests = recentRequests
         self.quota = quota
         self.modelQuotas = modelQuotas
+        self.priority = priority
+        self.weight = weight
+        self.status = status
+        self.statusMessage = statusMessage
         self.credentialName = credentialName
         self.authIndex = authIndex
     }
@@ -255,7 +270,7 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
         return signature.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func session(requestTimeout: TimeInterval = 5) -> URLSession {
+    static func session(requestTimeout: TimeInterval = 5) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
@@ -276,15 +291,36 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
 
     func accountManagement() throws -> GatewayAccountManagement {
         guard embeddedInstanceSecret != nil else { throw GatewayError.unavailable }
-        return GatewayAccountManagement { method, path, query, body in
-            let (data, _) = try await request(path: path, method: method, query: query, body: body,
-                                              accountOperation: true)
-            return data
-        }
+        return GatewayAccountManagement(
+            request: { method, path, query, body in
+                let timeout: TimeInterval = path == "models/refresh" ? 15 : 5
+                let (data, _) = try await request(
+                    path: path, method: method, query: query, body: body,
+                    accountOperation: true, timeout: timeout
+                )
+                return data
+            },
+            responseRequest: { method, path, query, body in
+                let timeout: TimeInterval = path == "credentials/verify" ? 20 : 5
+                let (data, http) = try await request(
+                    path: path, method: method, query: query, body: body,
+                    accountOperation: true, acceptingErrorBodies: true, timeout: timeout
+                )
+                return (http.statusCode, data)
+            },
+            redactedSecret: managementKey
+        )
     }
 
-    private func request(path: String, method: String, query: [URLQueryItem], body: Data?,
-                         accountOperation: Bool = false) async throws -> (Data, HTTPURLResponse) {
+    private func request(
+        path: String,
+        method: String,
+        query: [URLQueryItem],
+        body: Data?,
+        accountOperation: Bool = false,
+        acceptingErrorBodies: Bool = false,
+        timeout: TimeInterval = 5
+    ) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         let route = endpoint.appending(path: "v8/management/\(path)")
         guard var components = URLComponents(url: route, resolvingAgainstBaseURL: false) else {
@@ -314,13 +350,15 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
             // The public initializer connects to independently managed CLIProxyAPI servers.
             request.setValue("Bearer \(managementKey)", forHTTPHeaderField: "Authorization")
         }
-        let session = Self.session()
+        let session = Self.session(requestTimeout: timeout)
         defer { session.invalidateAndCancel() }
 
         do {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { throw GatewayError.invalidResponse }
-            try Self.checkStatus(http.statusCode, accountOperation: accountOperation)
+            if !acceptingErrorBodies {
+                try Self.checkStatus(http.statusCode, accountOperation: accountOperation)
+            }
             var body = Data()
             for try await byte in bytes {
                 guard body.count < 4 * 1024 * 1024 else { throw GatewayError.invalidResponse }
@@ -392,9 +430,15 @@ private struct Credential: Decodable {
     let recentRequests: [GatewayRequestBucket]
     let quota: Observation?
     let modelQuotas: [String: Observation]
+    let priority: Int?
+    let weight: Int?
+    let status: String?
+    let statusMessage: String?
 
     private enum CodingKeys: String, CodingKey {
         case id, name, source, provider, type, email, disabled, success, failed, quota
+        case priority, weight, status
+        case statusMessage = "status_message"
         case authIndex = "auth_index"
         case runtimeOnly = "runtime_only"
         case recentRequests = "recent_requests"
@@ -416,6 +460,10 @@ private struct Credential: Decodable {
         recentRequests = (try? fields.decode([GatewayRequestBucket].self, forKey: .recentRequests)) ?? []
         quota = try? fields.decode(Observation.self, forKey: .quota)
         modelQuotas = (try? fields.decode([String: Observation].self, forKey: .modelQuotas)) ?? [:]
+        priority = try? fields.decode(Int.self, forKey: .priority)
+        weight = try? fields.decode(Int.self, forKey: .weight)
+        status = try? fields.decode(String.self, forKey: .status)
+        statusMessage = try? fields.decode(String.self, forKey: .statusMessage)
     }
 
     func account(index: Int, excluding key: String) -> GatewayAccount {
@@ -440,12 +488,48 @@ private struct Credential: Decodable {
         return GatewayAccount(
             id: accountID, provider: provider, email: safeEmail, disabled: disabled,
             success: nonnegative(success), failed: nonnegative(failed), recentRequests: buckets,
-            quota: quota?.projected, modelQuotas: models, credentialName: file,
+            quota: quota?.projected, modelQuotas: models,
+            priority: nonnegative(priority),
+            weight: validWeight(weight),
+            status: safe(status, limit: 48, excluding: key, pattern: #"^[a-zA-Z0-9_.-]+$"#),
+            statusMessage: safeMessage(statusMessage, limit: 160, excluding: key),
+            credentialName: file,
             authIndex: safe(authIndex, limit: 128, excluding: key, pattern: #"^[a-zA-Z0-9_-]+$"#)
         )
     }
 
     private func nonnegative(_ value: Int?) -> Int? { value.flatMap { $0 >= 0 ? $0 : nil } }
+
+    private func validWeight(_ value: Int?) -> Int? { value.flatMap { (1...1_000_000).contains($0) ? $0 : nil } }
+
+    private func safeMessage(_ value: String?, limit: Int, excluding key: String) -> String? {
+        guard let value, !value.contains(key) else { return nil }
+        let withoutNewlines = value.components(separatedBy: .newlines).joined()
+        guard !withoutNewlines.contains(key) else { return nil }
+        let collapsed = value
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty,
+              !collapsed.contains(key),
+              !collapsed.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            return nil
+        }
+        guard collapsed.utf8.count <= limit else {
+            var truncated = ""
+            var byteCount = 0
+            for character in collapsed {
+                let count = character.utf8.count
+                guard byteCount + count <= limit else { break }
+                truncated.append(character)
+                byteCount += count
+            }
+            let trimmed = truncated.trimmingCharacters(in: .whitespaces)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return collapsed
+    }
 
     private func safe(_ value: String?, limit: Int, excluding key: String, pattern: String) -> String? {
         guard let value, value.utf8.count <= limit, !value.contains(key),

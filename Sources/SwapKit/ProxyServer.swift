@@ -1727,7 +1727,18 @@ public actor ProxyServer {
                             if shouldPublishServedActivity {
                                 await self.publishServedActivity(Self.gatewayActivityAlias, mode: mode)
                             }
-                            try await GatewayProxyRelay.write(response, to: outbound)
+                            let writeResult = try await GatewayProxyRelay.write(
+                                response, to: outbound, cancellation: gatewayCancellation
+                            )
+                            if writeResult == .completedBeforeClientDisconnect {
+                                await self.recordGatewayRoutingTerminalIfNeeded(
+                                    rootRequestID: rootRequestID,
+                                    attemptCount: 1,
+                                    status: status,
+                                    outcome: .success
+                                )
+                                throw CancellationError()
+                            }
                         }
                     } catch {
                         await self.recordGatewayRoutingTerminalIfNeeded(
