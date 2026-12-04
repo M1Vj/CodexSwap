@@ -25,6 +25,11 @@ final class ProxyConnectionPoolTests: XCTestCase {
             await store.upsert(Account(alias: "a", accountID: "a", accessToken: "test-token"))
             var config = ProxyServer.Config()
             config.upstream = upstreamURL
+            config.dispatcherCatalog = DispatcherCatalogCache(
+                ttlSeconds: 60,
+                upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+                codexSlugs: CodexCatalogSlugCache(loader: { [] })
+            )
             let runningServer = ProxyServer(store: store, config: config, settingsProvider: { .default })
             server = runningServer
             try await runningServer.start()

@@ -226,6 +226,11 @@ final class QuotaSafetyRegressionTests: XCTestCase {
         await store.upsert(Account(alias: "alpha", accountID: "alpha", accessToken: "token"))
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
         let decisions = QuotaSafetyDecisionCount()
         let server = ProxyServer(
             store: store,
@@ -276,6 +281,11 @@ final class QuotaSafetyRegressionTests: XCTestCase {
         await store.upsert(Account(alias: "alpha", accountID: "alpha", accessToken: "token"))
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
         var settings = Settings.default
         settings.interactiveExhaustionPolicy = .stopAndNotify
         let configuredSettings = settings
@@ -366,6 +376,11 @@ final class QuotaSafetyRegressionTests: XCTestCase {
         await store.upsert(Account(alias: "alpha", accountID: "alpha", accessToken: "token", refreshToken: "refresh"))
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
         var settings = Settings.default
         settings.interactiveExhaustionPolicy = .resetCurrentFirst
         let configuredSettings = settings

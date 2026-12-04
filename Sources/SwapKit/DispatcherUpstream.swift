@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import AsyncHTTPClient
 
@@ -35,6 +36,9 @@ public struct DispatcherUpstream: Sendable {
     /// codex lane is never degraded.
     public func models(httpClient: HTTPClient) async -> [BridgedModel] {
         guard let base = BridgedModel.validatedBaseURL(baseURL) else { return [] }
+        // AsyncHTTPClient retries TCP connect refusal for up to the request timeout by default.
+        // Fast-fail when a loopback dispatcher port is not listening so Codex traffic never stalls.
+        if !Self.loopbackListenerAcceptsConnections(base) { return [] }
         var request = HTTPClientRequest(url: base.appendingPathComponent("codex/models").absoluteString)
         request.method = .GET
         for (name, value) in Self.identityHeaders() {
@@ -48,6 +52,76 @@ public struct DispatcherUpstream: Sendable {
         } catch {
             return []
         }
+    }
+
+    /// Returns `true` for non-loopback URLs (leaving reachability to `httpClient`), or
+    /// performs a bounded non-blocking loopback TCP connect probe so `ECONNREFUSED` fails in <1ms.
+    static func loopbackListenerAcceptsConnections(_ url: URL) -> Bool {
+        guard let rawHost = url.host?.lowercased() else { return false }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let isIPv6Loopback = host == "::1"
+        let isIPv4Loopback = host == "127.0.0.1"
+        let isLocalhost = host == "localhost"
+        guard isIPv4Loopback || isIPv6Loopback || isLocalhost else { return true }
+        let rawPort = url.port ?? (url.scheme?.lowercased() == "https" ? 443 : 80)
+        guard (1...65_535).contains(rawPort) else { return false }
+        let port = UInt16(rawPort)
+        if isLocalhost {
+            return probeTCPv4(address: "127.0.0.1", port: port) || probeTCPv6Loopback(port: port)
+        }
+        return isIPv6Loopback ? probeTCPv6Loopback(port: port) : probeTCPv4(address: host, port: port)
+    }
+
+    private static func probeTCPv4(address: String, port: UInt16) -> Bool {
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, address, &addr.sin_addr) == 1 else { return false }
+        return probeSocket(family: AF_INET) { fd in
+            withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    private static func probeTCPv6Loopback(port: UInt16) -> Bool {
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_port = port.bigEndian
+        addr.sin6_addr = in6addr_loopback
+        return probeSocket(family: AF_INET6) { fd in
+            withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+        }
+    }
+
+    private static func probeSocket(family: Int32, connect: (Int32) -> Int32) -> Bool {
+        let fd = Darwin.socket(family, SOCK_STREAM, 0)
+        guard fd >= 0 else { return true }
+        defer { Darwin.close(fd) }
+        _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        let flags = Darwin.fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        if connect(fd) == 0 { return true }
+        let connectErrno = errno
+        if connectErrno == ECONNREFUSED || connectErrno == EADDRNOTAVAIL || connectErrno == ENETUNREACH {
+            return false
+        }
+        guard connectErrno == EINPROGRESS else { return true }
+        var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let ready = Darwin.poll(&descriptor, 1, 100)
+        guard ready > 0 else { return ready == 0 }
+        var soError: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length) == 0 else { return true }
+        return soError == 0
     }
 
     public static func parseModels(body: Data, baseURL: String) -> [BridgedModel] {
@@ -242,6 +316,7 @@ public actor DispatcherCatalogCache {
 
     private var cached: [BridgedModel] = []
     private var cachedAt: Date?
+    private var inFlight: Task<[BridgedModel], Never>?
     private let ttlSeconds: TimeInterval
     private let upstream: DispatcherUpstream
     private let codexSlugs: CodexCatalogSlugCache
@@ -260,9 +335,21 @@ public actor DispatcherCatalogCache {
         if let cachedAt, Date().timeIntervalSince(cachedAt) < ttlSeconds {
             return cached
         }
-        let fresh = await upstream.models(httpClient: httpClient)
-        cached = fresh
-        cachedAt = Date()
+        let task: Task<[BridgedModel], Never>
+        if let existing = inFlight {
+            task = existing
+        } else {
+            let upstream = self.upstream
+            let created = Task { await upstream.models(httpClient: httpClient) }
+            inFlight = created
+            task = created
+        }
+        let fresh = await task.value
+        if inFlight == task {
+            inFlight = nil
+            cached = fresh
+            cachedAt = Date()
+        }
         return fresh
     }
 
@@ -273,6 +360,7 @@ public actor DispatcherCatalogCache {
         httpClient: HTTPClient
     ) async -> [BridgedModel] {
         let dispatcher = await models(httpClient: httpClient)
+        guard !dispatcher.isEmpty else { return settings.bridgedModels }
         return Self.routableBridgedModels(
             declared: settings.bridgedModels,
             dispatcher: dispatcher,
@@ -284,6 +372,7 @@ public actor DispatcherCatalogCache {
     /// routable set so Codex never lists a model the proxy would not route.
     public func routableDispatcherModels(httpClient: HTTPClient) async -> [BridgedModel] {
         let dispatcher = await models(httpClient: httpClient)
+        guard !dispatcher.isEmpty else { return [] }
         return Self.routableBridgedModels(
             declared: [],
             dispatcher: dispatcher,
