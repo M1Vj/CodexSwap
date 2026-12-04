@@ -53,15 +53,16 @@ final class GatewayRelayCancellation: @unchecked Sendable {
     }
 
     func run(_ operation: @escaping @Sendable () async throws -> Void) async throws {
-        let task = lock.withLock {
+        let task: Task<Void, Error>? = lock.withLock {
+            guard !closed else { return nil }
             let task = Task {
                 try Task.checkCancellation()
                 try await operation()
             }
             active = task
-            if closed { task.cancel() }
             return task
         }
+        guard let task else { throw CancellationError() }
         defer { lock.withLock { active = nil } }
         try await withTaskCancellationHandler {
             try await task.value
