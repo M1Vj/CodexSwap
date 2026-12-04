@@ -476,7 +476,15 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(phase2Plan.accounts, phase1Journal.accounts)
         XCTAssertEqual(fixture.runtime.events, [])
 
-        let phase2Applied = await fixture.makeOrchestrator(diagnosticsLog: diagLog).run(.apply)
+        let rejectedEngineSwitch = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: false
+        )
+        XCTAssertEqual(rejectedEngineSwitch.failureCode, CutoverError.invalidState.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+
+        let phase2Applied = await fixture.makeOrchestrator(diagnosticsLog: diagLog).run(
+            .apply, expectedApplyLocalProxyAdoption: true
+        )
         XCTAssertEqual(phase2Applied.status, .applied)
         XCTAssertNil(phase2Applied.failureCode)
         XCTAssertEqual(phase2Applied.steps, [.localProxy, .finalize])
@@ -1175,6 +1183,35 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         })
         XCTAssertEqual(phase2Fixture.runtime.disabledServices, ["fixture-gateway", "fixture-proxy"])
         XCTAssertEqual(phase2Fixture.runtime.gatewaySettings.engine, .gateway)
+    }
+
+    func testGivenStaleLocalProxyAdoptionConfirmationWhenPhase1RolledBackThenApplyRefusesFullCutover() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let journalDir = fixture.journalURL.deletingLastPathComponent()
+        let phase1 = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase1.status, .applied)
+        let phase1Journal = try XCTUnwrap(CutoverJournal.read(in: journalDir))
+        try writePhase2LocalConfig(for: fixture, existing: phase1Journal.configuration)
+        fixture.runtime.setLocalProxyPort(49_155)
+
+        let adoptionPlan = await fixture.makeOrchestrator().run(.plan)
+        XCTAssertEqual(adoptionPlan.steps, [.localProxy, .finalize])
+
+        let rollback = await fixture.makeOrchestrator().run(.rollback)
+        XCTAssertEqual(rollback.status, .rolledBack)
+        let priorJournal = try Data(contentsOf: fixture.journalURL)
+        let priorSettings = fixture.runtime.gatewaySettings
+        let priorAccounts = fixture.runtime.importedNames
+        fixture.runtime.clearEvents()
+
+        let rejected = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.invalidState.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(fixture.runtime.gatewaySettings, priorSettings)
+        XCTAssertEqual(fixture.runtime.importedNames, priorAccounts)
+        XCTAssertEqual(try Data(contentsOf: fixture.journalURL), priorJournal)
     }
 
     func testGivenLocalProxyAdoptionOnlyRollbackWhenPhase2AlreadySettledThenRefusesWithInvalidStateWithoutTouchingPhase1() async throws {

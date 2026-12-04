@@ -239,7 +239,8 @@ public actor CutoverOrchestrator {
 
     public func run(
         _ operation: CutoverOperation,
-        expectingLocalProxyAdoptionOnly: Bool = false
+        expectingLocalProxyAdoptionOnly: Bool = false,
+        expectedApplyLocalProxyAdoption: Bool? = nil
     ) async -> CutoverPlan {
         let startedAt = ContinuousClock.now
         let runCorrelationID = UUID()
@@ -290,14 +291,20 @@ public actor CutoverOrchestrator {
             switch existing?.status {
             case .applied:
                 if let adopted = try await phase2Candidate(from: existing!) {
+                    guard expectedApplyLocalProxyAdoption != false else { throw CutoverError.invalidState }
                     journal = adopted
                     adoptedPhase2 = true
                     try save(journal)
                 } else {
+                    guard expectedApplyLocalProxyAdoption != true else { throw CutoverError.invalidState }
                     return report(existing!, for: operation)
                 }
             case .applying:
                 journal = existing!
+                if let expectedApplyLocalProxyAdoption,
+                   expectedApplyLocalProxyAdoption != (journal.phase2Baseline != nil) {
+                    throw CutoverError.invalidState
+                }
                 if let baseline = journal.phase2Baseline {
                     adoptedPhase2 = true
                     guard let loaded = try CutoverConfiguration.loadLocalProxyAdoption(configurationURL),
@@ -312,6 +319,8 @@ public actor CutoverOrchestrator {
             case .rollingBack, .rollbackFailed:
                 throw CutoverError.invalidState
             default:
+                // A confirmation for local-proxy adoption never permits full cutover.
+                guard expectedApplyLocalProxyAdoption != true else { throw CutoverError.invalidState }
                 journal = try await prepare()
                 if journal.accounts.conflict > 0 {
                     return failedPlan(operation: operation, error: .accountConflict,

@@ -305,7 +305,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func runCutover(
         _ operation: CutoverOperation,
-        expectingLocalProxyAdoptionOnly: Bool = false
+        expectingLocalProxyAdoptionOnly: Bool = false,
+        expectedApplyLocalProxyAdoption: Bool? = nil
     ) async -> CutoverPlan {
         if operation == .plan {
             if cutoverActive, let progress = cutover.activeProgress() { return progress }
@@ -337,7 +338,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cutoverProgress = startCutoverProgressUpdates()
         let result = await cutover.run(
             operation,
-            expectingLocalProxyAdoptionOnly: expectingLocalProxyAdoptionOnly
+            expectingLocalProxyAdoptionOnly: expectingLocalProxyAdoptionOnly,
+            expectedApplyLocalProxyAdoption: expectedApplyLocalProxyAdoption
         )
         cutoverProgress?.cancel()
         cutoverProgress = nil
@@ -462,14 +464,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func runCutoverWithOutcome(
         _ initialOperation: CutoverOperation,
-        expectingLocalProxyAdoptionOnly: Bool = false
+        expectingLocalProxyAdoptionOnly: Bool = false,
+        expectedApplyLocalProxyAdoption: Bool? = nil
     ) async {
         var operation: CutoverOperation? = initialOperation
-        var localProxyAdoptionOnly = expectingLocalProxyAdoptionOnly
+        var localProxyAdoptionOnly = expectingLocalProxyAdoptionOnly || expectedApplyLocalProxyAdoption == true
         while let current = operation {
             let result = await runCutover(
                 current,
-                expectingLocalProxyAdoptionOnly: current == .rollback && localProxyAdoptionOnly
+                expectingLocalProxyAdoptionOnly: current == .rollback && localProxyAdoptionOnly,
+                expectedApplyLocalProxyAdoption: current == .apply ? expectedApplyLocalProxyAdoption : nil
             )
             if await presentCutoverOutcome(result) {
                 operation = .rollback
@@ -544,7 +548,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             confirm.keyEquivalent = ""
             confirm.hasDestructiveAction = true
             guard await self.presentCutoverAlert(alert) == .alertSecondButtonReturn else { return }
-            await self.runCutoverWithOutcome(.apply)
+            await self.runCutoverWithOutcome(
+                .apply,
+                expectedApplyLocalProxyAdoption: CutoverPresentation.isLocalProxyAdoption(plan)
+            )
         }
     }
 
