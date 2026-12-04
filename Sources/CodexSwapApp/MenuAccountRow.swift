@@ -206,6 +206,34 @@ enum MenuAccountPresentation {
         guard let estimate, estimate.isFinite, estimate >= 0 else { return nil }
         return String(format: "~$%.2f", estimate)
     }
+
+    /// Stretches fluid custom views (and recurses into submenus) to match the resolved
+    /// `NSMenu` width whenever native items widen the menu past the initial row width.
+    @MainActor
+    static func synchronizeCustomViewWidths(in menu: NSMenu) {
+        menu.update()
+        let targetWidth = ceil(menu.size.width)
+        if targetWidth > 0 {
+            for item in menu.items {
+                if let fluid = item.view as? any MenuWidthSynchronizable {
+                    fluid.synchronizeToMenuWidth(targetWidth)
+                } else if let view = item.view, view.autoresizingMask.contains(.width), view.frame.width < targetWidth {
+                    view.setFrameSize(NSSize(width: targetWidth, height: view.frame.height))
+                    view.layoutSubtreeIfNeeded()
+                }
+            }
+        }
+        for item in menu.items {
+            if let submenu = item.submenu {
+                synchronizeCustomViewWidths(in: submenu)
+            }
+        }
+    }
+}
+
+@MainActor
+protocol MenuWidthSynchronizable: NSView {
+    func synchronizeToMenuWidth(_ width: CGFloat)
 }
 
 private struct MenuUsageWindow: View {
@@ -256,9 +284,44 @@ struct MenuSummaryView: View {
 
     @MainActor
     func makeMenuView(width: CGFloat) -> NSView {
-        let hosting = NSHostingView(rootView: self.frame(width: width))
-        hosting.frame = NSRect(x: 0, y: 0, width: width, height: ceil(hosting.fittingSize.height))
-        return hosting
+        MenuFluidContainer(content: self, initialWidth: width)
+    }
+}
+
+@MainActor
+final class MenuFluidContainer: NSView, MenuWidthSynchronizable {
+    private let hostingView: NSView
+    private let measureHeight: @MainActor (CGFloat) -> CGFloat
+
+    init<Content: View>(content: Content, initialWidth: CGFloat, minimumHeight: CGFloat = 1) {
+        let measure: @MainActor (CGFloat) -> CGFloat = { width in
+            max(minimumHeight, ceil(NSHostingView(rootView: content.frame(width: width)).fittingSize.height))
+        }
+        let hosting = NSHostingView(rootView: content.frame(maxWidth: .infinity, alignment: .leading))
+        hosting.sizingOptions = []
+        self.hostingView = hosting
+        self.measureHeight = measure
+        super.init(frame: NSRect(x: 0, y: 0, width: initialWidth, height: measure(initialWidth)))
+        autoresizingMask = [.width]
+        hosting.frame = bounds
+        hosting.autoresizingMask = [.width, .height]
+        addSubview(hosting)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    override func layout() {
+        super.layout()
+        hostingView.frame = bounds
+    }
+
+    func synchronizeToMenuWidth(_ width: CGFloat) {
+        guard width > frame.width else { return }
+        setFrameSize(NSSize(width: width, height: measureHeight(width)))
+        layoutSubtreeIfNeeded()
     }
 }
 
@@ -314,7 +377,9 @@ extension HealthTier {
 /// AppKit container that hosts a SwiftUI row inside an NSMenuItem and forwards clicks
 /// to the menu action (custom views do not activate items by themselves).
 @MainActor
-final class MenuRowContainer: NSView, NSMenuItemValidation {
+final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchronizable {
+    private let row: MenuAccountRow
+    private let hostingView: NSView
     private var onSelect: (() -> Void)?
     private var onDoubleClick: (() -> Void)?
     private let rowIsEnabled: Bool
@@ -324,15 +389,21 @@ final class MenuRowContainer: NSView, NSMenuItemValidation {
     }
 
     init(row: MenuAccountRow, width: CGFloat, isEnabled: Bool, onSelect: @escaping () -> Void, onDoubleClick: (() -> Void)? = nil) {
+        self.row = row
         self.onSelect = onSelect
         self.onDoubleClick = onDoubleClick
         self.rowIsEnabled = isEnabled
         self.rowAllowsSingleClickSelection = row.allowsSingleClickSelection
         let finalWidth = max(280, min(width, 400))
-        // Measure at the actual menu width so wrapped dates never lose their last line.
-        let hosting = NSHostingView(rootView: row.frame(width: finalWidth))
-        let height = max(36, ceil(hosting.fittingSize.height))
+        // Measure at the initial menu width so wrapped dates never lose their last line,
+        // while keeping the live hosted SwiftUI row fluid when NSMenu widens past it.
+        let measured = NSHostingView(rootView: row.frame(width: finalWidth))
+        let height = max(36, ceil(measured.fittingSize.height))
+        let hosting = NSHostingView(rootView: row.frame(maxWidth: .infinity, alignment: .leading))
+        hosting.sizingOptions = []
+        self.hostingView = hosting
         super.init(frame: NSRect(x: 0, y: 0, width: finalWidth, height: height))
+        autoresizingMask = [.width]
         wantsLayer = true
         hosting.frame = bounds
         hosting.autoresizingMask = [.width, .height]
@@ -359,6 +430,18 @@ final class MenuRowContainer: NSView, NSMenuItemValidation {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is unavailable")
+    }
+
+    override func layout() {
+        super.layout()
+        hostingView.frame = bounds
+    }
+
+    func synchronizeToMenuWidth(_ width: CGFloat) {
+        guard width > frame.width else { return }
+        let height = max(36, ceil(NSHostingView(rootView: row.frame(width: width)).fittingSize.height))
+        setFrameSize(NSSize(width: width, height: height))
+        layoutSubtreeIfNeeded()
     }
 
     override func updateTrackingAreas() {
