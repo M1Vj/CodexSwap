@@ -79,7 +79,7 @@ open dist/CodexSwap.app
 
 The source build is ad-hoc signed locally. `build-universal.sh` produces a universal Apple silicon and Intel app; the public release adds Developer ID signing, notarization, stapling, and Gatekeeper verification.
 
-See the [embedded gateway guide](docs/CLIPROXYAPI-GATEWAY.md) for the preview settings.
+See the [embedded gateway guide](docs/CLIPROXYAPI-GATEWAY.md) and [cutover guide](docs/CUTOVER.md) to run and switch Codex routing onto the bundled `CLIProxyAPI` gateway (`v8.1.14`).
 
 ### Set up routing
 
@@ -287,12 +287,13 @@ Scripts/build-app.sh
 
 The codebase is split into:
 
-- `Sources/SwapKit` — routing, account state, quota, reset, warm-up, automation, and proxy logic.
-- `Sources/CodexSwapApp` — native menu-bar, Settings, and Task Board interfaces.
-- `Sources/swapd` — headless development and diagnostic commands.
-- `Scripts` — reproducible build, universal packaging, signing, notarization, verification, and cask tooling.
+- `Sources/SwapKit` — routing, account state, quota, reset, warm-up, automation, cutover orchestration, gateway supervision, and proxy logic.
+- `Sources/CodexSwapApp` — native menu-bar, Settings (including Gateway & Cutover), Usage Monitor, and Task Board interfaces.
+- `Sources/swapd` — headless agent, gateway, cutover, and diagnostic commands.
+- `Gateway` — Go wrapper embedding `CLIProxyAPI` (`v8.1.14`) as `codexswap-gateway`.
+- `Scripts` — reproducible build, gateway sync, universal packaging, signing, notarization, verification, and cask tooling.
 
-Start with [Contributing](CONTRIBUTING.md), [Troubleshooting](docs/TROUBLESHOOTING.md), and the [release process](docs/RELEASING.md). Releases follow [Semantic Versioning](https://semver.org/) and are recorded in the [Changelog](CHANGELOG.md).
+Start with [Contributing](CONTRIBUTING.md), [Embedded gateway](docs/CLIPROXYAPI-GATEWAY.md), [Cutover](docs/CUTOVER.md), [Troubleshooting](docs/TROUBLESHOOTING.md), and the [release process](docs/RELEASING.md). Releases follow [Semantic Versioning](https://semver.org/) and are recorded in the [Changelog](CHANGELOG.md).
 
 ## Contributing
 
