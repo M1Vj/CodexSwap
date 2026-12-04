@@ -190,11 +190,13 @@ final class OwnerCLIRefreshSession: @unchecked Sendable {
         var capacity = min(max(Int(estimatedBytes) / stride + 32, 64), 65_536)
         for _ in 0..<3 {
             var pids = [pid_t](repeating: 0, count: capacity)
-            errno = 0
-            let actualBytes = pids.withUnsafeMutableBytes { buffer in
-                proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), buffer.baseAddress, Int32(buffer.count))
+            var actualErrno: Int32 = 0
+            let actualBytes = pids.withUnsafeMutableBytes { buffer -> Int32 in
+                errno = 0
+                let result = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), buffer.baseAddress, Int32(buffer.count))
+                if result <= 0 { actualErrno = errno }
+                return result
             }
-            let actualErrno = errno
             if actualBytes < 0 {
                 return actualErrno != ESRCH
             }

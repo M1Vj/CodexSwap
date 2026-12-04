@@ -603,14 +603,15 @@ final class ManagedChild: @unchecked Sendable {
         guard let capacity else {
             errno = 0
             let bytes = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), nil, 0)
-            return GroupPIDQueryResult(bytes: bytes, error: bytes < 0 ? errno : 0)
+            let capturedErrno: Int32 = bytes <= 0 ? errno : 0
+            return GroupPIDQueryResult(bytes: bytes, error: capturedErrno)
         }
         var pids = [pid_t](repeating: 0, count: capacity)
         var capturedErrno: Int32 = 0
         let bytes = pids.withUnsafeMutableBytes { buffer -> Int32 in
             errno = 0
             let result = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), buffer.baseAddress, Int32(buffer.count))
-            if result < 0 { capturedErrno = errno }
+            if result <= 0 { capturedErrno = errno }
             return result
         }
         return GroupPIDQueryResult(bytes: bytes, pids: pids, error: capturedErrno)
@@ -727,14 +728,17 @@ final class ManagedChild: @unchecked Sendable {
         if estimate.bytes < 0 {
             return estimate.error != ESRCH
         }
-        var capacity = estimate.bytes > 0 ? min(max(Int(estimate.bytes) / stride + 32, 64), 65_536) : 64
+        if estimate.bytes == 0 {
+            return estimate.error != 0 && estimate.error != ESRCH
+        }
+        var capacity = min(max(Int(estimate.bytes) / stride + 32, 64), 65_536)
         for _ in 0..<3 {
             let result = listPids(pgid, capacity)
             if result.bytes < 0 {
                 return result.error != ESRCH
             }
             if result.bytes == 0 {
-                return false
+                return result.error != 0 && result.error != ESRCH
             }
             let count = min(Int(result.bytes) / stride, result.pids.count, capacity)
             if result.pids.prefix(count).contains(where: { $0 > 0 && $0 != pgid }) {

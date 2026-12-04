@@ -485,7 +485,7 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         let stride = Int32(MemoryLayout<pid_t>.stride)
         let pgid: pid_t = 42_424
 
-        // Estimate query error fails closed for non-ESRCH errors, and treats ESRCH as empty.
+        // Estimate query error fails closed for non-ESRCH errors (both -1 and Darwin 0+errno), and treats ESRCH/0 as empty.
         XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
             .init(bytes: -1, error: EPERM)
         })
@@ -495,8 +495,20 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
             .init(bytes: -1, error: ESRCH)
         })
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
+            .init(bytes: 0, error: EPERM)
+        })
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
+            .init(bytes: 0, error: ENOMEM)
+        })
+        XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
+            .init(bytes: 0, error: ESRCH)
+        })
+        XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
+            .init(bytes: 0, error: 0)
+        })
 
-        // Buffer listing error fails closed for non-ESRCH errors, and treats ESRCH as empty.
+        // Buffer listing error fails closed for non-ESRCH errors (both -1 and Darwin 0+errno), and treats ESRCH/0 as empty.
         XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
             capacity == nil ? .init(bytes: stride * 4) : .init(bytes: -1, error: EPERM)
         })
@@ -505,6 +517,15 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         })
         XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
             capacity == nil ? .init(bytes: stride * 4) : .init(bytes: -1, error: ESRCH)
+        })
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride * 4) : .init(bytes: 0, error: EPERM)
+        })
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride * 4) : .init(bytes: 0, error: ENOMEM)
+        })
+        XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride * 4) : .init(bytes: 0, error: ESRCH)
         })
 
         // Empty group and leader-only group return false; live non-leader returns true.
@@ -544,7 +565,7 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         XCTAssertGreaterThan(leaderPID, 0)
 
         let child = ManagedChild(pid: leaderPID) { _, _ in
-            .init(bytes: -1, error: EPERM)
+            .init(bytes: 0, error: EPERM)
         }
         defer { _ = child.finalizeReap() }
 
