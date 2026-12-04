@@ -237,6 +237,11 @@ enum CutoverPresentation {
         return (reasons + ["Resolve them in Providers, then refresh."]).joined(separator: " ")
     }
 
+    private static let changedPlanCopy = FailureCopy(
+        headline: "The switch plan changed",
+        recovery: "Refresh the plan in Settings › Gateway before trying again. If a switch is already in progress, use the recovery options there."
+    )
+
     static func sectionState(
         plan: CutoverPlan?,
         runningOperation: CutoverOperation?,
@@ -256,6 +261,9 @@ enum CutoverPresentation {
             return .running(title: runningTitle(runningOperation, plan: plan), progress: progress)
         }
         guard let plan else { return .loading }
+        if plan.status == .planned, plan.failureCode == CutoverError.configChanged.rawValue {
+            return .unavailable(changedPlanCopy)
+        }
         switch plan.status {
         case .applying:
             let details = plan.failureCode.map { code in
@@ -369,8 +377,8 @@ enum CutoverPresentation {
             // This result can describe a rejected confirmation or a paused switch with a pending journal.
             // Do not infer from .planned that the runtime made no changes.
             return Outcome(
-                title: "The switch plan changed",
-                message: "Refresh the plan in Settings › Gateway before trying again. If a switch is already in progress, use the recovery options there.",
+                title: changedPlanCopy.headline,
+                message: changedPlanCopy.recovery,
                 details: details, succeeded: false
             )
         }

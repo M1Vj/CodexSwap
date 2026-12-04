@@ -87,6 +87,21 @@ final class CutoverPresentationTests: XCTestCase {
         XCTAssertTrue(recovery.message.contains("Restore the previous configuration or roll back"))
     }
 
+    func testChangedPlanUsesTheSameGuidanceInGatewaySettings() throws {
+        let cases: [([String], CodexRoutingEngine)] = [(allSteps, .legacy), (phase2Steps, .gateway)]
+        for (steps, engine) in cases {
+            let result = try plan("apply", status: "planned", steps: steps, code: "configChanged")
+            let state = CutoverPresentation.sectionState(plan: result, runningOperation: nil, engine: engine)
+            guard case .unavailable(let copy) = state else {
+                XCTFail("Changed plan should show refresh guidance")
+                continue
+            }
+            let outcome = CutoverPresentation.outcome(for: result)
+            XCTAssertEqual(copy.headline, outcome.title)
+            XCTAssertEqual(copy.recovery, outcome.message)
+        }
+    }
+
     func testOriginalAndStructuredCodesAreAllCovered() {
         let original = ["invalidConfig", "unsafeJournal", "busy", "unavailable", "invalidState", "configChanged",
                         "accountConflict", "sourceChanged", "serviceUnavailable", "portUnavailable", "gatewayUnhealthy",
