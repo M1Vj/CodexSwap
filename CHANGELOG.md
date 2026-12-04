@@ -6,6 +6,10 @@ All notable changes to CodexSwap are documented here. The format follows [Keep a
 
 ### Added
 
+- Embedded `CLIProxyAPI` gateway (`v8.1.14`, bundled as `codexswap-gateway` on `127.0.0.1:58433`) with signed loopback management handshakes (stateless 32-byte HMAC challenges and a bounded 4,096-entry replay cache), hardened short-lived OAuth callback listeners (IPv4-required with IPv6 best-effort fallback, 30s write timeout, atomic state claim/dedup, 4 MiB response cap), `O_NOFOLLOW` FD-validated model catalog publishing, and **Providers** account management (`Add Account`, enable/disable, priority, refresh, remove).
+- Journaled embedded-engine cutover (`CutoverOrchestrator`, `swapd agent cutover plan|apply|rollback`) with `launchctl disable`/`enable` paired against `bootout`/`bootstrap` (preserving pre-disabled services), 26 specific `CutoverError` codes, and **Phase-2 local-proxy adoption** (`[localProxy, finalize]`) on already-applied journals with isolated Phase-2 rollback.
+- **Settings → Gateway → Cutover** workflow and engine-aware menu status presentation: plan review, live step progress, interrupted-apply recovery, applied status with in-app rollback, `rollbackFailed` recovery, startup local-proxy restore retry, WCAG 2.1 AA banner contrast, and non-default destructive confirmation dialogs.
+- Optional local OpenCode proxy supervision (`OpenCodeProxySupervisor`) with `posix_spawn` process-group isolation, unreaped-leader `waitid(WNOWAIT)` + fail-closed `proc_listpids` teardown, `0600` sanitized `stderr.log` capture, and app-termination shutdown latching.
 - App-wide Diagnostics timeline with component/severity filters, correlation IDs,
   safe JSON export and `swapd agent diagnostics --json`. Structured events cover
   app lifecycle, proxy/routing, auth recovery, quota/reset/warmup, tasks, Alpha,
@@ -22,6 +26,11 @@ All notable changes to CodexSwap are documented here. The format follows [Keep a
 
 ### Fixed
 
+- Embedded gateway import (`GatewayAccountImporter`) now decodes ISO-8601 `accounts.json` timestamps (`JSONDecoder.codex`), preserves CodexBar selected workspace `account_id`, matches `"codex"` case-insensitively, and rejects intra-source duplicate `codexID` values.
+- `CutoverOrchestrator` stages `.finalize` and `rollbackPhase2` writes before mutating in-memory journal state, fails closed on `launchctl print-disabled` and Darwin `proc_listpids` errors, and verifies Phase-2 rollback scope under `CutoverLock`.
+- `GatewaySupervisor` tracks monotonic probe generations and `lastHealthyAt` backoff uptime, confirms unreachable states on a 2-second cadence, restarts wedged children, and records structured diagnostics; `OwnerCLICredentialRefresher` resets inherited signal masks on spawn and keeps the process-group leader unreaped until teardown completes.
+- `ProxyServer` restores gateway-mode `.served` activity tracking (excluding 401/429/5xx) and `RoutingDecisionLog` parity, and `GatewayRelayCancellation` checks cancellation under lock before creating upstream relay tasks.
+- `DispatcherUpstream` uses a sub-millisecond non-blocking loopback probe to avoid 15-second `ECONNREFUSED` connect-retry stalls, coalesces concurrent catalog requests in `DispatcherCatalogCache`, and short-circuits Codex model discovery when the dispatcher roster is empty.
 - Rescanning can clear stale authentication blocks after read-only validation against the established credential source; concurrent invalidation and routing controls remain protected.
 - New standalone Terminal logins use separate private Codex homes and file credential storage. Only successful, validated login sources are imported; existing native and CodexBar sessions are not copied or migrated. Verified CodexSwap-owned homes now persist rotated OAuth tokens under a cross-process lock.
 - Malformed or unreadable CodexBar rosters no longer authorize managed-account removal. Synchronization uses a single validated snapshot.
