@@ -21,11 +21,36 @@ public enum AccountOwnership: String, Sendable, Equatable {
         return classify(account: account)
     }
 
-    static func legacyRenewalLease(for account: Account, in supportDirectory: URL) -> CutoverLock? {
+    enum LegacyRenewalLeaseAcquisition: Sendable {
+        case acquired(CutoverLock)
+        case gatewayOwned
+        case busy
+        case unavailable
+    }
+
+    static func acquireLegacyRenewalLease(for account: Account, in supportDirectory: URL) -> LegacyRenewalLeaseAcquisition {
         let directory = CutoverFiles.directory(in: supportDirectory)
-        guard let lease = try? CutoverLock(directory: directory, exclusive: false),
-              let ownership = try? classify(account: account, supportDirectory: supportDirectory),
-              ownership != .gateway else { return nil }
+        let lease: CutoverLock
+        do {
+            lease = try CutoverLock(directory: directory, exclusive: false)
+        } catch CutoverError.busy {
+            return .busy
+        } catch {
+            return .unavailable
+        }
+        do {
+            let ownership = try classify(account: account, supportDirectory: supportDirectory)
+            guard ownership != .gateway else { return .gatewayOwned }
+            return .acquired(lease)
+        } catch {
+            return .unavailable
+        }
+    }
+
+    static func legacyRenewalLease(for account: Account, in supportDirectory: URL) -> CutoverLock? {
+        guard case .acquired(let lease) = acquireLegacyRenewalLease(for: account, in: supportDirectory) else {
+            return nil
+        }
         return lease
     }
 }

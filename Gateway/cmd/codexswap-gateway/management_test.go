@@ -166,21 +166,89 @@ func TestSignedDeleteBindsExactBodyBytes(t *testing.T) {
 	}
 }
 
-func TestManagementChallengesEvictOldestAndPruneExpired(t *testing.T) {
+func TestManagementChallengesResistProbeEvictionAndPruneSpent(t *testing.T) {
 	now := time.Now()
 	store := newManagementChallenges(func() time.Time { return now })
 	oldest := issueTestChallenge(t, store)
 	nextOldest := issueTestChallenge(t, store)
-	for range challengeLimit - 1 {
+	for range 512 {
 		issueTestChallenge(t, store)
 	}
-	if len(store.byID) != challengeLimit || store.oldest.Len() != challengeLimit || store.consume(oldest) || !store.consume(nextOldest) {
-		t.Fatal("challenge capacity or oldest eviction failed")
+	if len(store.spent) != 0 {
+		t.Fatalf("issuance retained %d spent entries, want 0", len(store.spent))
 	}
+	if !store.consume(oldest) {
+		t.Fatal("oldest active challenge was evicted by probe issuance")
+	}
+	if store.consume(oldest) || store.consume(strings.ToUpper(oldest)) {
+		t.Fatal("consumed challenge was accepted on replay")
+	}
+	if !store.consume(nextOldest) {
+		t.Fatal("nextOldest active challenge was evicted by probe issuance")
+	}
+	otherStore := newManagementChallenges(func() time.Time { return now })
+	foreign := issueTestChallenge(t, otherStore)
+	if store.consume(foreign) || store.consume(strings.Repeat("ef", 32)) {
+		t.Fatal("forged or cross-instance challenge was accepted")
+	}
+
 	now = now.Add(challengeTTL)
 	newest := issueTestChallenge(t, store)
-	if len(store.byID) != 1 || store.oldest.Len() != 1 || !store.consume(newest) {
-		t.Fatal("expired challenges were not pruned on issuance")
+	if !store.consume(newest) || len(store.spent) != 1 {
+		t.Fatalf("expired spent challenges were not pruned (spent=%d)", len(store.spent))
+	}
+}
+
+func TestHealthProofFloodDoesNotEvictActiveManagementChallenge(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := decodeSecret(strings.Repeat("ab", 32))
+	key := strings.Repeat("cd", 32)
+	store := newManagementChallenges(time.Now)
+	router := gin.New()
+	router.Use(healthProof(secret, store), signedManagement(key, store))
+	router.GET("/healthz", func(c *gin.Context) { c.Status(http.StatusOK) })
+	router.PATCH("/v8/management/credentials/status", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	issueViaHealthz := func() string {
+		t.Helper()
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/healthz?nonce="+strings.Repeat("12", 32), nil))
+		if res.Code != http.StatusOK {
+			t.Fatalf("/healthz returned %d", res.Code)
+		}
+		challenge := res.Header().Get(challengeHeader)
+		if decodeSecret(challenge) == nil {
+			t.Fatalf("invalid challenge %q", challenge)
+		}
+		return challenge
+	}
+
+	active := issueViaHealthz()
+	for range 512 {
+		_ = issueViaHealthz()
+	}
+
+	// Forged signature probes with issued challenges must not populate spent or block active ones.
+	forgedReq := signedTestRequest(key, active)
+	forgedReq.Header.Set(signatureHeader, strings.Repeat("0", 64))
+	forgedRes := httptest.NewRecorder()
+	router.ServeHTTP(forgedRes, forgedReq)
+	if forgedRes.Code != http.StatusUnauthorized {
+		t.Fatalf("forged request returned %d, want 401", forgedRes.Code)
+	}
+	if len(store.spent) != 0 {
+		t.Fatalf("forged request polluted spent map (%d entries)", len(store.spent))
+	}
+
+	validRes := httptest.NewRecorder()
+	router.ServeHTTP(validRes, signedTestRequest(key, active))
+	if validRes.Code != http.StatusOK {
+		t.Fatalf("active challenge failed after /healthz flood: got %d, want 200", validRes.Code)
+	}
+	replayRes := httptest.NewRecorder()
+	router.ServeHTTP(replayRes, signedTestRequest(key, active))
+	if replayRes.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed challenge got %d, want 401", replayRes.Code)
 	}
 }
 

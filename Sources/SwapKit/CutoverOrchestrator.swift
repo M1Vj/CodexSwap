@@ -1,14 +1,51 @@
 import Foundation
 
 struct CutoverJournal: Codable, Sendable {
+    struct Phase1Baseline: Codable, Equatable, Sendable {
+        let configuration: CutoverConfiguration
+        let loadedServices: [String]
+        let disabledServices: [String]
+        let stoppedServices: [String]
+        let proxyPort: Int?
+
+        init(
+            configuration: CutoverConfiguration,
+            loadedServices: [String],
+            disabledServices: [String],
+            stoppedServices: [String],
+            proxyPort: Int? = nil
+        ) {
+            self.configuration = configuration
+            self.loadedServices = loadedServices
+            self.disabledServices = disabledServices
+            self.stoppedServices = stoppedServices
+            self.proxyPort = proxyPort
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case configuration, loadedServices, disabledServices, stoppedServices, proxyPort
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            configuration = try c.decode(CutoverConfiguration.self, forKey: .configuration)
+            loadedServices = try c.decode([String].self, forKey: .loadedServices)
+            disabledServices = try c.decode([String].self, forKey: .disabledServices)
+            stoppedServices = try c.decode([String].self, forKey: .stoppedServices)
+            proxyPort = try c.decodeIfPresent(Int.self, forKey: .proxyPort)
+        }
+    }
+
     var schemaVersion = 1
     var id = UUID()
     var status: CutoverPlan.Status = .applying
-    let configuration: CutoverConfiguration
+    var configuration: CutoverConfiguration
     let originalGateway: EmbeddedGatewaySettings
-    let proxyPort: Int
-    let localProxyPort: Int?
-    let loadedServices: [String]
+    var proxyPort: Int
+    var localProxyPort: Int?
+    var loadedServices: [String]
+    var disabledServices: [String] = []
+    var stoppedServices: [String] = []
     let imports: [GatewayAccountImporter.CutoverEntry]
     let accounts: CutoverPlan.Counts
     var completed: [CutoverStep] = []
@@ -17,6 +54,78 @@ struct CutoverJournal: Codable, Sendable {
     var credentialsPublished = false
     var failureStep: CutoverStep?
     var failureCode: String?
+    var phase2Baseline: Phase1Baseline?
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, id, status, configuration, originalGateway, proxyPort, localProxyPort
+        case loadedServices, disabledServices, stoppedServices, imports, accounts, completed, pending
+        case importWriteStarted, credentialsPublished, failureStep, failureCode, phase2Baseline
+    }
+
+    init(
+        schemaVersion: Int = 1,
+        id: UUID = UUID(),
+        status: CutoverPlan.Status = .applying,
+        configuration: CutoverConfiguration,
+        originalGateway: EmbeddedGatewaySettings,
+        proxyPort: Int,
+        localProxyPort: Int?,
+        loadedServices: [String],
+        disabledServices: [String] = [],
+        stoppedServices: [String] = [],
+        imports: [GatewayAccountImporter.CutoverEntry],
+        accounts: CutoverPlan.Counts,
+        completed: [CutoverStep] = [],
+        pending: CutoverStep? = nil,
+        importWriteStarted: Bool = false,
+        credentialsPublished: Bool = false,
+        failureStep: CutoverStep? = nil,
+        failureCode: String? = nil,
+        phase2Baseline: Phase1Baseline? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.id = id
+        self.status = status
+        self.configuration = configuration
+        self.originalGateway = originalGateway
+        self.proxyPort = proxyPort
+        self.localProxyPort = localProxyPort
+        self.loadedServices = loadedServices
+        self.disabledServices = disabledServices
+        self.stoppedServices = stoppedServices
+        self.imports = imports
+        self.accounts = accounts
+        self.completed = completed
+        self.pending = pending
+        self.importWriteStarted = importWriteStarted
+        self.credentialsPublished = credentialsPublished
+        self.failureStep = failureStep
+        self.failureCode = failureCode
+        self.phase2Baseline = phase2Baseline
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        id = try c.decode(UUID.self, forKey: .id)
+        status = try c.decode(CutoverPlan.Status.self, forKey: .status)
+        configuration = try c.decode(CutoverConfiguration.self, forKey: .configuration)
+        originalGateway = try c.decode(EmbeddedGatewaySettings.self, forKey: .originalGateway)
+        proxyPort = try c.decode(Int.self, forKey: .proxyPort)
+        localProxyPort = try c.decodeIfPresent(Int.self, forKey: .localProxyPort)
+        loadedServices = try c.decode([String].self, forKey: .loadedServices)
+        disabledServices = try c.decodeIfPresent([String].self, forKey: .disabledServices) ?? []
+        stoppedServices = try c.decodeIfPresent([String].self, forKey: .stoppedServices) ?? []
+        imports = try c.decode([GatewayAccountImporter.CutoverEntry].self, forKey: .imports)
+        accounts = try c.decode(CutoverPlan.Counts.self, forKey: .accounts)
+        completed = try c.decode([CutoverStep].self, forKey: .completed)
+        pending = try c.decodeIfPresent(CutoverStep.self, forKey: .pending)
+        importWriteStarted = try c.decode(Bool.self, forKey: .importWriteStarted)
+        credentialsPublished = try c.decode(Bool.self, forKey: .credentialsPublished)
+        failureStep = try c.decodeIfPresent(CutoverStep.self, forKey: .failureStep)
+        failureCode = try c.decodeIfPresent(String.self, forKey: .failureCode)
+        phase2Baseline = try c.decodeIfPresent(Phase1Baseline.self, forKey: .phase2Baseline)
+    }
 
     var steps: [CutoverStep] {
         CutoverStep.allCases.filter { $0 != .localProxy || localProxyPort != nil }
@@ -24,11 +133,21 @@ struct CutoverJournal: Codable, Sendable {
 
     static func read(in directory: URL) throws -> Self? {
         guard let data = try CutoverFiles.read(url(in: directory)) else { return nil }
-        let journal = try JSONDecoder().decode(Self.self, from: data)
+        let journal: Self
+        do {
+            journal = try JSONDecoder().decode(Self.self, from: data)
+        } catch {
+            throw CutoverError.unsafeJournal
+        }
+        let validPhase2 = journal.phase2Baseline == nil
+            || ((journal.status == .applying || journal.status == .rollingBack || journal.status == .rollbackFailed)
+                && journal.localProxyPort != nil
+                && journal.completed.starts(with: [.preflight, .gatewayAccounts, .retireExternalGateway, .engine]))
         guard journal.schemaVersion == 1, journal.status != .planned,
               journal.completed == Array(journal.steps.prefix(journal.completed.count)),
               journal.pending == nil || journal.pending == journal.steps.dropFirst(journal.completed.count).first,
-              journal.imports.allSatisfy({ GatewayAccountManagement.safeCredentialName($0.name) == $0.name }) else {
+              journal.imports.allSatisfy({ GatewayAccountManagement.safeCredentialName($0.name) == $0.name }),
+              validPhase2 else {
             throw CutoverError.unsafeJournal
         }
         return journal
@@ -51,10 +170,49 @@ public actor CutoverOrchestrator {
         let validateLocalProxy: @Sendable (URL?) throws -> Void
         let startLocalProxy: @Sendable (Int, URL?) async throws -> Void
         let stopLocalProxy: @Sendable () async throws -> Void
+        let shutdownLocalProxyForTermination: @Sendable () async -> Void
         let localProxyReady: @Sendable () async -> Bool
         let serviceController: any CutoverServiceControlling
         let portIsFree: @Sendable (Int) -> Bool
         let portIsListening: @Sendable (Int) -> Bool
+
+        init(
+            gatewaySettings: @escaping @Sendable () throws -> EmbeddedGatewaySettings,
+            saveGatewaySettings: @escaping @Sendable (EmbeddedGatewaySettings) throws -> Void,
+            startGateway: @escaping @Sendable (EmbeddedGatewaySettings) async throws -> Void,
+            stopGateway: @escaping @Sendable () async throws -> Void,
+            gatewayCredentials: @escaping @Sendable () async throws -> Set<String>,
+            setEngine: @escaping @Sendable (CodexRoutingEngine) async throws -> Void,
+            catalogHealthy: @escaping @Sendable (Int, CodexRoutingEngine) async -> Bool,
+            proxyPort: @escaping @Sendable () async throws -> Int,
+            localProxyPort: Int?,
+            validateLocalProxy: @escaping @Sendable (URL?) throws -> Void,
+            startLocalProxy: @escaping @Sendable (Int, URL?) async throws -> Void,
+            stopLocalProxy: @escaping @Sendable () async throws -> Void,
+            shutdownLocalProxyForTermination: (@Sendable () async -> Void)? = nil,
+            localProxyReady: @escaping @Sendable () async -> Bool,
+            serviceController: any CutoverServiceControlling,
+            portIsFree: @escaping @Sendable (Int) -> Bool,
+            portIsListening: @escaping @Sendable (Int) -> Bool
+        ) {
+            self.gatewaySettings = gatewaySettings
+            self.saveGatewaySettings = saveGatewaySettings
+            self.startGateway = startGateway
+            self.stopGateway = stopGateway
+            self.gatewayCredentials = gatewayCredentials
+            self.setEngine = setEngine
+            self.catalogHealthy = catalogHealthy
+            self.proxyPort = proxyPort
+            self.localProxyPort = localProxyPort
+            self.validateLocalProxy = validateLocalProxy
+            self.startLocalProxy = startLocalProxy
+            self.stopLocalProxy = stopLocalProxy
+            self.shutdownLocalProxyForTermination = shutdownLocalProxyForTermination ?? { try? await stopLocalProxy() }
+            self.localProxyReady = localProxyReady
+            self.serviceController = serviceController
+            self.portIsFree = portIsFree
+            self.portIsListening = portIsListening
+        }
     }
 
     let directory: URL
@@ -62,21 +220,42 @@ public actor CutoverOrchestrator {
     private let importer: GatewayAccountImporter
     private let actions: Actions
     private let deadline: Duration
+    private let diagnosticsLog: DiagnosticsLog
+    private var shuttingDownForTermination = false
 
     init(supportDirectory: URL, configurationURL: URL? = nil, importer: GatewayAccountImporter,
-         actions: Actions, healthDeadline: Duration = .seconds(20)) {
+         actions: Actions, healthDeadline: Duration = .seconds(20),
+         diagnosticsLog: DiagnosticsLog = .shared) {
         directory = CutoverFiles.directory(in: supportDirectory)
         self.configurationURL = configurationURL ?? supportDirectory.appendingPathComponent("cutover.local.json")
         self.importer = importer
         self.actions = actions
         self.deadline = healthDeadline
+        self.diagnosticsLog = diagnosticsLog
     }
 
     public func run(_ operation: CutoverOperation) async -> CutoverPlan {
+        let startedAt = ContinuousClock.now
+        let runCorrelationID = UUID()
         do {
             if operation == .plan {
-                if let journal = try read(), journal.status != .rolledBack { return report(journal, for: .plan) }
+                if let journal = try read(), journal.status != .rolledBack {
+                    if let adopted = try await phase2Candidate(from: journal) {
+                        logLifecycle(outcome: .succeeded, correlationID: adopted.id,
+                                     durationMilliseconds: Self.elapsedMilliseconds(since: startedAt), count: 2)
+                        return .init(schemaVersion: 1, operation: .plan, status: .planned,
+                                     steps: [.localProxy, .finalize], completedSteps: [],
+                                     accounts: journal.accounts, failureStep: nil, failureCode: nil)
+                    }
+                    logLifecycle(outcome: .succeeded, correlationID: journal.id,
+                                 durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                                 count: journal.completed.count)
+                    return report(journal, for: .plan)
+                }
                 let input = try await prepare()
+                logLifecycle(outcome: .succeeded, correlationID: input.id,
+                             durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                             count: input.steps.count)
                 return .init(schemaVersion: 1, operation: .plan, status: .planned, steps: input.steps,
                              completedSteps: [], accounts: input.accounts, failureStep: nil, failureCode: nil)
             }
@@ -85,26 +264,55 @@ public actor CutoverOrchestrator {
             let existing = try read()
             if operation == .rollback {
                 guard var journal = existing else { throw CutoverError.invalidState }
+                if let baseline = journal.phase2Baseline {
+                    return await rollbackPhase2(&journal, baseline: baseline, operation: operation, startedAt: startedAt)
+                }
                 if journal.status != .rolledBack { await rollback(&journal) }
                 return report(journal, for: operation)
             }
             var journal: CutoverJournal
+            var adoptedPhase2 = false
             switch existing?.status {
             case .applied:
-                return report(existing!, for: operation)
+                if let adopted = try await phase2Candidate(from: existing!) {
+                    journal = adopted
+                    adoptedPhase2 = true
+                    try save(journal)
+                } else {
+                    return report(existing!, for: operation)
+                }
             case .applying:
                 journal = existing!
-                guard try CutoverConfiguration.load(configurationURL) == journal.configuration else {
-                    throw CutoverError.configChanged
+                if let baseline = journal.phase2Baseline {
+                    adoptedPhase2 = true
+                    guard let loaded = try CutoverConfiguration.loadLocalProxyAdoption(configurationURL),
+                          try Self.mergePhase2Configuration(existing: baseline.configuration, loaded: loaded) == journal.configuration else {
+                        throw CutoverError.configChanged
+                    }
+                } else {
+                    guard try CutoverConfiguration.load(configurationURL) == journal.configuration else {
+                        throw CutoverError.configChanged
+                    }
                 }
             case .rollingBack, .rollbackFailed:
                 throw CutoverError.invalidState
             default:
                 journal = try await prepare()
-                guard journal.accounts.conflict == 0, journal.accounts.alreadyPresent == 0,
-                      !journal.imports.isEmpty else { throw CutoverError.accountConflict }
+                if journal.accounts.conflict > 0 {
+                    return failedPlan(operation: operation, error: .accountConflict,
+                                      accounts: journal.accounts, correlationID: journal.id, startedAt: startedAt)
+                }
+                if journal.accounts.alreadyPresent > 0 {
+                    return failedPlan(operation: operation, error: .accountsAlreadyPresent,
+                                      accounts: journal.accounts, correlationID: journal.id, startedAt: startedAt)
+                }
+                if journal.accounts.ready == 0 || journal.imports.isEmpty {
+                    return failedPlan(operation: operation, error: .noAccountsReady,
+                                      accounts: journal.accounts, correlationID: journal.id, startedAt: startedAt)
+                }
                 try save(journal)
             }
+            logLifecycle(outcome: .started, correlationID: journal.id, count: journal.steps.count)
             for step in journal.steps.dropFirst(journal.completed.count) {
                 do {
                     journal.pending = step
@@ -112,33 +320,65 @@ public actor CutoverOrchestrator {
                     try await apply(step, journal: &journal)
                     journal.completed.append(step)
                     journal.pending = nil
-                    if step == .finalize { journal.status = .applied }
+                    if step == .finalize {
+                        journal.status = .applied
+                        journal.phase2Baseline = nil
+                    }
                     try save(journal)
                 } catch {
+                    let cutoverError = CutoverError.classify(error)
                     journal.failureStep = step
-                    journal.failureCode = (error as? CutoverError ?? .unavailable).rawValue
+                    journal.failureCode = cutoverError.rawValue
+                    logLifecycle(outcome: .failed, level: .error, code: cutoverError.diagnosticCode,
+                                 correlationID: journal.id,
+                                 durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                                 count: CutoverStep.allCases.firstIndex(of: step))
+                    if let baseline = journal.phase2Baseline {
+                        return await rollbackPhase2(&journal, baseline: baseline, operation: operation, startedAt: startedAt)
+                    }
                     await rollback(&journal)
                     break
                 }
             }
-            return report(journal, for: operation)
+            if journal.status == .applied {
+                logLifecycle(outcome: .succeeded, correlationID: journal.id,
+                             durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                             count: journal.completed.count)
+            }
+            return report(journal, for: operation, localProxyAdoption: adoptedPhase2 && journal.status == .applied)
         } catch {
-            return .init(schemaVersion: 1, operation: operation, status: .planned, steps: [], completedSteps: [],
-                         accounts: .init(), failureStep: nil, failureCode: (error as? CutoverError ?? .unavailable).rawValue)
+            let cutoverError = CutoverError.classify(error)
+            return failedPlan(operation: operation, error: cutoverError, accounts: .init(),
+                              correlationID: runCorrelationID, startedAt: startedAt)
         }
     }
 
     /// A completed cutover is the durable owner of the optional bundled proxy after app restart.
     public func restoreAppliedLocalProxy() async throws {
+        guard !shuttingDownForTermination else { throw CutoverError.unavailable }
         guard try read()?.status == .applied else { return }
         let lock = try CutoverLock(directory: directory, exclusive: true)
         defer { withExtendedLifetime(lock) {} }
+        guard !shuttingDownForTermination else { throw CutoverError.unavailable }
         guard let journal = try read(), journal.status == .applied, let port = journal.localProxyPort else { return }
-        guard actions.localProxyPort == port else { throw CutoverError.localProxyUnhealthy }
+        guard actions.localProxyPort == port else {
+            throw actions.localProxyPort == nil ? CutoverError.localProxyUnavailable : CutoverError.localProxyUnhealthy
+        }
         try await startLocalProxy(port, journal: journal)
     }
 
     public func shutdownLocalProxy() async { try? await actions.stopLocalProxy() }
+
+    public func shutdownLocalProxyForTermination() async {
+        shuttingDownForTermination = true
+        await actions.shutdownLocalProxyForTermination()
+    }
+
+    public nonisolated func activeProgress() -> CutoverPlan? {
+        guard let journal = try? CutoverJournal.read(in: directory),
+              journal.status == .applying || journal.status == .rollingBack else { return nil }
+        return Self.report(journal, for: .plan)
+    }
 
     public nonisolated func allowsGatewayStartup() -> Bool {
         do {
@@ -154,16 +394,139 @@ public actor CutoverOrchestrator {
         catch { throw CutoverError.journalWrite }
     }
 
-    private func report(_ journal: CutoverJournal, for operation: CutoverOperation) -> CutoverPlan {
-        .init(schemaVersion: 1, operation: operation, status: journal.status, steps: journal.steps,
-              completedSteps: journal.completed, accounts: journal.accounts, failureStep: journal.failureStep,
-              failureCode: journal.failureCode)
+    private func report(
+        _ journal: CutoverJournal,
+        for operation: CutoverOperation,
+        localProxyAdoption: Bool = false
+    ) -> CutoverPlan {
+        Self.report(journal, for: operation, localProxyAdoption: localProxyAdoption)
+    }
+
+    private static func report(
+        _ journal: CutoverJournal,
+        for operation: CutoverOperation,
+        localProxyAdoption: Bool = false
+    ) -> CutoverPlan {
+        let phase2 = localProxyAdoption || journal.phase2Baseline != nil
+        let steps: [CutoverStep] = phase2 ? [.localProxy, .finalize] : journal.steps
+        let completedSteps = phase2
+            ? journal.completed.filter { $0 == .localProxy || $0 == .finalize }
+            : journal.completed
+        return .init(schemaVersion: 1, operation: operation, status: journal.status, steps: steps,
+                     completedSteps: completedSteps, accounts: journal.accounts, failureStep: journal.failureStep,
+                     failureCode: journal.failureCode)
+    }
+
+    private func failedPlan(
+        operation: CutoverOperation,
+        error: CutoverError,
+        accounts: CutoverPlan.Counts,
+        correlationID: UUID,
+        startedAt: ContinuousClock.Instant
+    ) -> CutoverPlan {
+        logLifecycle(outcome: .failed, level: operation == .plan ? .warning : .error,
+                     code: error.diagnosticCode, correlationID: correlationID,
+                     durationMilliseconds: Self.elapsedMilliseconds(since: startedAt))
+        return .init(schemaVersion: 1, operation: operation, status: .planned, steps: [], completedSteps: [],
+                     accounts: accounts, failureStep: nil, failureCode: error.rawValue)
+    }
+
+    private func logLifecycle(
+        outcome: DiagnosticOutcome,
+        level: DiagnosticLevel = .info,
+        code: DiagnosticCode = .none,
+        correlationID: UUID,
+        durationMilliseconds: Int? = nil,
+        count: Int? = nil
+    ) {
+        diagnosticsLog.record(
+            component: .app,
+            operation: .lifecycle,
+            outcome: outcome,
+            level: level,
+            code: code,
+            correlationID: correlationID,
+            durationMilliseconds: durationMilliseconds,
+            count: count
+        )
+    }
+
+    private static func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = start.duration(to: .now)
+        return max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
     }
 
     private func sourcePlans(_ config: CutoverConfiguration) throws -> [GatewayAccountImporter.Plan] {
         var sources: [GatewayAccountImporter.Source] = [.codexswap]
         if let path = config.externalGatewayAuthDir { sources.append(.external(URL(fileURLWithPath: path, isDirectory: true))) }
         return try sources.map(importer.plan)
+    }
+
+    static func mergePhase2Configuration(
+        existing: CutoverConfiguration,
+        loaded: CutoverConfiguration
+    ) throws -> CutoverConfiguration {
+        let externalServices = existing.externalServices.filter { $0.role == .externalGateway }
+        let localServices = loaded.externalServices.filter { $0.role != .externalGateway }
+        let combined = externalServices + localServices
+        guard combined.count <= 32, Set(combined.map(\.label)).count == combined.count else {
+            throw CutoverError.invalidConfig
+        }
+        return CutoverConfiguration(
+            externalGatewayAuthDir: existing.externalGatewayAuthDir,
+            externalServices: combined,
+            localProxyStateDirectory: loaded.localProxyStateDirectory
+        )
+    }
+
+    private func phase2Candidate(from existing: CutoverJournal) async throws -> CutoverJournal? {
+        guard existing.status == .applied, existing.localProxyPort == nil,
+              let localPort = actions.localProxyPort else { return nil }
+        guard let loaded = try CutoverConfiguration.loadLocalProxyAdoption(configurationURL) else { return nil }
+        let merged = try Self.mergePhase2Configuration(existing: existing.configuration, loaded: loaded)
+        let localServices = merged.externalServices.filter { $0.role != .externalGateway }
+        guard localServices.filter({ $0.role == .localProxy }).count <= 1,
+              localServices.allSatisfy({ $0.port == nil || $0.port == localPort }) else {
+            throw CutoverError.invalidConfig
+        }
+        let gateway = try actions.gatewaySettings()
+        guard gateway.engine == .gateway, gateway.embeddedGatewayEnabled else { throw CutoverError.invalidState }
+        let proxyPort = try await actions.proxyPort()
+        try actions.validateLocalProxy(merged.localProxyStateDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) })
+        if !localServices.contains(where: { $0.role == .localProxy }), !actions.portIsFree(localPort) {
+            throw CutoverError.portUnavailable
+        }
+        let externalPorts = merged.externalServices.filter { $0.role == .externalGateway }.compactMap(\.port)
+        let ports = [proxyPort, gateway.port] + externalPorts + [localPort]
+        guard ports.allSatisfy(EmbeddedGatewaySettings.portRange.contains), Set(ports).count == ports.count else {
+            throw CutoverError.invalidConfig
+        }
+        var loadedLocal: [String] = []
+        for service in localServices {
+            if try await actions.serviceController.isLoaded(service.label) { loadedLocal.append(service.label) }
+            if let port = servicePort(service, localPort: localPort) {
+                let expected = loadedLocal.contains(service.label) ? actions.portIsListening(port) : actions.portIsFree(port)
+                guard expected else { throw CutoverError.portUnavailable }
+            }
+        }
+        var adopted = existing
+        adopted.status = .applying
+        adopted.configuration = merged
+        adopted.proxyPort = proxyPort
+        adopted.localProxyPort = localPort
+        adopted.loadedServices = existing.loadedServices + loadedLocal.filter { !existing.loadedServices.contains($0) }
+        adopted.completed = [.preflight, .gatewayAccounts, .retireExternalGateway, .engine]
+        adopted.pending = nil
+        adopted.failureStep = nil
+        adopted.failureCode = nil
+        adopted.phase2Baseline = .init(
+            configuration: existing.configuration,
+            loadedServices: existing.loadedServices,
+            disabledServices: existing.disabledServices,
+            stoppedServices: existing.stoppedServices,
+            proxyPort: existing.proxyPort
+        )
+        return adopted
     }
 
     private func prepare() async throws -> CutoverJournal {
@@ -227,7 +590,7 @@ public actor CutoverOrchestrator {
             if !journal.credentialsPublished {
                 try await actions.stopGateway()
                 // The importer needs both writers stopped before the first destination write.
-                try await stopServices(externalServices(journal), journal: journal)
+                try await stopServices(externalServices(journal), journal: &journal)
                 let plans = try sourcePlans(journal.configuration)
                 guard plans.flatMap(\.cutoverEntries) == journal.imports,
                       !plans.flatMap(\.report.accounts).contains(where: {
@@ -255,21 +618,91 @@ public actor CutoverOrchestrator {
             _ = try await actions.gatewayCredentials()
         case .localProxy:
             guard let port = journal.localProxyPort else { throw CutoverError.invalidConfig }
-            try await actions.startGateway(gateway)
-            try await stopServices(localServices(journal), journal: journal, verifyPort: false)
+            try await actions.startGateway(try targetGatewaySettings(for: journal))
+            try await stopServices(localServices(journal), journal: &journal, verifyPort: false)
             try await startLocalProxy(port, journal: journal)
         case .finalize:
-            try await actions.startGateway(gateway)
+            try await actions.startGateway(try targetGatewaySettings(for: journal))
             try await verifyCatalog(journal.proxyPort, engine: .gateway)
         }
     }
 
-    private func rollback(_ journal: inout CutoverJournal) async {
+    private func targetGatewaySettings(for journal: CutoverJournal) throws -> EmbeddedGatewaySettings {
+        if journal.phase2Baseline != nil {
+            let live = try actions.gatewaySettings()
+            guard live.engine == .gateway, live.embeddedGatewayEnabled else { throw CutoverError.invalidState }
+            return live
+        }
+        var gateway = journal.originalGateway
+        gateway.embeddedGatewayEnabled = true
+        gateway.engine = .gateway
+        return gateway
+    }
+
+    private func rollbackPhase2(
+        _ journal: inout CutoverJournal,
+        baseline: CutoverJournal.Phase1Baseline,
+        operation: CutoverOperation,
+        startedAt: ContinuousClock.Instant
+    ) async -> CutoverPlan {
+        let failedStep = journal.failureStep
+        let failedCode = journal.failureCode
+        let correlationID = journal.id
         journal.status = .rollingBack
+        logLifecycle(outcome: .retrying, level: .warning,
+                     code: failedCode.flatMap(CutoverError.init(rawValue:))?.diagnosticCode ?? .none,
+                     correlationID: correlationID)
+        do {
+            try save(journal)
+            while let step = journal.pending ?? journal.completed.last,
+                  step == .localProxy || step == .finalize {
+                try await undo(step, journal: &journal)
+                if journal.pending == nil { journal.completed.removeLast() }
+                journal.pending = nil
+                try save(journal)
+            }
+            journal.configuration = baseline.configuration
+            if let baselineProxyPort = baseline.proxyPort {
+                journal.proxyPort = baselineProxyPort
+            }
+            journal.localProxyPort = nil
+            journal.loadedServices = baseline.loadedServices
+            journal.disabledServices = baseline.disabledServices
+            journal.stoppedServices = baseline.stoppedServices
+            journal.completed = [.preflight, .gatewayAccounts, .retireExternalGateway, .engine, .finalize]
+            journal.pending = nil
+            journal.failureStep = nil
+            journal.failureCode = nil
+            journal.phase2Baseline = nil
+            journal.status = .applied
+            try save(journal)
+            logLifecycle(outcome: .changed, level: .warning, correlationID: correlationID,
+                         durationMilliseconds: Self.elapsedMilliseconds(since: startedAt))
+            return .init(schemaVersion: 1, operation: operation, status: .rolledBack,
+                         steps: [.localProxy, .finalize], completedSteps: [],
+                         accounts: journal.accounts, failureStep: failedStep, failureCode: failedCode)
+        } catch {
+            let rollbackError = CutoverError.classify(error)
+            journal.status = .rollbackFailed
+            journal.failureCode = rollbackError.rawValue
+            try? save(journal)
+            logLifecycle(outcome: .failed, level: .error, code: rollbackError.diagnosticCode,
+                         correlationID: correlationID,
+                         durationMilliseconds: Self.elapsedMilliseconds(since: startedAt))
+            return report(journal, for: operation)
+        }
+    }
+
+    private func rollback(_ journal: inout CutoverJournal) async {
+        let startedAt = ContinuousClock.now
+        journal.status = .rollingBack
+        logLifecycle(outcome: .retrying, level: .warning,
+                     code: journal.failureCode.flatMap(CutoverError.init(rawValue:))?.diagnosticCode ?? .none,
+                     correlationID: journal.id)
         do {
             try save(journal)
             while let step = journal.pending ?? journal.completed.last {
-                try await undo(step, journal: journal)
+                try await undo(step, journal: &journal)
                 if journal.pending == nil { journal.completed.removeLast() }
                 journal.pending = nil
                 try save(journal)
@@ -278,18 +711,24 @@ public actor CutoverOrchestrator {
             if journal.originalGateway.embeddedGatewayEnabled { try await actions.startGateway(journal.originalGateway) }
             journal.status = .rolledBack
             try save(journal)
+            logLifecycle(outcome: .changed, level: .info, correlationID: journal.id,
+                         durationMilliseconds: Self.elapsedMilliseconds(since: startedAt))
         } catch {
+            let rollbackError = CutoverError.classify(error)
             journal.status = .rollbackFailed
-            journal.failureCode = (error as? CutoverError ?? .unavailable).rawValue
+            journal.failureCode = rollbackError.rawValue
             try? save(journal)
+            logLifecycle(outcome: .failed, level: .error, code: rollbackError.diagnosticCode,
+                         correlationID: journal.id,
+                         durationMilliseconds: Self.elapsedMilliseconds(since: startedAt))
         }
     }
 
-    private func undo(_ step: CutoverStep, journal: CutoverJournal) async throws {
+    private func undo(_ step: CutoverStep, journal: inout CutoverJournal) async throws {
         switch step {
         case .localProxy:
             try await actions.stopLocalProxy()
-            try await restoreServices(localServices(journal), journal: journal)
+            try await restoreServices(localServices(journal), journal: &journal)
         case .engine:
             try actions.saveGatewaySettings(journal.originalGateway)
             try await actions.setEngine(.legacy)
@@ -300,7 +739,7 @@ public actor CutoverOrchestrator {
                 let archive = directory.appendingPathComponent("retired-\(journal.id.uuidString)", isDirectory: true)
                 try importer.retireCutoverImports(journal.imports, mayHaveRefreshed: journal.credentialsPublished, archive: archive)
             }
-            try await restoreServices(externalServices(journal), journal: journal)
+            try await restoreServices(externalServices(journal), journal: &journal)
         case .preflight:
             try await actions.stopGateway()
         case .retireExternalGateway, .finalize:
@@ -329,12 +768,27 @@ public actor CutoverOrchestrator {
         }
     }
 
-    private func stopServices(_ services: [CutoverConfiguration.Service], journal: CutoverJournal,
+    private func stopServices(_ services: [CutoverConfiguration.Service], journal: inout CutoverJournal,
                               verifyPort: Bool = true) async throws {
         for service in services {
-            if try await actions.serviceController.isLoaded(service.label) {
+            let loaded = try await actions.serviceController.isLoaded(service.label)
+            if loaded {
                 guard journal.loadedServices.contains(service.label) else { throw CutoverError.serviceUnavailable }
+            }
+            let alreadyDisabled = try await actions.serviceController.isDisabled(service.label)
+            if !alreadyDisabled {
+                if !journal.disabledServices.contains(service.label) {
+                    journal.disabledServices.append(service.label)
+                    try save(journal)
+                }
+                try await actions.serviceController.disable(service.label)
+            }
+            if loaded {
                 try await actions.serviceController.bootout(service.label)
+                if !journal.stoppedServices.contains(service.label) {
+                    journal.stoppedServices.append(service.label)
+                    try save(journal)
+                }
             }
         }
         try await verifyStopped(services, journal: journal, verifyPort: verifyPort)
@@ -350,14 +804,25 @@ public actor CutoverOrchestrator {
         }
     }
 
-    private func restoreServices(_ services: [CutoverConfiguration.Service], journal: CutoverJournal) async throws {
-        for service in services.reversed() where journal.loadedServices.contains(service.label) {
+    private func restoreServices(_ services: [CutoverConfiguration.Service], journal: inout CutoverJournal) async throws {
+        for service in services.reversed() {
+            let shouldEnable = journal.disabledServices.contains(service.label)
+            let shouldBootstrap = journal.loadedServices.contains(service.label)
+            guard shouldEnable || shouldBootstrap else { continue }
+            if shouldEnable {
+                try await actions.serviceController.enable(service.label)
+                journal.disabledServices.removeAll { $0 == service.label }
+                try save(journal)
+            }
+            guard shouldBootstrap else { continue }
             if try await !actions.serviceController.isLoaded(service.label) {
                 try service.validatePlist()
                 if let port = servicePort(service, localPort: journal.localProxyPort) {
                     try await wait(.portUnavailable) { self.actions.portIsFree(port) }
                 }
                 try await actions.serviceController.bootstrap(service.plistPath)
+                journal.stoppedServices.removeAll { $0 == service.label }
+                try save(journal)
             }
             guard try await actions.serviceController.isLoaded(service.label) else { throw CutoverError.serviceUnavailable }
             if let port = servicePort(service, localPort: journal.localProxyPort) {
@@ -367,14 +832,26 @@ public actor CutoverOrchestrator {
     }
 
     private func startLocalProxy(_ port: Int, journal: CutoverJournal) async throws {
+        guard !shuttingDownForTermination else { throw CutoverError.unavailable }
         try await verifyStopped(localServices(journal), journal: journal, verifyPort: false)
+        guard !shuttingDownForTermination else { throw CutoverError.unavailable }
         if await actions.localProxyReady(), actions.portIsListening(port) { return }
-        try await wait(.portUnavailable) { self.actions.portIsFree(port) }
+        try await wait(.portUnavailable) { self.shuttingDownForTermination || self.actions.portIsFree(port) }
+        guard !shuttingDownForTermination else { throw CutoverError.unavailable }
         let state = journal.configuration.localProxyStateDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
         try await actions.startLocalProxy(port, state)
+        if shuttingDownForTermination {
+            await actions.shutdownLocalProxyForTermination()
+            throw CutoverError.unavailable
+        }
         try await wait(.localProxyUnhealthy) {
+            if self.shuttingDownForTermination { return true }
             guard await self.actions.localProxyReady() else { return false }
             return self.actions.portIsListening(port)
+        }
+        if shuttingDownForTermination {
+            await actions.shutdownLocalProxyForTermination()
+            throw CutoverError.unavailable
         }
     }
 

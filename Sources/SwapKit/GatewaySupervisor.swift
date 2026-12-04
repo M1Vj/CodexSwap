@@ -48,10 +48,22 @@ public actor GatewaySupervisor {
     private let hash: Hash
     private let probe: Probe
     private let initialBackoff: Duration
+    private let probeDelayOverride: Duration?
+    private let unhealthyProbeThreshold: Int
+    private let backoffResetWindow: Duration
+    private let diagnosticsLog: DiagnosticsLog
     private var lifecycle: Task<Void, Never>?
     private var process: Process?
     private var managedInstance: (GatewayInstance, CLIProxyAPIClient)?
     private var snapshotGeneration = 0
+
+    static let unhealthyConfirmationDelay: Duration = .seconds(2)
+
+    private enum MonitorExit {
+        case cancelled
+        case crashed(message: String, code: DiagnosticCode, lastHealthyAt: ContinuousClock.Instant)
+        case unhealthy(message: String, consecutiveFailures: Int, lastHealthyAt: ContinuousClock.Instant)
+    }
 
     public init(dataDirectory: URL = GatewaySupervisor.defaultDataDirectory, binary: URL? = nil) {
         self.init(dataDirectory: dataDirectory, binary: binary ?? Bundle.main.bundleURL
@@ -61,13 +73,21 @@ public actor GatewaySupervisor {
     init(dataDirectory: URL, binary: URL, keys: any EmbeddedGatewayKeyStore,
          hash: @escaping Hash = GatewaySupervisor.hashKey,
          probe: @escaping Probe = { await $0.snapshot(includePlugins: true) },
-         initialBackoff: Duration = .seconds(1)) {
+         initialBackoff: Duration = .seconds(1),
+         probeDelayOverride: Duration? = nil,
+         unhealthyProbeThreshold: Int = 3,
+         backoffResetWindow: Duration = .seconds(30),
+         diagnosticsLog: DiagnosticsLog = .shared) {
         self.dataDirectory = dataDirectory
         self.binary = binary
         self.keys = keys
         self.hash = hash
         self.probe = probe
         self.initialBackoff = initialBackoff
+        self.probeDelayOverride = probeDelayOverride
+        self.unhealthyProbeThreshold = max(1, unhealthyProbeThreshold)
+        self.backoffResetWindow = backoffResetWindow
+        self.diagnosticsLog = diagnosticsLog
         (updates, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
@@ -88,7 +108,9 @@ public actor GatewaySupervisor {
 
     func proxyTarget(port: Int) throws -> GatewayProxyTarget {
         guard let (instance, _) = managedInstance, instance.port == port,
-              process?.isRunning == true else { throw GatewayError.unavailable }
+              process?.isRunning == true,
+              runtime.phase == .running,
+              runtime.connection.status == .reachable else { throw GatewayError.unavailable }
         return GatewayProxyTarget(port: port, clientAPIKey: try embeddedClientAPIKey())
     }
 
@@ -161,10 +183,14 @@ public actor GatewaySupervisor {
 
     private func supervise(_ settings: EmbeddedGatewaySettings) async {
         guard FileManager.default.isExecutableFile(atPath: binary.path) else {
+            diagnosticsLog.record(component: .proxy, operation: .configuration, outcome: .failed,
+                                  level: .error, code: .notFound)
             publish(GatewayRuntime(.crashed, lastError: "The bundled gateway executable is missing or unavailable."))
             return
         }
         guard EmbeddedGatewaySettings.portRange.contains(settings.port) else {
+            diagnosticsLog.record(component: .proxy, operation: .configuration, outcome: .failed,
+                                  level: .error, code: .invalidInput)
             publish(GatewayRuntime(.crashed, lastError: "The gateway port is invalid."))
             return
         }
@@ -190,9 +216,13 @@ public actor GatewaySupervisor {
         } catch is CancellationError {
             return
         } catch GatewayError.keychainUnavailable {
+            diagnosticsLog.record(component: .proxy, operation: .configuration, outcome: .failed,
+                                  level: .error, code: .unauthorized)
             publish(GatewayRuntime(.crashed, lastError: GatewayError.keychainUnavailable.localizedDescription))
             return
         } catch {
+            diagnosticsLog.record(component: .proxy, operation: .configuration, outcome: .failed,
+                                  level: .error, code: Self.diagnosticCode(for: error))
             publish(GatewayRuntime(.crashed, lastError: "The gateway configuration could not be prepared."))
             return
         }
@@ -202,6 +232,10 @@ public actor GatewaySupervisor {
         while !Task.isCancelled {
             publish(GatewayRuntime(.starting, lastError: lastError))
             let started = ContinuousClock.now
+            let attemptID = UUID()
+            var healthyEnd = started
+            diagnosticsLog.record(component: .proxy, operation: .lifecycle, outcome: .started,
+                                  level: .info, correlationID: attemptID)
             do {
                 let instance = GatewayInstance(secret: try GatewaySecret.generate(), port: settings.port)
                 let client = try CLIProxyAPIClient(
@@ -209,17 +243,42 @@ public actor GatewaySupervisor {
                 )
                 let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
                 process = child
-                lastError = await monitor(child, settings: settings, client: client, instance: instance)
+                let exit = await monitor(child, settings: settings, client: client, instance: instance,
+                                         started: started, attemptID: attemptID)
                 managedInstance = nil
                 await Self.terminate(child)
                 process = nil
                 try? FileManager.default.removeItem(at: GatewayInstance.file(in: dataDirectory))
+                let durationMs = Self.durationMilliseconds(since: started)
+                switch exit {
+                case .cancelled:
+                    return
+                case .crashed(let message, let code, let lastHealthyAt):
+                    lastError = message
+                    healthyEnd = lastHealthyAt
+                    diagnosticsLog.record(component: .proxy, operation: .lifecycle, outcome: .failed,
+                                          level: .error, code: code, correlationID: attemptID,
+                                          durationMilliseconds: durationMs)
+                case .unhealthy(let message, let failures, let lastHealthyAt):
+                    lastError = message
+                    healthyEnd = lastHealthyAt
+                    diagnosticsLog.record(component: .proxy, operation: .lifecycle, outcome: .retrying,
+                                          level: .warning, code: .unavailable, correlationID: attemptID,
+                                          durationMilliseconds: durationMs, count: failures)
+                }
             } catch {
+                managedInstance = nil
+                process = nil
                 lastError = "The bundled gateway could not be started."
+                healthyEnd = started
+                diagnosticsLog.record(component: .proxy, operation: .lifecycle, outcome: .failed,
+                                      level: .error, code: Self.diagnosticCode(for: error),
+                                      correlationID: attemptID,
+                                      durationMilliseconds: Self.durationMilliseconds(since: started))
             }
             guard !Task.isCancelled else { return }
             publish(GatewayRuntime(.crashed, lastError: lastError))
-            if started.duration(to: .now) >= .seconds(30) { delay = initialBackoff }
+            if started.duration(to: healthyEnd) >= backoffResetWindow { delay = initialBackoff }
             do { try await Task.sleep(for: delay) } catch { return }
             delay = min(delay * 2, .seconds(30))
         }
@@ -257,38 +316,120 @@ public actor GatewaySupervisor {
         return child
     }
 
+    static func nextProbeDelay(
+        identified: Bool,
+        status: GatewayStatus,
+        tick: Duration,
+        probeDelayOverride: Duration?,
+        schedule: inout GatewayPollSchedule
+    ) -> Duration {
+        guard identified else { return tick }
+        if status == .unreachable {
+            return probeDelayOverride ?? unhealthyConfirmationDelay
+        }
+        return probeDelayOverride ?? schedule.nextDelay(after: status)
+    }
+
     private func monitor(_ child: Process, settings: EmbeddedGatewaySettings, client: CLIProxyAPIClient,
-                         instance: GatewayInstance) async -> String? {
+                         instance: GatewayInstance, started: ContinuousClock.Instant,
+                         attemptID: UUID) async -> MonitorExit {
         let deadline = ContinuousClock.now + .seconds(12)
         var identified = false
+        var consecutiveUnreachable = 0
+        var lastHealthyAt = started
         var nextProbe = ContinuousClock.now
         var schedule = GatewayPollSchedule(interval: settings.connection.pollingInterval)
+        let tick: Duration = probeDelayOverride.map {
+            max(Duration.milliseconds(1), min($0, Duration.milliseconds(150)))
+        } ?? .milliseconds(150)
         while child.isRunning && !Task.isCancelled {
             if .now >= nextProbe {
                 let generation = snapshotGeneration
                 let snapshot = await probe(client)
                 guard child.isRunning, !Task.isCancelled else { break }
+                var justIdentified = false
                 if snapshot.status == .reachable {
+                    consecutiveUnreachable = 0
                     if !identified {
                         do {
                             try Self.writePrivate(try JSONEncoder().encode(instance), to: GatewayInstance.file(in: dataDirectory))
                         } catch {
-                            return "The gateway status could not be saved."
+                            return .crashed(message: "The gateway status could not be saved.", code: .io,
+                                            lastHealthyAt: lastHealthyAt)
                         }
                         identified = true
+                        justIdentified = true
                         managedInstance = (instance, client)
+                        diagnosticsLog.record(component: .proxy, operation: .lifecycle, outcome: .succeeded,
+                                              level: .info, correlationID: attemptID,
+                                              durationMilliseconds: Self.durationMilliseconds(since: started))
+                    }
+                    lastHealthyAt = .now
+                } else if identified {
+                    if snapshot.status == .unreachable {
+                        consecutiveUnreachable += 1
+                    } else {
+                        consecutiveUnreachable = 0
                     }
                 }
-                if identified && snapshotGeneration == generation {
+                if identified && (justIdentified || snapshotGeneration == generation) {
                     publish(GatewayRuntime(.running, connection: snapshot, lastError: connectionError(snapshot)))
                 }
-                nextProbe = .now + (identified ? schedule.nextDelay(after: snapshot.status) : .milliseconds(150))
+                if identified && consecutiveUnreachable >= unhealthyProbeThreshold {
+                    return .unhealthy(
+                        message: "The gateway became unreachable after \(consecutiveUnreachable) consecutive health checks.",
+                        consecutiveFailures: consecutiveUnreachable,
+                        lastHealthyAt: lastHealthyAt
+                    )
+                }
+                let delay = Self.nextProbeDelay(
+                    identified: identified,
+                    status: snapshot.status,
+                    tick: tick,
+                    probeDelayOverride: probeDelayOverride,
+                    schedule: &schedule
+                )
+                nextProbe = .now + delay
             }
-            if !identified && .now >= deadline { return "The gateway did not pass its startup health check." }
-            do { try await Task.sleep(for: .milliseconds(150)) } catch { return nil }
+            if !identified && .now >= deadline {
+                return .crashed(message: "The gateway did not pass its startup health check.", code: .timeout,
+                                lastHealthyAt: lastHealthyAt)
+            }
+            do { try await Task.sleep(for: tick) } catch { return .cancelled }
         }
-        if Task.isCancelled { return nil }
-        return "The gateway exited (status \(child.terminationStatus))."
+        if Task.isCancelled { return .cancelled }
+        return .crashed(message: "The gateway exited (status \(child.terminationStatus)).", code: .unavailable,
+                        lastHealthyAt: lastHealthyAt)
+    }
+
+    private static func durationMilliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = start.duration(to: .now)
+        let millis = elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000
+        return Int(min(max(0, millis), 86_400_000))
+    }
+
+    private static func diagnosticCode(for error: Error) -> DiagnosticCode {
+        if let error = error as? GatewayError {
+            switch error {
+            case .keychainUnavailable, .managementKeyRejected, .managementAccessDenied:
+                return .unauthorized
+            case .invalidEndpoint, .invalidManagementKey, .invalidResponse:
+                return .invalidInput
+            case .settingsUnavailable:
+                return .io
+            case .unavailable, .unsupported:
+                return .unavailable
+            case .accountNotFound:
+                return .notFound
+            case .accountConflict, .oauthCallbackUnavailable:
+                return .busy
+            case .oauthTimedOut:
+                return .timeout
+            case .oauthFailed:
+                return .unknown
+            }
+        }
+        return DiagnosticCode.classify(error)
     }
 
     private static func terminate(_ child: Process) async {

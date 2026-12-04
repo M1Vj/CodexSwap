@@ -45,10 +45,84 @@ public struct CutoverPlan: Codable, Equatable, Sendable {
     }
 }
 
-enum CutoverError: String, Error, Sendable {
+public enum CutoverError: String, Error, CaseIterable, Sendable {
     case invalidConfig, unsafeJournal, busy, unavailable, invalidState, configChanged, accountConflict
     case sourceChanged, serviceUnavailable, portUnavailable, gatewayUnhealthy, credentialHealth, catalogUnhealthy
     case routingUnavailable, localProxyUnhealthy, journalWrite, timeout
+    case importSourceUnavailable, importDestinationUnavailable, importWriteFailed
+    case gatewaySettingsUnavailable, localProxyUnsafeState, localProxyUnavailable
+    case appNotRunning, noAccountsReady, accountsAlreadyPresent
+
+    static func classify(_ error: Error) -> CutoverError {
+        if let error = error as? CutoverError { return error }
+        if let error = error as? GatewayImportError {
+            switch error {
+            case .sourceUnavailable: return .importSourceUnavailable
+            case .destinationUnavailable: return .importDestinationUnavailable
+            case .cutoverRequired: return .invalidState
+            case .planChanged: return .sourceChanged
+            case .writeFailed: return .importWriteFailed
+            }
+        }
+        if let error = error as? OpenCodeProxyError {
+            switch error {
+            case .disabled, .launcherUnavailable: return .localProxyUnavailable
+            case .invalidPort: return .invalidConfig
+            case .cutoverRequired: return .invalidState
+            case .alreadyStarted: return .busy
+            case .unsafeDataDirectory: return .localProxyUnsafeState
+            case .portUnavailable: return .portUnavailable
+            }
+        }
+        if let error = error as? GatewayError {
+            switch error {
+            case .invalidEndpoint: return .invalidConfig
+            case .settingsUnavailable: return .gatewaySettingsUnavailable
+            case .accountNotFound: return .credentialHealth
+            case .accountConflict: return .accountConflict
+            case .oauthTimedOut: return .timeout
+            case .invalidManagementKey, .managementKeyRejected, .managementAccessDenied,
+                 .unavailable, .unsupported, .invalidResponse, .keychainUnavailable,
+                 .oauthCallbackUnavailable, .oauthFailed:
+                return .gatewayUnhealthy
+            }
+        }
+        if let error = error as? CodexModelCatalogError {
+            switch error {
+            case .execution(let commandError): return classify(commandError)
+            case .binaryMissing, .malformedJSON, .emptyCatalog,
+                 .duplicateBridgedModelID, .duplicateCatalogModelID:
+                return .catalogUnhealthy
+            }
+        }
+        if let error = error as? CodexCommandError {
+            switch error {
+            case .timeout: return .timeout
+            case .binaryMissing, .nonZeroExit, .outputLimitExceeded, .launchFailed:
+                return .catalogUnhealthy
+            }
+        }
+        if error is DecodingError {
+            return .unsafeJournal
+        }
+        return .unavailable
+    }
+
+    var diagnosticCode: DiagnosticCode {
+        switch self {
+        case .busy: .busy
+        case .timeout: .timeout
+        case .invalidConfig, .invalidState, .configChanged, .sourceChanged,
+             .accountConflict, .accountsAlreadyPresent, .noAccountsReady,
+             .localProxyUnsafeState: .invalidInput
+        case .unsafeJournal, .journalWrite, .importWriteFailed,
+             .importSourceUnavailable, .importDestinationUnavailable,
+             .gatewaySettingsUnavailable: .io
+        case .appNotRunning, .localProxyUnavailable, .serviceUnavailable: .notFound
+        case .portUnavailable, .gatewayUnhealthy, .credentialHealth,
+             .catalogUnhealthy, .routingUnavailable, .localProxyUnhealthy, .unavailable: .unavailable
+        }
+    }
 }
 
 struct CutoverConfiguration: Codable, Equatable, Sendable {
@@ -85,6 +159,30 @@ struct CutoverConfiguration: Codable, Equatable, Sendable {
             let config = try JSONDecoder().decode(Self.self, from: data)
             try config.validate()
             return config
+        } catch { throw CutoverError.invalidConfig }
+    }
+
+    static func loadLocalProxyAdoption(_ url: URL) throws -> Self? {
+        do {
+            guard let data = try CutoverFiles.read(url) else { return nil }
+            let config = try JSONDecoder().decode(Self.self, from: data)
+            let localServices = config.externalServices.filter { $0.role != .externalGateway }
+            guard !localServices.isEmpty || config.localProxyStateDirectory != nil else { return nil }
+            guard localServices.count <= 32,
+                  Set(localServices.map(\.label)).count == localServices.count,
+                  config.localProxyStateDirectory.map(Self.validPath) ?? true else {
+                throw CutoverError.invalidConfig
+            }
+            for service in localServices {
+                guard service.label.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"#, options: .regularExpression) != nil,
+                      Self.validPath(service.plistPath),
+                      service.port.map(EmbeddedGatewaySettings.portRange.contains) ?? true else {
+                    throw CutoverError.invalidConfig
+                }
+                try service.validatePlist()
+            }
+            return Self(externalGatewayAuthDir: nil, externalServices: localServices,
+                        localProxyStateDirectory: config.localProxyStateDirectory)
         } catch { throw CutoverError.invalidConfig }
     }
 

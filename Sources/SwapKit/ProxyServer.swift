@@ -1010,6 +1010,7 @@ public actor ProxyServer {
         public var apiUpstream: URL = URL(string: "https://api.openai.com")!
         var gatewayRoute: (@Sendable () async -> GatewayProxyRoute)?
         var dispatcherCatalog = DispatcherCatalogCache.shared
+        var servedEventCoalesceInterval: TimeInterval = 30
         public init() {}
     }
 
@@ -1053,12 +1054,18 @@ public actor ProxyServer {
     private var lifecycleStopCommittedTestHook: (@Sendable () async -> Void)?
     private var lifecycleStartCallerTestHook: (@Sendable () async -> Void)?
     private var authRecoveryReadTestHook: (@Sendable () async -> Void)?
+    private var gatewayCancellationClosedTestHook: (@Sendable () -> Void)?
+    static let gatewayActivityAlias = "gateway"
+
     private let verbose: Bool
     private var servedCount = 0
     private var lastActivityAt: Date?
     private var lastActivityAlias: String?
+    private var lastServedEventAt: ContinuousClock.Instant?
+    private var lastServedEventRunID: String?
     private let interactiveSelector = InteractiveTurnSelector()
     private var recordedTelemetryAttempts: [UUID: Set<Int>] = [:]
+    private var pendingGatewayTerminals: Set<UUID> = []
     private var taskRunPins = TaskRunPins()
 
     public struct Activity: Sendable {
@@ -1069,9 +1076,9 @@ public actor ProxyServer {
     public func activity() -> Activity {
         Activity(servedCount: servedCount, lastAt: lastActivityAt, lastAlias: lastActivityAlias)
     }
-    private func recordActivity(_ alias: String) {
+    private func recordActivity(_ alias: String, at now: Date = Date()) {
         servedCount += 1
-        lastActivityAt = Date()
+        lastActivityAt = now
         lastActivityAlias = alias
     }
 
@@ -1396,6 +1403,10 @@ public actor ProxyServer {
         authRecoveryReadTestHook = hook
     }
 
+    func setGatewayCancellationClosedTestHook(_ hook: (@Sendable () -> Void)?) {
+        gatewayCancellationClosedTestHook = hook
+    }
+
     private func startTrackedConnection(_ connection: NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>) {
         let id = UUID()
         let task = Task { [weak self] in
@@ -1424,7 +1435,11 @@ public actor ProxyServer {
     private func handleConnection(_ connection: NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>) async throws {
         let gatewayCancellation = gatewayRoute.map { _ in GatewayRelayCancellation() }
         if let gatewayCancellation {
-            connection.channel.closeFuture.whenComplete { _ in gatewayCancellation.close() }
+            let onClose = gatewayCancellationClosedTestHook
+            connection.channel.closeFuture.whenComplete { _ in
+                gatewayCancellation.close()
+                onClose?()
+            }
         }
         try await connection.executeThenClose { inbound, outbound in
             var iterator = inbound.makeAsyncIterator()
@@ -1621,50 +1636,123 @@ public actor ProxyServer {
                 try await writeError(outbound, status: .notFound, message: "Unsupported Codex gateway route")
                 return
             }
+            let rootRequestID = UUID()
+            await routingLog.write(RoutingDecisionLogRecord(
+                event: .requestStarted,
+                rootRequestID: rootRequestID,
+                attempt: 0,
+                reason: .requestStart
+            ))
             guard case .gateway(let target) = gateway, let gatewayHTTPClient, let gatewayCancellation else {
+                await recordRoutingTerminal(
+                    rootRequestID: rootRequestID,
+                    attemptCount: 0,
+                    status: Int(HTTPResponseStatus.badGateway.code),
+                    account: nil,
+                    outcome: .failure
+                )
                 try await writeError(outbound, status: .badGateway, message: "CodexSwap embedded gateway is unavailable")
                 return
             }
-            try await gatewayCancellation.run {
-                let request: HTTPClientRequest
-                if case .warmup(let alias) = mode {
-                    guard rawPath == "/backend-api/codex/responses",
-                          head.headers.first(name: "Authorization") == "Bearer local-loopback-only",
-                          let account = await self.gatewayWarmupAccount?(alias),
-                          account.routingEnabled, !account.accessToken.isEmpty,
-                          !account.isAccessTokenExpired(now: Date()) else {
-                        try await self.writeError(outbound, status: .serviceUnavailable,
-                                                  message: "Gateway warm-up account is unavailable")
-                        return
+            pendingGatewayTerminals.insert(rootRequestID)
+            defer { pendingGatewayTerminals.remove(rootRequestID) }
+            do {
+                try await gatewayCancellation.run {
+                    let request: HTTPClientRequest
+                    if case .warmup(let alias) = mode {
+                        guard rawPath == "/backend-api/codex/responses",
+                              head.headers.first(name: "Authorization") == "Bearer local-loopback-only",
+                              let account = await self.gatewayWarmupAccount?(alias),
+                              account.routingEnabled, !account.accessToken.isEmpty,
+                              !account.isAccessTokenExpired(now: Date()) else {
+                            await self.recordGatewayRoutingTerminalIfNeeded(
+                                rootRequestID: rootRequestID,
+                                attemptCount: 0,
+                                status: Int(HTTPResponseStatus.serviceUnavailable.code),
+                                outcome: .failure
+                            )
+                            try await self.writeError(outbound, status: .serviceUnavailable,
+                                                      message: "Gateway warm-up account is unavailable")
+                            return
+                        }
+                        let url = await self.targetURL(for: rawPath, query: query)
+                        request = GatewayProxyRelay.warmupRequest(head: head, body: body, account: account, url: url)
+                    } else {
+                        request = GatewayProxyRelay.request(head: head, body: body, target: target)
                     }
-                    let url = await self.targetURL(for: rawPath, query: query)
-                    request = GatewayProxyRelay.warmupRequest(head: head, body: body, account: account, url: url)
-                } else {
-                    request = GatewayProxyRelay.request(head: head, body: body, target: target)
-                }
-                let response: HTTPClientResponse
-                do {
-                    response = try await gatewayHTTPClient.execute(request, timeout: .seconds(600))
-                } catch {
-                    try Task.checkCancellation()
-                    try await self.writeError(outbound, status: .badGateway,
-                                              message: "CodexSwap could not reach the selected gateway route")
-                    return
-                }
-                if head.method == .GET, rawPath == "/backend-api/codex/models", response.status == .ok,
-                   response.headers.first(name: "Content-Encoding") == nil {
-                    let models = await self.config.dispatcherCatalog.routableDispatcherModels(httpClient: self.httpClient)
-                    if !models.isEmpty {
-                        let catalog = try await self.collect(response.body, cap: Self.codexModelsCatalogByteCap)
-                        let merged = DispatcherUpstream.mergingDispatcherSlugs(
-                            upstreamCatalogBody: Data(buffer: catalog), dispatcherModels: models
+                    let response: HTTPClientResponse
+                    do {
+                        response = try await gatewayHTTPClient.execute(request, timeout: .seconds(600))
+                    } catch {
+                        if Task.isCancelled || error is CancellationError {
+                            await self.recordGatewayRoutingTerminalIfNeeded(
+                                rootRequestID: rootRequestID,
+                                attemptCount: 1,
+                                status: nil,
+                                outcome: .cancelled
+                            )
+                            try Task.checkCancellation()
+                            throw error
+                        }
+                        await self.recordGatewayRoutingTerminalIfNeeded(
+                            rootRequestID: rootRequestID,
+                            attemptCount: 1,
+                            status: Int(HTTPResponseStatus.badGateway.code),
+                            outcome: .failure
                         )
-                        try await self.deliverBuffered(outbound, status: response.status, headers: response.headers,
-                                                       body: merged.map { ByteBuffer(data: $0) } ?? catalog)
+                        try await self.writeError(outbound, status: .badGateway,
+                                                  message: "CodexSwap could not reach the selected gateway route")
                         return
                     }
+                    let status = Int(response.status.code)
+                    let succeeded = response.status.code >= 200 && response.status.code < 300
+                    let shouldPublishServedActivity = status >= 200 && status < 500 && status != 401 && status != 429
+                    do {
+                        var deliveredMergedCatalog = false
+                        if head.method == .GET, rawPath == "/backend-api/codex/models", response.status == .ok,
+                           response.headers.first(name: "Content-Encoding") == nil {
+                            let models = await self.config.dispatcherCatalog.routableDispatcherModels(httpClient: self.httpClient)
+                            if !models.isEmpty {
+                                let catalog = try await self.collect(response.body, cap: Self.codexModelsCatalogByteCap)
+                                let merged = DispatcherUpstream.mergingDispatcherSlugs(
+                                    upstreamCatalogBody: Data(buffer: catalog), dispatcherModels: models
+                                )
+                                await self.publishServedActivity(Self.gatewayActivityAlias, mode: mode)
+                                try await self.deliverBuffered(outbound, status: response.status, headers: response.headers,
+                                                               body: merged.map { ByteBuffer(data: $0) } ?? catalog)
+                                deliveredMergedCatalog = true
+                            }
+                        }
+                        if !deliveredMergedCatalog {
+                            if shouldPublishServedActivity {
+                                await self.publishServedActivity(Self.gatewayActivityAlias, mode: mode)
+                            }
+                            try await GatewayProxyRelay.write(response, to: outbound)
+                        }
+                    } catch {
+                        await self.recordGatewayRoutingTerminalIfNeeded(
+                            rootRequestID: rootRequestID,
+                            attemptCount: 1,
+                            status: status,
+                            outcome: (Task.isCancelled || error is CancellationError) ? .cancelled : .failure
+                        )
+                        throw error
+                    }
+                    await self.recordGatewayRoutingTerminalIfNeeded(
+                        rootRequestID: rootRequestID,
+                        attemptCount: 1,
+                        status: status,
+                        outcome: succeeded ? .success : .failure
+                    )
                 }
-                try await GatewayProxyRelay.write(response, to: outbound)
+            } catch {
+                await recordGatewayRoutingTerminalIfNeeded(
+                    rootRequestID: rootRequestID,
+                    attemptCount: 0,
+                    status: nil,
+                    outcome: (Task.isCancelled || error is CancellationError) ? .cancelled : .failure
+                )
+                throw error
             }
             return
         }
@@ -2625,9 +2713,18 @@ public actor ProxyServer {
 
     private func publishServedActivity(_ alias: String, mode: ProxyRequestMode) async {
         guard !mode.isWarmup else { return }
+        let now = Date()
+        let monotonicNow = ContinuousClock.now
         let previousActivityAlias = lastActivityAlias
-        recordActivity(alias)
-        guard previousActivityAlias != alias else { return }
+        recordActivity(alias, at: now)
+        let intervalSeconds = config.servedEventCoalesceInterval.isFinite ? max(0, config.servedEventCoalesceInterval) : 30
+        let coalesceInterval = Duration.seconds(intervalSeconds)
+        let coalesceExpired = lastServedEventAt.map {
+            $0.duration(to: monotonicNow) >= coalesceInterval
+        } ?? true
+        guard previousActivityAlias != alias || lastServedEventRunID != mode.taskRunID || coalesceExpired else { return }
+        lastServedEventAt = monotonicNow
+        lastServedEventRunID = mode.taskRunID
         await sink.handle(ProxyEvent(kind: .served, from: alias, to: nil, limit: nil, resetAt: nil, runID: mode.taskRunID))
     }
 
@@ -2779,6 +2876,22 @@ public actor ProxyServer {
             costCompleteness: costCompleteness
         )
         Task { await telemetry.recordAttempt(event) }
+    }
+
+    private func recordGatewayRoutingTerminalIfNeeded(
+        rootRequestID: UUID,
+        attemptCount: Int,
+        status: Int?,
+        outcome: UsageTelemetryRootOutcome
+    ) async {
+        guard pendingGatewayTerminals.remove(rootRequestID) != nil else { return }
+        await recordRoutingTerminal(
+            rootRequestID: rootRequestID,
+            attemptCount: attemptCount,
+            status: status,
+            account: nil,
+            outcome: outcome
+        )
     }
 
     private func recordRoutingTerminal(

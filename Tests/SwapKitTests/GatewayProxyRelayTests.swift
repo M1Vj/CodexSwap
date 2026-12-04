@@ -160,21 +160,293 @@ final class GatewayProxyRelayTests: XCTestCase {
         XCTAssertTrue(gatewayRequests.isEmpty)
     }
 
+    func testGatewayRelayEmitsServedActivityRespectsCoalescingAndLogsRoutingDecisions() async throws {
+        let gateway = try await stub()
+        let alpha = try await stub()
+        let codex = try await stub()
+        var settings = Settings.default
+        settings.bridgedModels = [.init(modelID: "synthetic-free", baseURL: "http://127.0.0.1:\(alpha.port)",
+                                       upstream: .responsesPassthrough)]
+        let warmupAccount = Account(alias: "synthetic-warmup", accountID: "synthetic-account", accessToken: "synthetic-pinned")
+        let sink = GatewayServedSink()
+        let harness = try await makeProxy(
+            gatewayPort: gateway.port,
+            settings: settings,
+            codexPort: codex.port,
+            warmupAccount: warmupAccount,
+            sink: sink,
+            servedEventCoalesceInterval: 0.5
+        )
+        await sink.attach(harness.server)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        let catalogRequest = URLRequest(url: URL(string: "\(harness.origin)/backend-api/codex/models")!, timeoutInterval: 4)
+        let (_, firstResponse) = try await session.data(for: catalogRequest)
+        XCTAssertEqual((firstResponse as? HTTPURLResponse)?.statusCode, 200)
+        let firstActivity = await harness.server.activity()
+        XCTAssertEqual(firstActivity.servedCount, 1)
+        XCTAssertEqual(firstActivity.lastAlias, ProxyServer.gatewayActivityAlias)
+        XCTAssertNotNil(firstActivity.lastAt)
+        let firstObservations = await sink.recorded()
+        XCTAssertEqual(firstObservations, [
+            GatewayServedSink.Observation(
+                eventAlias: ProxyServer.gatewayActivityAlias,
+                runID: nil,
+                activityAlias: ProxyServer.gatewayActivityAlias,
+                servedCount: 1,
+                hasActivityTimestamp: true
+            ),
+        ])
+
+        var secondRequest = URLRequest(url: URL(string: "\(harness.origin)/backend-api/codex/responses")!, timeoutInterval: 4)
+        secondRequest.httpMethod = "POST"
+        secondRequest.httpBody = Data(#"{"model":"synthetic-native","input":"burst"}"#.utf8)
+        secondRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (_, secondResponse) = try await session.data(for: secondRequest)
+        XCTAssertEqual((secondResponse as? HTTPURLResponse)?.statusCode, 422)
+        let secondActivity = await harness.server.activity()
+        XCTAssertEqual(secondActivity.servedCount, 2)
+        let coalescedObservations = await sink.recorded()
+        XCTAssertEqual(coalescedObservations.count, 1, "rapid gateway requests should coalesce .served notifications")
+
+        var warmupRequest = URLRequest(url: URL(string: "\(harness.origin)/backend-api/codex/responses")!, timeoutInterval: 4)
+        warmupRequest.httpMethod = "POST"
+        warmupRequest.httpBody = Data(#"{"model":"synthetic-native","input":"warm up"}"#.utf8)
+        warmupRequest.setValue("Bearer local-loopback-only", forHTTPHeaderField: "Authorization")
+        warmupRequest.setValue("synthetic-warmup", forHTTPHeaderField: ProxyRequestMode.warmupHeader)
+        let (_, warmupResponse) = try await session.data(for: warmupRequest)
+        XCTAssertEqual((warmupResponse as? HTTPURLResponse)?.statusCode, 422)
+        let afterWarmupActivity = await harness.server.activity()
+        XCTAssertEqual(afterWarmupActivity.servedCount, 2)
+        let afterWarmupObservations = await sink.recorded()
+        XCTAssertEqual(afterWarmupObservations.count, 1)
+
+        var alphaRequest = URLRequest(url: URL(string: "\(harness.origin)/backend-api/codex/responses")!, timeoutInterval: 4)
+        alphaRequest.httpMethod = "POST"
+        alphaRequest.httpBody = Data(#"{"model":"synthetic-free","input":"alpha"}"#.utf8)
+        alphaRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (_, alphaResponse) = try await session.data(for: alphaRequest)
+        XCTAssertEqual((alphaResponse as? HTTPURLResponse)?.statusCode, 200)
+        let afterAlphaActivity = await harness.server.activity()
+        XCTAssertEqual(afterAlphaActivity.servedCount, 2)
+        let afterAlphaObservations = await sink.recorded()
+        XCTAssertEqual(afterAlphaObservations.count, 1)
+
+        try await Task.sleep(for: .milliseconds(600))
+        let (_, thirdResponse) = try await session.data(for: catalogRequest)
+        XCTAssertEqual((thirdResponse as? HTTPURLResponse)?.statusCode, 200)
+        let thirdActivity = await harness.server.activity()
+        XCTAssertEqual(thirdActivity.servedCount, 3)
+        let refreshedObservations = await sink.recorded()
+        XCTAssertEqual(refreshedObservations.count, 2, "gateway .served should re-emit once the coalesce window expires")
+        XCTAssertEqual(refreshedObservations.last?.servedCount, 3)
+
+        await gateway.server.stop()
+        let (_, failedResponse) = try await session.data(for: catalogRequest)
+        XCTAssertEqual((failedResponse as? HTTPURLResponse)?.statusCode, 502)
+        let afterFailureActivity = await harness.server.activity()
+        XCTAssertEqual(afterFailureActivity.servedCount, 3)
+        let afterFailureObservations = await sink.recorded()
+        XCTAssertEqual(afterFailureObservations.count, 2)
+
+        await harness.server.stop()
+        let logText = try String(contentsOf: harness.routingLogURL, encoding: .utf8)
+        let decoder = JSONDecoder()
+        let records = try logText.split(separator: "\n", omittingEmptySubsequences: true).map { line in
+            try decoder.decode(RoutingDecisionLogRecord.self, from: Data(line.utf8))
+        }
+        let startedIDs = Set(records.filter { $0.event == .requestStarted }.map(\.rootRequestID))
+        let terminals = records.filter { $0.event == .requestTerminal }
+        XCTAssertEqual(startedIDs.count, 5)
+        XCTAssertEqual(Set(terminals.map(\.rootRequestID)), startedIDs)
+        XCTAssertEqual(terminals.filter { $0.routingDecision == .success && $0.status == 200 }.count, 2)
+        XCTAssertEqual(terminals.filter { $0.routingDecision == .failure && $0.status == 422 }.count, 2)
+        XCTAssertEqual(terminals.filter { $0.routingDecision == .failure && $0.status == 502 }.count, 1)
+    }
+
+    func testPreEntryGatewayCancellationLogsCancelledRoutingTerminal() async throws {
+        let gateway = try await stub()
+        let gatewayPort = gateway.port
+        let routeEntered = expectation(description: "gateway route resolution entered")
+        let channelClosed = expectation(description: "gateway cancellation closed after client disconnect")
+        channelClosed.assertForOverFulfill = false
+        let routeGate = GatewayRouteGate()
+        let harness = try await makeProxy(
+            gatewayPort: gatewayPort,
+            gatewayRouteOverride: {
+                routeEntered.fulfill()
+                await routeGate.wait()
+                return .gateway(.init(port: gatewayPort, clientAPIKey: "synthetic-gateway-key"))
+            }
+        )
+        addTeardownBlock { await routeGate.release() }
+        await harness.server.setGatewayCancellationClosedTestHook {
+            channelClosed.fulfill()
+        }
+
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        addTeardownBlock { try await client.shutdown() }
+        let responseTask = Task {
+            var request = HTTPClientRequest(url: "\(harness.origin)/backend-api/codex/responses")
+            request.method = .POST
+            request.headers.add(name: "Content-Type", value: "application/json")
+            request.body = .bytes(ByteBuffer(string: #"{"model":"synthetic-native","input":"cancel before entry"}"#))
+            return try await client.execute(request, timeout: .seconds(30))
+        }
+        defer { responseTask.cancel() }
+
+        guard await XCTWaiter.fulfillment(of: [routeEntered], timeout: 10) == .completed else {
+            return XCTFail("proxy never entered gateway route resolution")
+        }
+        responseTask.cancel()
+        do {
+            _ = try await responseTask.value
+            XCTFail("cancelled client received a response")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "unexpected client error: \(error)")
+        }
+        guard await XCTWaiter.fulfillment(of: [channelClosed], timeout: 10) == .completed else {
+            return XCTFail("proxy did not observe client disconnect before gateway relay entry")
+        }
+        await harness.server.setGatewayCancellationClosedTestHook(nil)
+        await routeGate.release()
+        await harness.server.stop()
+
+        let gatewayRequests = await gateway.server.requests
+        XCTAssertTrue(gatewayRequests.isEmpty, "pre-entry cancellation must not dispatch to gateway")
+
+        let logText = try String(contentsOf: harness.routingLogURL, encoding: .utf8)
+        let decoder = JSONDecoder()
+        let records = try logText.split(separator: "\n", omittingEmptySubsequences: true).map { line in
+            try decoder.decode(RoutingDecisionLogRecord.self, from: Data(line.utf8))
+        }
+        let started = records.filter { $0.event == .requestStarted }
+        let terminals = records.filter { $0.event == .requestTerminal }
+        XCTAssertEqual(started.count, 1)
+        XCTAssertEqual(terminals.count, 1)
+        let startedRecord = try XCTUnwrap(started.first)
+        let terminalRecord = try XCTUnwrap(terminals.first)
+        XCTAssertEqual(terminalRecord.rootRequestID, startedRecord.rootRequestID)
+        XCTAssertEqual(terminalRecord.attemptCount, 0)
+        XCTAssertNil(terminalRecord.status)
+        XCTAssertEqual(terminalRecord.routingDecision, .failure)
+        XCTAssertEqual(terminalRecord.reason, .terminalFailure)
+    }
+
+    func testGatewayAuthRateLimitAndServerErrorsDoNotEmitServedActivity() async throws {
+        let gateway = try await stub()
+        let sink = GatewayServedSink()
+        let harness = try await makeProxy(
+            gatewayPort: gateway.port,
+            sink: sink,
+            servedEventCoalesceInterval: 0
+        )
+        await sink.attach(harness.server)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        for statusCode in [401, 429, 500, 503] {
+            var request = URLRequest(url: URL(string: "\(harness.origin)/backend-api/codex/responses")!, timeoutInterval: 4)
+            request.httpMethod = "POST"
+            request.httpBody = Data(#"{"model":"synthetic-native","input":"error"}"#.utf8)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(String(statusCode), forHTTPHeaderField: "X-Test-Status")
+            let (_, response) = try await session.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, statusCode)
+            let activity = await harness.server.activity()
+            XCTAssertEqual(activity.servedCount, 0, "status \(statusCode) must not record served activity")
+            XCTAssertNil(activity.lastAlias)
+            XCTAssertNil(activity.lastAt)
+            let observations = await sink.recorded()
+            XCTAssertTrue(observations.isEmpty, "status \(statusCode) must not emit .served")
+        }
+
+        let catalogRequest = URLRequest(url: URL(string: "\(harness.origin)/backend-api/codex/models")!, timeoutInterval: 4)
+        let (_, okResponse) = try await session.data(for: catalogRequest)
+        XCTAssertEqual((okResponse as? HTTPURLResponse)?.statusCode, 200)
+        let okActivity = await harness.server.activity()
+        XCTAssertEqual(okActivity.servedCount, 1)
+        let okObservations = await sink.recorded()
+        XCTAssertEqual(okObservations.count, 1)
+
+        var unprocessableRequest = URLRequest(url: URL(string: "\(harness.origin)/backend-api/codex/responses")!, timeoutInterval: 4)
+        unprocessableRequest.httpMethod = "POST"
+        unprocessableRequest.httpBody = Data(#"{"model":"synthetic-native","input":"unprocessable"}"#.utf8)
+        unprocessableRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let (_, unprocessableResponse) = try await session.data(for: unprocessableRequest)
+        XCTAssertEqual((unprocessableResponse as? HTTPURLResponse)?.statusCode, 422)
+        let after422Activity = await harness.server.activity()
+        XCTAssertEqual(after422Activity.servedCount, 2)
+        let after422Observations = await sink.recorded()
+        XCTAssertEqual(after422Observations.count, 2)
+
+        for statusCode in [401, 429, 500] {
+            var request = URLRequest(url: URL(string: "\(harness.origin)/backend-api/codex/responses")!, timeoutInterval: 4)
+            request.httpMethod = "POST"
+            request.httpBody = Data(#"{"model":"synthetic-native","input":"error-after-ok"}"#.utf8)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(String(statusCode), forHTTPHeaderField: "X-Test-Status")
+            let (_, response) = try await session.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, statusCode)
+            let activity = await harness.server.activity()
+            XCTAssertEqual(activity.servedCount, 2, "status \(statusCode) must not increment servedCount")
+            let observations = await sink.recorded()
+            XCTAssertEqual(observations.count, 2, "status \(statusCode) must not emit .served")
+        }
+
+        await harness.server.stop()
+        let logText = try String(contentsOf: harness.routingLogURL, encoding: .utf8)
+        let decoder = JSONDecoder()
+        let records = try logText.split(separator: "\n", omittingEmptySubsequences: true).map { line in
+            try decoder.decode(RoutingDecisionLogRecord.self, from: Data(line.utf8))
+        }
+        let startedIDs = Set(records.filter { $0.event == .requestStarted }.map(\.rootRequestID))
+        let terminals = records.filter { $0.event == .requestTerminal }
+        XCTAssertEqual(startedIDs.count, 9)
+        XCTAssertEqual(terminals.count, 9)
+        XCTAssertEqual(Set(terminals.map(\.rootRequestID)), startedIDs)
+    }
+
     private func proxy(gatewayPort: Int, settings: Settings = .default, codexPort: Int? = nil,
                        warmupAccount: Account? = nil) async throws -> String {
+        try await makeProxy(
+            gatewayPort: gatewayPort,
+            settings: settings,
+            codexPort: codexPort,
+            warmupAccount: warmupAccount
+        ).origin
+    }
+
+    private func makeProxy(
+        gatewayPort: Int,
+        settings: Settings = .default,
+        codexPort: Int? = nil,
+        warmupAccount: Account? = nil,
+        sink: ProxyEventSink = NullEventSink(),
+        servedEventCoalesceInterval: TimeInterval = 30,
+        gatewayRouteOverride: (@Sendable () async -> GatewayProxyRoute)? = nil
+    ) async throws -> (origin: String, server: ProxyServer, routingLogURL: URL) {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         addTeardownBlock { try FileManager.default.removeItem(at: scratch) }
         var config = ProxyServer.Config()
         if let codexPort { config.upstream = URL(string: "http://127.0.0.1:\(codexPort)")! }
-        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "synthetic-gateway-key")) }
+        config.gatewayRoute = gatewayRouteOverride ?? { .gateway(.init(port: gatewayPort, clientAPIKey: "synthetic-gateway-key")) }
         config.dispatcherCatalog = DispatcherCatalogCache(
             ttlSeconds: 60,
             upstream: DispatcherUpstream(baseURL: "invalid"),
             codexSlugs: CodexCatalogSlugCache(loader: { ["synthetic-native"] })
         )
+        config.servedEventCoalesceInterval = servedEventCoalesceInterval
+        let diagnostics = DiagnosticsLog(url: scratch.appendingPathComponent("diagnostics.jsonl"))
+        let routingLogURL = scratch.appendingPathComponent("routing.jsonl")
+        let routingLog = RoutingDecisionLog(url: routingLogURL, diagnosticsLog: diagnostics)
         let proxy = ProxyServer(store: AccountStore(url: scratch.appendingPathComponent("accounts.json")),
                                 config: config, settingsProvider: { settings },
+                                sink: sink,
+                                diagnosticsLog: diagnostics,
+                                routingLog: routingLog,
                                 gatewayWarmupAccount: { alias in
                                     warmupAccount?.alias == alias ? warmupAccount : nil
                                 })
@@ -183,7 +455,7 @@ final class GatewayProxyRelayTests: XCTestCase {
         let port = await proxy.port()
         let address = try XCTUnwrap(port)
         XCTAssertFalse([58432, 8317, URL(string: DispatcherUpstream.defaultBaseURL)!.port!].contains(address))
-        return "http://127.0.0.1:\(address)"
+        return ("http://127.0.0.1:\(address)", proxy, routingLogURL)
     }
 
     private func stub(cancellationProbe: GatewayStub.CancellationProbe? = nil)
@@ -299,13 +571,63 @@ private actor GatewayStub {
             default:
                 let alpha = head.uri == "/codex/responses"
                 let data = head.method == .GET ? Self.catalog : Self.payload
+                let forcedStatus = head.headers.first(name: "X-Test-Status")
+                    .flatMap(Int.init)
+                    .map { HTTPResponseStatus(statusCode: $0) }
+                let status = forcedStatus ?? (head.method == .GET || alpha ? .ok : .unprocessableEntity)
                 let headers: HTTPHeaders = ["Content-Type": "application/json", "Content-Length": String(data.count),
                                             "X-Gateway-Probe": "preserved"]
-                try await outbound.write(.head(.init(version: .http1_1,
-                    status: head.method == .GET || alpha ? .ok : .unprocessableEntity, headers: headers)))
+                try await outbound.write(.head(.init(version: .http1_1, status: status, headers: headers)))
                 try await outbound.write(.body(.byteBuffer(.init(data: data))))
             }
             try await outbound.write(.end(nil))
         } catch {}
+    }
+}
+
+private actor GatewayServedSink: ProxyEventSink {
+    struct Observation: Equatable, Sendable {
+        let eventAlias: String?
+        let runID: String?
+        let activityAlias: String?
+        let servedCount: Int
+        let hasActivityTimestamp: Bool
+    }
+
+    private weak var server: ProxyServer?
+    private var observations: [Observation] = []
+
+    func attach(_ server: ProxyServer) {
+        self.server = server
+    }
+
+    func handle(_ event: ProxyEvent) async {
+        guard event.kind == .served else { return }
+        let activity = await server?.activity()
+        observations.append(Observation(
+            eventAlias: event.from,
+            runID: event.runID,
+            activityAlias: activity?.lastAlias,
+            servedCount: activity?.servedCount ?? -1,
+            hasActivityTimestamp: activity?.lastAt != nil
+        ))
+    }
+
+    func recorded() -> [Observation] { observations }
+}
+
+private actor GatewayRouteGate {
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }

@@ -68,8 +68,15 @@ actor CredentialRenewalCoordinator {
         now: Date = Date()
     ) async -> CredentialRenewalResult {
         guard !admissionClosed, !Task.isCancelled else { return .unavailable }
-        guard let lease = AccountOwnership.legacyRenewalLease(for: account, in: store.credentialSupportDirectory)
-        else { return .notRenewable }
+        let lease: CutoverLock
+        switch AccountOwnership.acquireLegacyRenewalLease(for: account, in: store.credentialSupportDirectory) {
+        case .acquired(let acquired):
+            lease = acquired
+        case .gatewayOwned:
+            return .notRenewable
+        case .busy, .unavailable:
+            return .unavailable
+        }
         defer { withExtendedLifetime(lease) {} }
         guard let source = AuthenticationRecovery.source(for: account),
               source.kind != .legacySnapshot, source.kind != .unknown,

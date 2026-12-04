@@ -1,7 +1,7 @@
 import Foundation
 import AsyncHTTPClient
 
-/// Live roster of the opencode-indefinite dispatcher. The dispatcher needs no
+/// Live roster of the local OpenCode dispatcher. The dispatcher needs no
 /// OAuth from its callers: it manufactures its own credential and only asks for
 /// x-opencode-* identity headers used purely for session affinity.
 public struct DispatcherUpstream: Sendable {

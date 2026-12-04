@@ -68,11 +68,11 @@ private final class OwnerCLIRefreshSession: @unchecked Sendable {
               let account = result["account"] as? [String: Any],
               account["type"] as? String == "chatgpt" else { return false }
         try? input.fileHandleForWriting.close()
-        let exitDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 0.2)
+        let exitDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 5)
         while isRunning, ProcessInfo.processInfo.systemUptime < exitDeadline {
             usleep(10_000)
         }
-        return isRunning || exitStatus == 0
+        return !isRunning && exitedCleanly
     }
 
     private func send(_ message: [String: Any]) -> Bool {
@@ -120,13 +120,25 @@ private final class OwnerCLIRefreshSession: @unchecked Sendable {
         guard pid > 0 else { return }
         // Descendants can outlive the leader, so teardown always targets the group.
         _ = Darwin.killpg(pid, SIGTERM)
+        var groupGone = false
         let deadline = ProcessInfo.processInfo.systemUptime + 0.2
         while ProcessInfo.processInfo.systemUptime < deadline {
             _ = isRunning
-            if Darwin.killpg(pid, 0) == -1, errno == ESRCH { break }
+            if Darwin.killpg(pid, 0) == -1, errno == ESRCH {
+                groupGone = true
+                break
+            }
             usleep(10_000)
         }
-        _ = Darwin.killpg(pid, SIGKILL)
+        if !groupGone {
+            _ = isRunning
+            if Darwin.killpg(pid, 0) == -1, errno == ESRCH {
+                groupGone = true
+            }
+        }
+        if !(groupGone && exitStatus != nil) {
+            _ = Darwin.killpg(pid, SIGKILL)
+        }
         if exitStatus == nil {
             var status: Int32 = 0
             while waitpid(pid, &status, 0) == -1, errno == EINTR {}
@@ -141,6 +153,11 @@ private final class OwnerCLIRefreshSession: @unchecked Sendable {
         if result == pid { exitStatus = status; return false }
         if result == -1, errno == ECHILD { exitStatus = -1; return false }
         return true
+    }
+
+    private var exitedCleanly: Bool {
+        guard let status = exitStatus else { return false }
+        return (status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0
     }
 
     private func spawn() -> Bool {
@@ -161,7 +178,16 @@ private final class OwnerCLIRefreshSession: @unchecked Sendable {
         var attributes: posix_spawnattr_t?
         guard posix_spawnattr_init(&attributes) == 0 else { return false }
         defer { posix_spawnattr_destroy(&attributes) }
-        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
+        var emptyMask = sigset_t()
+        sigemptyset(&emptyMask)
+        var defaultSignals = sigset_t()
+        sigfillset(&defaultSignals)
+        guard posix_spawnattr_setflags(
+                  &attributes,
+                  Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)
+              ) == 0,
+              posix_spawnattr_setsigmask(&attributes, &emptyMask) == 0,
+              posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0,
               posix_spawnattr_setpgroup(&attributes, 0) == 0 else { return false }
         return withCStringArray([binary, "app-server"]) { argv in
             withCStringArray(environment.keys.sorted().map { "\($0)=\(environment[$0] ?? "")" }) { envp in

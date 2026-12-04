@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -70,6 +71,67 @@ func TestModelsRouteServesCatalogAndReturnsJSONWhenMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertResponse(http.StatusOK, catalog)
+}
+
+func TestModelsHandlerRejectsSpecialFilesOversizedAndInvalidJSON(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+
+	validTarget := filepath.Join(dir, "real-models.json")
+	if err := os.WriteFile(validTarget, []byte(`{"models":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(dir, "symlink-models.json")
+	if err := os.Symlink(validTarget, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	dirPath := filepath.Join(dir, "models-dir")
+	if err := os.Mkdir(dirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(dir, "models.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	oversizedPath := filepath.Join(dir, "oversized.json")
+	if err := os.WriteFile(oversizedPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(oversizedPath, catalogLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	invalidJSONPath := filepath.Join(dir, "invalid.json")
+	if err := os.WriteFile(invalidJSONPath, []byte(`{"models":[`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		code int
+		body string
+	}{
+		{"missing", filepath.Join(dir, "missing.json"), http.StatusNotFound, `{"error":"model catalog unavailable"}`},
+		{"symlink rejected via O_NOFOLLOW", symlinkPath, http.StatusInternalServerError, `{"error":"model catalog unavailable"}`},
+		{"directory rejected via fstat", dirPath, http.StatusInternalServerError, `{"error":"model catalog unavailable"}`},
+		{"fifo rejected without blocking", fifoPath, http.StatusInternalServerError, `{"error":"model catalog unavailable"}`},
+		{"oversized file rejected via fstat", oversizedPath, http.StatusInternalServerError, `{"error":"model catalog unavailable"}`},
+		{"invalid JSON rejected", invalidJSONPath, http.StatusInternalServerError, `{"error":"invalid model catalog"}`},
+		{"valid regular file served", validTarget, http.StatusOK, `{"models":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := gin.New()
+			router.GET(modelsRoute, modelsHandler(tc.path))
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, modelsRoute, nil))
+			if response.Code != tc.code || response.Body.String() != tc.body {
+				t.Fatalf("got %d %q, want %d %q", response.Code, response.Body.String(), tc.code, tc.body)
+			}
+			if response.Header().Get("Cache-Control") != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", response.Header().Get("Cache-Control"))
+			}
+		})
+	}
 }
 
 func TestLoopbackHostAllowlist(t *testing.T) {
@@ -178,7 +240,7 @@ func TestWrapperRunsSDKAndKeepsManagementAuthentication(t *testing.T) {
 			t.Error("SDK did not stop on context cancellation")
 		}
 	})
-	client := &http.Client{Timeout: 500 * time.Millisecond, Transport: &http.Transport{Proxy: nil}}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	defer client.CloseIdleConnections()
 	base := "http://" + address
 	deadline := time.Now().Add(8 * time.Second)

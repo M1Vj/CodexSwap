@@ -222,7 +222,7 @@ public struct GatewayAccountImporter: Sendable {
         switch source {
         case .codexswap:
             guard let bytes = Self.readFile(accountStoreFile, limit: 64 * 1024 * 1024),
-                  let store = try? JSONDecoder().decode(StoreData.self, from: bytes) else {
+                  let store = try? JSONDecoder.codex.decode(StoreData.self, from: bytes) else {
                 throw GatewayImportError.sourceUnavailable
             }
             candidates = store.accounts.map(codexCandidate)
@@ -244,6 +244,7 @@ public struct GatewayAccountImporter: Sendable {
         let eligible = candidates.filter { $0.data != nil }
         let byName = Dictionary(grouping: eligible.compactMap { $0.name?.lowercased() }, by: { $0 })
         let byIdentity = Dictionary(grouping: eligible.compactMap(\.identity), by: { $0 })
+        let byCodexID = Dictionary(grouping: eligible.compactMap(\.codexID), by: { $0 })
         let rows: [Plan.Account] = candidates.enumerated().map { index, entry in
             let disposition: Plan.Account.Disposition
             let reason: String?
@@ -253,6 +254,8 @@ public struct GatewayAccountImporter: Sendable {
                     (disposition, reason) = (.conflict, "duplicateFilename")
                 } else if entry.identity.map({ (byIdentity[$0]?.count ?? 0) > 1 }) == true {
                     (disposition, reason) = (.conflict, "duplicateEmail")
+                } else if entry.codexID.map({ (byCodexID[$0]?.count ?? 0) > 1 }) == true {
+                    (disposition, reason) = (.conflict, "duplicateAccount")
                 } else if let matches = existingNames[key] {
                     if matches.count == 1, let match = matches.first, match.lastPathComponent == name,
                        Self.readFile(match, limit: Self.maxAuthBytes) == data {
@@ -294,6 +297,7 @@ public struct GatewayAccountImporter: Sendable {
         guard !account.isArchived else { return skipped("archivedAccount") }
         guard !account.needsLogin else { return skipped("requiresLogin") }
         var tokens = account.tokens
+        let credentialAccountID = tokens.accountId
         var lastRefresh = ""
         let managed = AccountOwnership.classify(account: account) == .codexBarManaged
         let source = account.credentialSource
@@ -304,11 +308,17 @@ public struct GatewayAccountImporter: Sendable {
             if managed, file.lastPathComponent != "auth.json" {
                 file = file.appendingPathComponent("auth.json")
             }
-            guard let auth = StandaloneAccountRemoval.readBoundedAuthFile(file), let current = auth.tokens,
-                  !tokens.accountId.isEmpty, current.accountId == tokens.accountId,
-                  JWT.identity(fromAccessToken: current.accessToken).accountID.map({ $0 == tokens.accountId }) ?? true else {
+            guard let auth = StandaloneAccountRemoval.readBoundedAuthFile(file), var current = auth.tokens,
+                  !credentialAccountID.isEmpty else {
                 return skipped("credentialSourceUnavailable")
             }
+            let claimed = JWT.identity(fromAccessToken: current.accessToken).accountID
+            let currentMatches = current.accountId == credentialAccountID
+                || (managed && current.accountId.isEmpty && claimed == credentialAccountID)
+            guard currentMatches, claimed.map({ $0 == credentialAccountID }) ?? true else {
+                return skipped("credentialSourceUnavailable")
+            }
+            if current.accountId.isEmpty { current.accountId = credentialAccountID }
             tokens = current
             lastRefresh = auth.lastRefresh ?? ""
         }
@@ -318,10 +328,14 @@ public struct GatewayAccountImporter: Sendable {
         let secret = [account.accessToken, account.refreshToken, account.idToken,
                       tokens.accessToken, tokens.refreshToken, tokens.idToken]
         let email = Self.email(account.email, excluding: secret)
+        let rawExportedAccountID = account.accountID.isEmpty ? tokens.accountId : account.accountID
+        guard let exportedAccountID = Self.safeAccountID(rawExportedAccountID, excluding: secret) else {
+            return skipped("invalidOAuthCredentials")
+        }
         let formatter = ISO8601DateFormatter()
         var credentials: [String: Any] = [
             "type": "codex", "id_token": tokens.idToken, "access_token": tokens.accessToken,
-            "refresh_token": tokens.refreshToken, "account_id": tokens.accountId,
+            "refresh_token": tokens.refreshToken, "account_id": exportedAccountID,
             "email": email ?? "", "last_refresh": lastRefresh,
             "expired": JWT.expiry(tokens.accessToken).map(formatter.string(from:)) ?? "",
             "disabled": !account.routingEnabled,
@@ -329,7 +343,7 @@ public struct GatewayAccountImporter: Sendable {
         if let planType = account.planType { credentials["plan_type"] = planType }
         guard let data = try? JSONSerialization.data(withJSONObject: credentials, options: [.sortedKeys, .withoutEscapingSlashes]),
               data.count <= Self.maxAuthBytes else { return skipped("invalidOAuthCredentials") }
-        let hash = SHA256.hash(data: Data(tokens.accountId.utf8)).prefix(16)
+        let hash = SHA256.hash(data: Data(exportedAccountID.utf8)).prefix(16)
             .map { String(format: "%02x", $0) }.joined()
         return .init(name: "codex-\(hash).json", provider: "codex", email: email, data: data, codexID: tokens.accountId)
     }
@@ -350,8 +364,13 @@ public struct GatewayAccountImporter: Sendable {
                 && (record["refresh_token"] as? String)?.isEmpty == false) else {
             return .init(provider: provider, email: email, reason: "missingOAuthCredentials")
         }
-        let codexID = provider == "codex" ? (record["account_id"] as? String)
-            ?? (record["access_token"] as? String).flatMap { JWT.identity(fromAccessToken: $0).accountID } : nil
+        let jwtAccountID = provider == "codex"
+            ? (record["access_token"] as? String)
+                .flatMap { JWT.identity(fromAccessToken: $0).accountID }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            : nil
+        let recordedAccountID = (record["account_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let codexID = provider == "codex" ? (jwtAccountID ?? recordedAccountID) : nil
         return .init(name: name, provider: provider, email: email, data: bytes, codexID: codexID)
     }
 
@@ -372,6 +391,15 @@ public struct GatewayAccountImporter: Sendable {
         guard value.utf8.count <= 254, !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
               value.range(of: #"^[^\s@]+@[^\s@]+\.[^\s@]+$"#, options: .regularExpression) != nil,
               !secrets.contains(where: { !$0.isEmpty && value.localizedCaseInsensitiveContains($0) }) else { return nil }
+        return value
+    }
+
+    private static func safeAccountID(_ value: String, excluding secrets: [String]) -> String? {
+        guard !value.isEmpty, value.utf8.count <= 256,
+              value.utf8.allSatisfy({ (33...126).contains($0) }),
+              !secrets.contains(where: { !$0.isEmpty && value.localizedCaseInsensitiveContains($0) }) else {
+            return nil
+        }
         return value
     }
 

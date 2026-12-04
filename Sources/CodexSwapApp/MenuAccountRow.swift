@@ -20,6 +20,9 @@ struct MenuAccountRow: View {
     var usageLimitSettings: AccountUsageLimitSettings = .disabled
     var selectionLabel: String = "Selected"
     var resetContext: UsageResetPresentation = .init()
+    /// VoiceOver/tooltip context when the row cannot be selected (for example,
+    /// while the embedded engine owns routing). Falls back to "Unavailable".
+    var disabledReason: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -70,6 +73,7 @@ struct MenuAccountRow: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background(isActive ? Color.accentColor.opacity(0.10) : Color.clear)
+        .opacity(isEnabled ? 1 : 0.65)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilitySummary)
@@ -77,7 +81,7 @@ struct MenuAccountRow: View {
 
     var accessibilitySummary: String {
         var parts = ["Rank \(rank)", alias, isActive ? selectionLabel : "Not selected"]
-        if !isEnabled { parts.append("Unavailable") }
+        if !isEnabled { parts.append(disabledReason ?? "Unavailable") }
         if isSticky { parts.append("sticky until quota error") }
         parts += windows.map { "\($0.label) \($0.usedPercent)% used, \(MenuAccountPresentation.resetHelp(for: $0, context: resetContext))" }
         if usageLimitSettings.enabled {

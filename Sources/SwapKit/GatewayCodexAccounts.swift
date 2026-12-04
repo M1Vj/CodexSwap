@@ -64,7 +64,7 @@ public actor GatewayCodexAccounts {
                                                         keys: GatewayKeychain())
         let snapshot = await client.snapshot()
         guard snapshot.status == .reachable else { throw GatewayError.unavailable }
-        guard let credential = snapshot.accounts.first(where: { $0.provider == "codex" && $0.credentialName == entry.name }),
+        guard let credential = snapshot.accounts.first(where: { $0.provider.lowercased() == "codex" && $0.credentialName == entry.name }),
               let current = await entries().first(where: { $0.name == entry.name }),
               current.account.telemetryID == entry.account.telemetryID else {
             throw GatewayError.accountNotFound
@@ -106,15 +106,24 @@ public actor GatewayCodexAccounts {
         var usedAliases = Set<String>()
         return names.sorted().compactMap { name in
             guard let name = GatewayAccountManagement.safeCredentialName(name),
-                  let credential = Self.readCredential(name, in: directory), credential.type == "codex",
+                  let credential = Self.readCredential(name, in: directory),
+                  credential.type.lowercased() == "codex",
                   Self.safeHeaderValue(credential.access_token) else { return nil }
             let identity = JWT.identity(fromAccessToken: credential.access_token)
-            guard let accountID = credential.account_id ?? identity.accountID,
-                  Self.safeHeaderValue(accountID),
-                  identity.accountID.map({ $0 == accountID }) ?? true else { return nil }
-            let matches = previous.filter {
-                ($0.credentialAccountID ?? $0.accountID) == accountID
-                    && (identity.userID == nil || $0.userID.isEmpty || $0.userID == identity.userID)
+            let configuredAccountID = credential.account_id.flatMap { $0.isEmpty ? nil : $0 }
+            let jwtAccountID = identity.accountID.flatMap { $0.isEmpty ? nil : $0 }
+            guard let accountID = configuredAccountID ?? jwtAccountID,
+                  Self.safeHeaderValue(accountID) else { return nil }
+            let credentialOwnerID = jwtAccountID ?? accountID
+            guard Self.safeHeaderValue(credentialOwnerID) else { return nil }
+            let compatiblePrevious = previous.filter {
+                identity.userID == nil || $0.userID.isEmpty || $0.userID == identity.userID
+            }
+            let exactMatches = compatiblePrevious.filter {
+                $0.accountID == accountID && ($0.credentialAccountID ?? $0.accountID) == credentialOwnerID
+            }
+            let matches = !exactMatches.isEmpty ? exactMatches : compatiblePrevious.filter {
+                ($0.credentialAccountID ?? $0.accountID) == credentialOwnerID || $0.accountID == accountID
             }
             let previousAccount = matches.count == 1 ? matches.first : nil
             let digest = Array(SHA256.hash(data: Data("CodexSwap gateway credential v1\n\(name)\n\(accountID)\n\(identity.userID ?? "")".utf8)))
@@ -127,7 +136,8 @@ public actor GatewayCodexAccounts {
                 ?? "Gateway \(shortID)"
             usedAliases.insert(alias.lowercased())
             var account = Account(alias: alias, email: identity.email ?? credential.email ?? "", accountID: accountID,
-                                  userID: identity.userID ?? "", planType: identity.planType ?? credential.plan_type,
+                                  userID: identity.userID ?? "", credentialAccountID: credentialOwnerID,
+                                  planType: identity.planType ?? credential.plan_type,
                                   accessToken: credential.access_token, needsLogin: JWT.isStale(credential.access_token),
                                   usage: windows[id] ?? [], routingEnabled: credential.disabled != true,
                                   telemetryID: id)

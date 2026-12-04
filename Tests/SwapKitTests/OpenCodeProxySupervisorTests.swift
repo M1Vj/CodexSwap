@@ -157,6 +157,330 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         }, 0)
     }
 
+    func testStopReapsGrandchildProcessGroupHoldingPort() async throws {
+        let state = try temporaryState()
+        let port = try freeLoopbackPort()
+        let grandchildLaunch = OpenCodeProxySupervisor.Launch(
+            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", """
+            import http.server, json, os, pathlib, signal, subprocess, sys, time
+            state = pathlib.Path(os.environ["TEST_PROXY_STATE"]).resolve(strict=True)
+            assert os.getpgrp() == os.getpid(), "child must lead its own process group"
+            port = int(os.environ["CODEXSWAP_PROXY_TEST_PORT"])
+            grandchild_code = '''
+            import http.server, json, os, pathlib, signal, sys, time
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            port = int(sys.argv[1])
+            state = pathlib.Path(sys.argv[2])
+            (state / "grandchild.pid").write_text(str(os.getpid()))
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(dict(service="fixture-proxy", port=port,
+                                                     readiness=dict(ready=True))).encode())
+            with http.server.HTTPServer(("127.0.0.1", port), Handler) as listener:
+                listener.timeout = 0.2
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    listener.handle_request()
+            '''
+            proc = subprocess.Popen([sys.executable, "-c", grandchild_code, str(port), str(state)])
+            (state / "instance.json").write_text(json.dumps(dict(
+                service="fixture-proxy", pid=os.getpid(), host="127.0.0.1", port=port,
+                requestedPort=port, fellBackToEphemeralPort=False)))
+            while proc.poll() is None:
+                time.sleep(0.1)
+            """],
+            stateDirectoryEnvironment: "TEST_PROXY_STATE",
+            statusFile: "instance.json",
+            service: "fixture-proxy"
+        )
+        let supervisor = OpenCodeProxySupervisor(
+            dataDirectory: state,
+            launch: grandchildLaunch,
+            initialBackoff: .milliseconds(40),
+            terminationGrace: .milliseconds(200)
+        )
+        let settings = OpenCodeProxySettings(bundledOpenCodeProxyEnabled: true, port: port)
+        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
+        try await supervisor.start(settings, cutover: cutover)
+        addTeardownBlock { await supervisor.stop() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await supervisor.phase != .ready && .now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let phase = await supervisor.phase
+        guard phase == .ready else { return XCTFail("Grandchild fixture did not reach ready") }
+        let grandchildPIDText = try String(contentsOf: state.appendingPathComponent("grandchild.pid"), encoding: .utf8)
+        let grandchildPID = try XCTUnwrap(pid_t(grandchildPIDText.trimmingCharacters(in: .whitespacesAndNewlines)))
+        await supervisor.stop()
+        let finalPhase = await supervisor.phase
+        XCTAssertEqual(finalPhase, .stopped)
+        XCTAssertEqual(Darwin.kill(grandchildPID, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+        XCTAssertNoThrow(try OpenCodeProxySupervisor.requireAvailablePort(port))
+    }
+
+    func testSpawnIncludesStandardToolPathsAndLogsSanitizedStderrOnFailure() async throws {
+        let state = try temporaryState()
+        let port = try freeLoopbackPort()
+        let diagLog = DiagnosticsLog(url: state.deletingLastPathComponent().appendingPathComponent("diagnostics.jsonl"))
+        let launch = OpenCodeProxySupervisor.Launch(
+            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", """
+            import http.server, json, os, pathlib, sys, time
+            path_entries = os.environ.get("PATH", "").split(":")
+            assert "/opt/homebrew/bin" in path_entries, path_entries
+            assert "/usr/local/bin" in path_entries, path_entries
+            state = pathlib.Path(os.environ["TEST_PROXY_STATE"]).resolve(strict=True)
+            marker = state / "first-crash"
+            if not marker.exists():
+                marker.write_text("crashed")
+                print(f"proxy boot failed at {state} Bearer top-secret-token-xyz eyJaaa.bbb.ccc user@example.test", file=sys.stderr)
+                raise SystemExit(23)
+            port = int(os.environ["CODEXSWAP_PROXY_TEST_PORT"])
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(dict(service="fixture-proxy", port=port,
+                                                     readiness=dict(ready=True))).encode())
+            with http.server.HTTPServer(("127.0.0.1", port), Handler) as listener:
+                (state / "instance.json").write_text(json.dumps(dict(
+                    service="fixture-proxy", pid=os.getpid(), host="127.0.0.1", port=port,
+                    requestedPort=port, fellBackToEphemeralPort=False)))
+                listener.timeout = 0.25
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    listener.handle_request()
+            """],
+            stateDirectoryEnvironment: "TEST_PROXY_STATE",
+            statusFile: "instance.json",
+            service: "fixture-proxy"
+        )
+        let supervisor = OpenCodeProxySupervisor(
+            dataDirectory: state,
+            launch: launch,
+            initialBackoff: .milliseconds(40),
+            terminationGrace: .milliseconds(200),
+            diagnosticsLog: diagLog
+        )
+        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
+        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port), cutover: cutover)
+        addTeardownBlock { await supervisor.stop() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await supervisor.phase != .ready && .now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let phase = await supervisor.phase
+        XCTAssertEqual(phase, .ready)
+        let rawTail = await supervisor.lastFailureStderrTail
+        let tail = try XCTUnwrap(rawTail)
+        XCTAssertTrue(tail.contains("proxy boot failed"))
+        XCTAssertFalse(tail.contains("top-secret-token-xyz"))
+        XCTAssertFalse(tail.contains("eyJaaa.bbb.ccc"))
+        XCTAssertFalse(tail.contains("user@example.test"))
+        XCTAssertFalse(tail.contains(state.path))
+
+        let stderrLog = state.appendingPathComponent("stderr.log")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: stderrLog.path)[.posixPermissions] as? Int, 0o600)
+        let logged = try String(contentsOf: stderrLog, encoding: .utf8)
+        XCTAssertTrue(logged.contains("proxy boot failed"))
+        XCTAssertFalse(logged.contains("top-secret-token-xyz"))
+        XCTAssertFalse(logged.contains("eyJaaa.bbb.ccc"))
+        XCTAssertFalse(logged.contains("user@example.test"))
+
+        let records = diagLog.snapshot().records.filter { $0.component == .proxy && $0.operation == .lifecycle }
+        XCTAssertTrue(records.contains { $0.outcome == .failed && $0.level == .error })
+        XCTAssertTrue(records.contains { $0.outcome == .succeeded })
+        await supervisor.stop()
+    }
+
+    func testSanitizeStderrTailRedactsClientSecretAndStandaloneCookie() {
+        let raw = """
+        boot failed client_secret=super-client-secret-1 client-secret: super-client-secret-2
+        "client_secret": "super-client-secret-3" client token=client-tok-4
+        cookie=sess-cookie-5 Cookie: sid=cookie-val-6 Set-Cookie: auth=cookie-val-7
+        safe-diagnostic-marker
+        """
+        let sanitized = OpenCodeProxySupervisor.sanitizeStderrTail(raw)
+        for secret in [
+            "super-client-secret-1", "super-client-secret-2", "super-client-secret-3",
+            "client-tok-4", "sess-cookie-5", "cookie-val-6", "cookie-val-7",
+        ] {
+            XCTAssertFalse(sanitized.contains(secret), "Secret leaked: \(secret)")
+        }
+        XCTAssertTrue(sanitized.contains("[redacted]"))
+        XCTAssertTrue(sanitized.contains("safe-diagnostic-marker"))
+    }
+
+    func testTruncatedStderrDropsPartialLeadingLineToPreventUnredactedSecretTail() throws {
+        // 1) Ring-buffer truncation mid-line drops up through the first newline while keeping subsequent safe lines.
+        let pipeWithNewline = Pipe()
+        let captureWithNewline = SanitizedStderrCapture(
+            readHandle: pipeWithNewline.fileHandleForReading,
+            redactedPaths: []
+        )
+        let partialSecretLine = "Bearer " + String(repeating: "a", count: 5_000) + "TRUNCATED_SECRET_TOKEN_12345\n"
+        let trailingSafe = String(repeating: "y", count: 3_140) + "\nfinal-safe-diagnostic\n"
+        let payload = Data((partialSecretLine + trailingSafe).utf8)
+        XCTAssertGreaterThan(payload.count, 8_192)
+        try pipeWithNewline.fileHandleForWriting.write(contentsOf: payload)
+        try pipeWithNewline.fileHandleForWriting.close()
+        let tail = captureWithNewline.finish()
+        XCTAssertFalse(tail.contains("TRUNCATED_SECRET_TOKEN_12345"))
+        XCTAssertTrue(tail.contains("final-safe-diagnostic"))
+
+        // 2) Truncated single line without any newline drops completely so no leading secret survives.
+        let pipeNoNewline = Pipe()
+        let captureNoNewline = SanitizedStderrCapture(
+            readHandle: pipeNoNewline.fileHandleForReading,
+            redactedPaths: []
+        )
+        let giantLine = Data(("client_secret=" + String(repeating: "S", count: 9_000)).utf8)
+        try pipeNoNewline.fileHandleForWriting.write(contentsOf: giantLine)
+        try pipeNoNewline.fileHandleForWriting.close()
+        XCTAssertEqual(captureNoNewline.finish(), "")
+    }
+
+    func testManagedChildPinsZombieLeaderUntilGroupTeardownAndFinalizeReap() async throws {
+        let state = try temporaryState()
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let pidFile = state.appendingPathComponent("grandchild.pid")
+
+        var actions: posix_spawn_file_actions_t?
+        XCTAssertEqual(posix_spawn_file_actions_init(&actions), 0)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        var attrs: posix_spawnattr_t?
+        XCTAssertEqual(posix_spawnattr_init(&attrs), 0)
+        defer { posix_spawnattr_destroy(&attrs) }
+        XCTAssertEqual(posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_SETPGROUP)), 0)
+        XCTAssertEqual(posix_spawnattr_setpgroup(&attrs, 0), 0)
+
+        let script = "/bin/sleep 30 & echo $! > '\(pidFile.path)'; exit 0"
+        let rawArgs = ["/bin/sh", "-c", script]
+        var cArgs: [UnsafeMutablePointer<CChar>?] = rawArgs.map { strdup($0) } + [nil]
+        defer { cArgs.forEach { if let p = $0 { free(p) } } }
+
+        var leaderPID: pid_t = 0
+        let status = cArgs.withUnsafeMutableBufferPointer { buf in
+            posix_spawn(&leaderPID, "/bin/sh", &actions, &attrs, buf.baseAddress, nil)
+        }
+        XCTAssertEqual(status, 0)
+        XCTAssertGreaterThan(leaderPID, 0)
+
+        let child = ManagedChild(pid: leaderPID)
+        defer {
+            child.signalGroup(SIGKILL)
+            _ = child.finalizeReap()
+        }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (child.isRunning || !FileManager.default.fileExists(atPath: pidFile.path)) && .now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(child.isRunning)
+        let grandchildPIDText = try String(contentsOf: pidFile, encoding: .utf8)
+        let grandchildPID = try XCTUnwrap(pid_t(grandchildPIDText.trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        // Leader must remain unreaped (pinned zombie) while non-leader group member is alive.
+        var peekBefore = siginfo_t()
+        XCTAssertEqual(waitid(P_PID, id_t(leaderPID), &peekBefore, WEXITED | WNOHANG | WNOWAIT), 0)
+        XCTAssertEqual(peekBefore.si_pid, leaderPID)
+        XCTAssertTrue(child.groupHasLiveProcesses)
+
+        // Terminate the process group while the leader PID/PGID is still pinned.
+        child.signalGroup(SIGKILL)
+        let killDeadline = ContinuousClock.now + .seconds(5)
+        while child.groupHasLiveProcesses && .now < killDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(child.groupHasLiveProcesses)
+        XCTAssertEqual(Darwin.kill(grandchildPID, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+
+        // Leader is still pinned until finalizeReap() runs.
+        var peekAfterKill = siginfo_t()
+        XCTAssertEqual(waitid(P_PID, id_t(leaderPID), &peekAfterKill, WEXITED | WNOHANG | WNOWAIT), 0)
+        XCTAssertEqual(peekAfterKill.si_pid, leaderPID)
+
+        XCTAssertTrue(child.finalizeReap())
+        var waitStatus: Int32 = 0
+        XCTAssertEqual(waitpid(leaderPID, &waitStatus, WNOHANG), -1)
+        XCTAssertEqual(errno, ECHILD)
+        XCTAssertFalse(child.isRunning)
+        XCTAssertFalse(child.groupHasLiveProcesses)
+    }
+
+    func testSupervisorReapsGrandchildWhenLeaderExitsImmediately() async throws {
+        let state = try temporaryState()
+        let port = try freeLoopbackPort()
+        let diagLog = DiagnosticsLog(url: state.deletingLastPathComponent().appendingPathComponent("diagnostics.jsonl"))
+        let launch = OpenCodeProxySupervisor.Launch(
+            executable: URL(fileURLWithPath: "/usr/bin/python3"),
+            arguments: ["-c", """
+            import http.server, json, os, pathlib, subprocess, sys, time
+            state = pathlib.Path(os.environ["TEST_PROXY_STATE"]).resolve(strict=True)
+            marker = state / "leader-exited-first"
+            if not marker.exists():
+                marker.write_text("1")
+                gc = '''
+            import os, pathlib, signal, sys, time
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+            time.sleep(30)
+            '''
+                subprocess.Popen([sys.executable, "-c", gc, str(state / "orphan-grandchild.pid")])
+                deadline = time.monotonic() + 3
+                while not (state / "orphan-grandchild.pid").exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                raise SystemExit(0)
+            port = int(os.environ["CODEXSWAP_PROXY_TEST_PORT"])
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(dict(service="fixture-proxy", port=port,
+                                                     readiness=dict(ready=True))).encode())
+            with http.server.HTTPServer(("127.0.0.1", port), Handler) as listener:
+                (state / "instance.json").write_text(json.dumps(dict(
+                    service="fixture-proxy", pid=os.getpid(), host="127.0.0.1", port=port,
+                    requestedPort=port, fellBackToEphemeralPort=False)))
+                listener.timeout = 0.2
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    listener.handle_request()
+            """],
+            stateDirectoryEnvironment: "TEST_PROXY_STATE",
+            statusFile: "instance.json",
+            service: "fixture-proxy"
+        )
+        let supervisor = OpenCodeProxySupervisor(
+            dataDirectory: state,
+            launch: launch,
+            initialBackoff: .milliseconds(40),
+            terminationGrace: .milliseconds(150),
+            diagnosticsLog: diagLog
+        )
+        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
+        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port), cutover: cutover)
+        addTeardownBlock { await supervisor.stop() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await supervisor.phase != .ready && .now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let phase = await supervisor.phase
+        XCTAssertEqual(phase, .ready)
+        let grandchildPIDText = try String(contentsOf: state.appendingPathComponent("orphan-grandchild.pid"), encoding: .utf8)
+        let grandchildPID = try XCTUnwrap(pid_t(grandchildPIDText.trimmingCharacters(in: .whitespacesAndNewlines)))
+        XCTAssertEqual(Darwin.kill(grandchildPID, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+        await supervisor.stop()
+        let stoppedPhase = await supervisor.phase
+        XCTAssertEqual(stoppedPhase, .stopped)
+    }
+
     private var stub: OpenCodeProxySupervisor.Launch {
         .init(executable: URL(fileURLWithPath: "/usr/bin/python3"), arguments: ["-c", """
         import http.server, json, os, pathlib, signal, sys, time

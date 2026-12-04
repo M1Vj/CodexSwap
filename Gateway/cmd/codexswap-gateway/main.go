@@ -90,7 +90,10 @@ func serve(ctx context.Context, configPath, catalogPath string) error {
 		return errors.New("could not clear the inherited management password")
 	}
 	log.SetLevel(log.WarnLevel)
-	// Provider errors can contain raw response bodies. The supervisor discards stdout.
+	// Upstream CLIProxyAPI SDK warn/error logs can include raw provider HTTP error
+	// bodies and account emails/auth IDs. Keep logrus on stdout — which
+	// GatewaySupervisor discards — so only controlled wrapper errors reach
+	// os.Stderr and Gateway/stderr.log.
 	log.SetOutput(os.Stdout)
 	gin.SetMode(gin.ReleaseMode)
 
@@ -185,16 +188,8 @@ func healthProof(secret []byte, challenges *managementChallenges) gin.HandlerFun
 func modelsHandler(path string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
-		// Refuse directories and special files, including pipes that could block a request.
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "model catalog unavailable"})
-			return
-		}
-		if err != nil || !info.Mode().IsRegular() || info.Size() > catalogLimit {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "model catalog unavailable"})
-			return
-		}
+		// Open with O_NOFOLLOW|O_NONBLOCK and validate the opened descriptor with fstat to avoid
+		// Lstat-to-Open TOCTOU races and reject symlinks, directories, pipes, and oversized files.
 		file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 		if errors.Is(err, os.ErrNotExist) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "model catalog unavailable"})
@@ -205,6 +200,11 @@ func modelsHandler(path string) gin.HandlerFunc {
 			return
 		}
 		defer file.Close()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > catalogLimit {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "model catalog unavailable"})
+			return
+		}
 		data, err := io.ReadAll(io.LimitReader(file, catalogLimit+1))
 		if err != nil || len(data) > catalogLimit || !json.Valid(data) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "invalid model catalog"})

@@ -41,9 +41,19 @@ struct StandaloneCredentialRenewal: Sendable {
             correlationID: correlationID
         )
         guard StandaloneAccountRemoval.ownsCredentialSource(account, supportDirectory: supportDirectory),
-              let sourcePath = account.credentialSource?.path,
-              let lease = AccountOwnership.legacyRenewalLease(for: account, in: supportDirectory) else {
+              let sourcePath = account.credentialSource?.path else {
             return terminal(.notOwned, correlationID: correlationID)
+        }
+        let lease: CutoverLock
+        switch AccountOwnership.acquireLegacyRenewalLease(for: account, in: supportDirectory) {
+        case .acquired(let acquired):
+            lease = acquired
+        case .gatewayOwned:
+            return terminal(.notOwned, correlationID: correlationID)
+        case .busy:
+            return terminal(.unavailable, correlationID: correlationID, code: .busy)
+        case .unavailable:
+            return terminal(.unavailable, correlationID: correlationID, code: .unavailable)
         }
         defer { withExtendedLifetime(lease) {} }
         let authURL = URL(fileURLWithPath: sourcePath).standardizedFileURL
