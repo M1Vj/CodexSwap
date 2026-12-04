@@ -1220,6 +1220,41 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(try CutoverJournal.read(in: journalDir)?.proxyPort, 49_252)
     }
 
+    func testGivenLocalProxyAdoptionConfirmationWhenEmbeddedGatewayPortChangesThenApplyRequiresFreshPlan() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let directory = fixture.journalURL.deletingLastPathComponent()
+        let phase1 = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase1.status, .applied)
+        let originalJournal = try XCTUnwrap(CutoverJournal.read(in: directory))
+        try writePhase2LocalConfig(for: fixture, existing: originalJournal.configuration)
+        fixture.runtime.setLocalProxyPort(49_155)
+
+        let preview = await fixture.makeOrchestrator().planApplyConfirmation()
+        XCTAssertEqual(preview.plan.steps, [.localProxy, .finalize])
+        let original = try XCTUnwrap(preview.confirmation)
+        let before = try Data(contentsOf: fixture.journalURL)
+        let newGateway = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 49_253, engine: .gateway)
+        fixture.runtime.setGatewaySettings(newGateway)
+        fixture.runtime.clearEvents()
+
+        let rejected = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true, expectedApplyConfirmation: original
+        )
+        XCTAssertEqual(rejected.failureCode, CutoverError.configChanged.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(try Data(contentsOf: fixture.journalURL), before)
+
+        let newPlan = await fixture.makeOrchestrator().planApplyConfirmation()
+        let fresh = try XCTUnwrap(newPlan.confirmation)
+        let applied = await fixture.makeOrchestrator().run(
+            .apply, expectedApplyLocalProxyAdoption: true, expectedApplyConfirmation: fresh
+        )
+        XCTAssertEqual(applied.status, .applied)
+        XCTAssertNil(applied.failureCode)
+        XCTAssertEqual(fixture.runtime.startedGatewaySettings, [newGateway, newGateway])
+        XCTAssertEqual(try CutoverJournal.read(in: directory)?.originalGateway, originalJournal.originalGateway)
+    }
+
     func testGivenStaleLocalProxyAdoptionConfirmationWhenPhase1RolledBackThenApplyRefusesFullCutover() async throws {
         let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
         let journalDir = fixture.journalURL.deletingLastPathComponent()
