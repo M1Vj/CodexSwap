@@ -1,6 +1,6 @@
 import Foundation
 
-struct CutoverJournal: Codable, Sendable {
+struct CutoverJournal: Codable, Equatable, Sendable {
     struct Phase1Baseline: Codable, Equatable, Sendable {
         let configuration: CutoverConfiguration
         let loadedServices: [String]
@@ -157,6 +157,21 @@ struct CutoverJournal: Codable, Sendable {
 }
 
 public actor CutoverOrchestrator {
+    /// An in-memory snapshot, never written to the journal or included in CLI JSON.
+    public struct ApplyConfirmation: Sendable, CustomReflectable {
+        fileprivate let baseline: CutoverJournal?
+        fileprivate let candidate: CutoverJournal
+
+        public var customMirror: Mirror { Mirror(self, children: [Mirror.Child]()) }
+
+        fileprivate func matches(_ candidate: CutoverJournal) -> Bool {
+            var comparable = candidate
+            // Full preparation allocates an ID that is not part of the confirmed destination.
+            comparable.id = self.candidate.id
+            return comparable == self.candidate
+        }
+    }
+
     struct Actions: Sendable {
         let gatewaySettings: @Sendable () throws -> EmbeddedGatewaySettings
         let saveGatewaySettings: @Sendable (EmbeddedGatewaySettings) throws -> Void
@@ -240,31 +255,14 @@ public actor CutoverOrchestrator {
     public func run(
         _ operation: CutoverOperation,
         expectingLocalProxyAdoptionOnly: Bool = false,
-        expectedApplyLocalProxyAdoption: Bool? = nil
+        expectedApplyLocalProxyAdoption: Bool? = nil,
+        expectedApplyConfirmation: ApplyConfirmation? = nil
     ) async -> CutoverPlan {
         let startedAt = ContinuousClock.now
         let runCorrelationID = UUID()
         do {
             if operation == .plan {
-                if let journal = try read(), journal.status != .rolledBack {
-                    if let adopted = try await phase2Candidate(from: journal) {
-                        logLifecycle(outcome: .succeeded, correlationID: adopted.id,
-                                     durationMilliseconds: Self.elapsedMilliseconds(since: startedAt), count: 2)
-                        return .init(schemaVersion: 1, operation: .plan, status: .planned,
-                                     steps: [.localProxy, .finalize], completedSteps: [],
-                                     accounts: journal.accounts, failureStep: nil, failureCode: nil)
-                    }
-                    logLifecycle(outcome: .succeeded, correlationID: journal.id,
-                                 durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
-                                 count: journal.completed.count)
-                    return report(journal, for: .plan)
-                }
-                let input = try await prepare()
-                logLifecycle(outcome: .succeeded, correlationID: input.id,
-                             durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
-                             count: input.steps.count)
-                return .init(schemaVersion: 1, operation: .plan, status: .planned, steps: input.steps,
-                             completedSteps: [], accounts: input.accounts, failureStep: nil, failureCode: nil)
+                return try await previewApply(startedAt: startedAt).plan
             }
             let lock = try CutoverLock(directory: directory, exclusive: true)
             defer { withExtendedLifetime(lock) {} }
@@ -286,17 +284,24 @@ public actor CutoverOrchestrator {
                 if journal.status != .rolledBack { await rollback(&journal) }
                 return report(journal, for: operation)
             }
+            if let expectedApplyConfirmation, expectedApplyConfirmation.baseline != existing {
+                throw CutoverError.configChanged
+            }
             var journal: CutoverJournal
             var adoptedPhase2 = false
             switch existing?.status {
             case .applied:
                 if let adopted = try await phase2Candidate(from: existing!) {
                     guard expectedApplyLocalProxyAdoption != false else { throw CutoverError.invalidState }
+                    if let expectedApplyConfirmation, !expectedApplyConfirmation.matches(adopted) {
+                        throw CutoverError.configChanged
+                    }
                     journal = adopted
                     adoptedPhase2 = true
                     try save(journal)
                 } else {
                     guard expectedApplyLocalProxyAdoption != true else { throw CutoverError.invalidState }
+                    if expectedApplyConfirmation != nil { throw CutoverError.configChanged }
                     return report(existing!, for: operation)
                 }
             case .applying:
@@ -322,6 +327,9 @@ public actor CutoverOrchestrator {
                 // A confirmation for local-proxy adoption never permits full cutover.
                 guard expectedApplyLocalProxyAdoption != true else { throw CutoverError.invalidState }
                 journal = try await prepare()
+                if let expectedApplyConfirmation, !expectedApplyConfirmation.matches(journal) {
+                    throw CutoverError.configChanged
+                }
                 if journal.accounts.conflict > 0 {
                     return failedPlan(operation: operation, error: .accountConflict,
                                       accounts: journal.accounts, correlationID: journal.id, startedAt: startedAt)
@@ -377,6 +385,44 @@ public actor CutoverOrchestrator {
             return failedPlan(operation: operation, error: cutoverError, accounts: .init(),
                               correlationID: runCorrelationID, startedAt: startedAt)
         }
+    }
+
+    /// Preview the exact candidate that will be revalidated under the apply lock.
+    public func planApplyConfirmation() async -> (plan: CutoverPlan, confirmation: ApplyConfirmation?) {
+        let startedAt = ContinuousClock.now
+        do {
+            return try await previewApply(startedAt: startedAt)
+        } catch {
+            return (failedPlan(operation: .plan, error: CutoverError.classify(error), accounts: .init(),
+                               correlationID: UUID(), startedAt: startedAt), nil)
+        }
+    }
+
+    private func previewApply(startedAt: ContinuousClock.Instant) async throws
+        -> (plan: CutoverPlan, confirmation: ApplyConfirmation?) {
+        let existing = try read()
+        if let journal = existing, journal.status != .rolledBack {
+            if let adopted = try await phase2Candidate(from: journal) {
+                logLifecycle(outcome: .succeeded, correlationID: adopted.id,
+                             durationMilliseconds: Self.elapsedMilliseconds(since: startedAt), count: 2)
+                let plan = CutoverPlan(schemaVersion: 1, operation: .plan, status: .planned,
+                                       steps: [.localProxy, .finalize], completedSteps: [],
+                                       accounts: journal.accounts, failureStep: nil, failureCode: nil)
+                return (plan, ApplyConfirmation(baseline: existing, candidate: adopted))
+            }
+            logLifecycle(outcome: .succeeded, correlationID: journal.id,
+                         durationMilliseconds: Self.elapsedMilliseconds(since: startedAt),
+                         count: journal.completed.count)
+            let confirmation = journal.status == .applying
+                ? ApplyConfirmation(baseline: existing, candidate: journal) : nil
+            return (report(journal, for: .plan), confirmation)
+        }
+        let input = try await prepare()
+        logLifecycle(outcome: .succeeded, correlationID: input.id,
+                     durationMilliseconds: Self.elapsedMilliseconds(since: startedAt), count: input.steps.count)
+        let plan = CutoverPlan(schemaVersion: 1, operation: .plan, status: .planned, steps: input.steps,
+                               completedSteps: [], accounts: input.accounts, failureStep: nil, failureCode: nil)
+        return (plan, ApplyConfirmation(baseline: existing, candidate: input))
     }
 
     /// A completed cutover is the durable owner of the optional bundled proxy after app restart.

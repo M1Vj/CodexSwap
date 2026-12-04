@@ -306,7 +306,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runCutover(
         _ operation: CutoverOperation,
         expectingLocalProxyAdoptionOnly: Bool = false,
-        expectedApplyLocalProxyAdoption: Bool? = nil
+        expectedApplyLocalProxyAdoption: Bool? = nil,
+        expectedApplyConfirmation: CutoverOrchestrator.ApplyConfirmation? = nil
     ) async -> CutoverPlan {
         if operation == .plan {
             if cutoverActive, let progress = cutover.activeProgress() { return progress }
@@ -339,7 +340,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let result = await cutover.run(
             operation,
             expectingLocalProxyAdoptionOnly: expectingLocalProxyAdoptionOnly,
-            expectedApplyLocalProxyAdoption: expectedApplyLocalProxyAdoption
+            expectedApplyLocalProxyAdoption: expectedApplyLocalProxyAdoption,
+            expectedApplyConfirmation: expectedApplyConfirmation
         )
         cutoverProgress?.cancel()
         cutoverProgress = nil
@@ -465,7 +467,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func runCutoverWithOutcome(
         _ initialOperation: CutoverOperation,
         expectingLocalProxyAdoptionOnly: Bool = false,
-        expectedApplyLocalProxyAdoption: Bool? = nil
+        expectedApplyLocalProxyAdoption: Bool? = nil,
+        expectedApplyConfirmation: CutoverOrchestrator.ApplyConfirmation? = nil
     ) async {
         var operation: CutoverOperation? = initialOperation
         var localProxyAdoptionOnly = expectingLocalProxyAdoptionOnly || expectedApplyLocalProxyAdoption == true
@@ -473,7 +476,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let result = await runCutover(
                 current,
                 expectingLocalProxyAdoptionOnly: current == .rollback && localProxyAdoptionOnly,
-                expectedApplyLocalProxyAdoption: current == .apply ? expectedApplyLocalProxyAdoption : nil
+                expectedApplyLocalProxyAdoption: current == .apply ? expectedApplyLocalProxyAdoption : nil,
+                expectedApplyConfirmation: current == .apply ? expectedApplyConfirmation : nil
             )
             if await presentCutoverOutcome(result) {
                 operation = .rollback
@@ -498,7 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 return
             }
-            let plan = await self.cutover.run(.plan)
+            let (plan, confirmation) = await self.cutover.planApplyConfirmation()
             guard !self.cutoverActive else { return }
             self.gateway.updateCutover(plan: plan)
             self.rebuildMenu()
@@ -533,6 +537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self.presentCutoverInfo(title: "Resolve accounts before switching", message: reason)
                 return
             }
+            guard let confirmation else { return }
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = CutoverPresentation.applyConfirmationTitle(for: plan)
@@ -550,7 +555,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard await self.presentCutoverAlert(alert) == .alertSecondButtonReturn else { return }
             await self.runCutoverWithOutcome(
                 .apply,
-                expectedApplyLocalProxyAdoption: CutoverPresentation.isLocalProxyAdoption(plan)
+                expectedApplyLocalProxyAdoption: CutoverPresentation.isLocalProxyAdoption(plan),
+                expectedApplyConfirmation: confirmation
             )
         }
     }
