@@ -51,12 +51,50 @@ public struct GatewayOAuthSession: Sendable, CustomStringConvertible, CustomDebu
     public var customMirror: Mirror { Mirror(self, children: []) }
 }
 
+public struct GatewayCredentialVerificationResult: Equatable, Sendable {
+    public let verified: Bool
+    public let recoveryStage: String?
+    public let renewalState: String?
+    public let quotaBlocked: Bool?
+
+    public init(
+        verified: Bool,
+        recoveryStage: String? = nil,
+        renewalState: String? = nil,
+        quotaBlocked: Bool? = nil
+    ) {
+        self.verified = verified
+        self.recoveryStage = recoveryStage
+        self.renewalState = renewalState
+        self.quotaBlocked = quotaBlocked
+    }
+}
+
 /// A management capability issued for a single running supervisor instance.
 public struct GatewayAccountManagement: Sendable {
     typealias Request = @Sendable (String, String, [URLQueryItem], Data?) async throws -> Data
+    typealias ResponseRequest = @Sendable (String, String, [URLQueryItem], Data?) async throws -> (statusCode: Int, data: Data)
     private let request: Request
+    private let responseRequest: ResponseRequest
+    private let redactedSecret: String
 
-    init(request: @escaping Request) { self.request = request }
+    init(request: @escaping Request, redactedSecret: String = "") {
+        self.request = request
+        self.responseRequest = { method, path, query, body in
+            (200, try await request(method, path, query, body))
+        }
+        self.redactedSecret = redactedSecret
+    }
+
+    init(
+        request: @escaping Request,
+        responseRequest: @escaping ResponseRequest,
+        redactedSecret: String = ""
+    ) {
+        self.request = request
+        self.responseRequest = responseRequest
+        self.redactedSecret = redactedSecret
+    }
 
     public func startOAuth(_ provider: GatewayOAuthProvider) async throws -> GatewayOAuthSession {
         struct Start: Encodable {
@@ -178,6 +216,97 @@ public struct GatewayAccountManagement: Sendable {
         guard try decode(Response.self, from: await request("POST", "credentials/refresh", [], data)).ok else {
             throw GatewayError.invalidResponse
         }
+    }
+
+    public func verify(_ account: GatewayAccount) async throws -> GatewayCredentialVerificationResult {
+        struct Body: Encodable { let name: String; let auth_index: String? }
+        struct CredentialMeta: Decodable {
+            let quota_blocked: Bool?
+        }
+        struct Response: Decodable {
+            let status: String?
+            let verified: Bool?
+            let recovery_stage: String?
+            let renewal_state: String?
+            let quota_blocked: Bool?
+            let credential: CredentialMeta?
+        }
+        let data = try JSONEncoder().encode(Body(name: try name(for: account), auth_index: account.authIndex))
+        let (statusCode, body) = try await responseRequest("POST", "credentials/verify", [], data)
+        if statusCode == 200 {
+            let response = try decode(Response.self, from: body)
+            guard response.status == "ok", let verified = response.verified else {
+                throw GatewayError.invalidResponse
+            }
+            return GatewayCredentialVerificationResult(
+                verified: verified,
+                recoveryStage: sanitizeVerificationField(response.recovery_stage),
+                renewalState: sanitizeVerificationField(response.renewal_state),
+                quotaBlocked: response.quota_blocked ?? response.credential?.quota_blocked
+            )
+        }
+        if (400...599).contains(statusCode),
+           let response = try? JSONDecoder().decode(Response.self, from: body),
+           response.status == "error",
+           response.verified == false {
+            return GatewayCredentialVerificationResult(
+                verified: false,
+                recoveryStage: sanitizeVerificationField(response.recovery_stage),
+                renewalState: sanitizeVerificationField(response.renewal_state),
+                quotaBlocked: response.quota_blocked ?? response.credential?.quota_blocked
+            )
+        }
+        try CLIProxyAPIClient.checkStatus(statusCode, accountOperation: true)
+        throw GatewayError.invalidResponse
+    }
+
+    public func resetCooldown(for account: GatewayAccount) async throws {
+        guard let authIndex = account.authIndex, !authIndex.isEmpty else {
+            throw GatewayError.accountNotFound
+        }
+        struct Body: Encodable { let auth_index: String }
+        let data = try JSONEncoder().encode(Body(auth_index: authIndex))
+        guard try decode(Status.self, from: await request("POST", "routing/cooldown/reset", [], data)).status == "ok" else {
+            throw GatewayError.invalidResponse
+        }
+    }
+
+    @discardableResult
+    public func clearSessionAffinity(for account: GatewayAccount) async throws -> Int {
+        var query = [URLQueryItem(name: "name", value: try name(for: account))]
+        if let authIndex = account.authIndex, !authIndex.isEmpty {
+            query.append(URLQueryItem(name: "auth_index", value: authIndex))
+        }
+        struct Response: Decodable {
+            let status: String
+            let removed: Int?
+        }
+        let response = try decode(Response.self, from: await request("DELETE", "routing/session-affinity", query, nil))
+        guard response.status == "ok" else { throw GatewayError.invalidResponse }
+        return max(0, response.removed ?? 0)
+    }
+
+    public func refreshModelDefinitions() async throws {
+        struct Response: Decodable { let ok: Bool }
+        let response = try decode(Response.self, from: await request("POST", "models/refresh", [], nil))
+        guard response.ok else { throw GatewayError.unavailable }
+    }
+
+    private func sanitizeVerificationField(_ value: String?) -> String? {
+        guard let value else { return nil }
+        guard !value.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+        }) else {
+            return nil
+        }
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= 80,
+              redactedSecret.isEmpty || !trimmed.localizedCaseInsensitiveContains(redactedSecret),
+              trimmed.range(of: #"^[a-zA-Z0-9_.: -]+$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        return trimmed
     }
 
     static func safeCredentialName(_ name: String, excluding key: String = "") -> String? {

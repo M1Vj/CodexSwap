@@ -8,7 +8,7 @@ struct GatewayAccountsSection: View {
     @State private var search = ""
     @State private var providerFilter: String?
 
-    private var locked: Bool { gateway.cutoverSettingsLocked }
+    private var locked: Bool { !gateway.canEditRouting }
     private var reachable: Bool { gateway.snapshot.status == .reachable }
     private var accounts: [GatewayAccount] { reachable ? gateway.snapshot.accounts : [] }
     private var availableProviders: [String] { GatewayAccountListPresentation.providers(in: accounts) }
@@ -38,6 +38,9 @@ struct GatewayAccountsSection: View {
         }
         .onChange(of: availableProviders) { _, providers in
             if let filter = providerFilter, !providers.contains(filter) { providerFilter = nil }
+        }
+        .onChange(of: gateway.accountActionFeedback) { _, feedback in
+            if let feedback { AccessibilityNotification.Announcement(feedback.message).post() }
         }
     }
 
@@ -88,10 +91,22 @@ struct GatewayAccountsSection: View {
 
     @ViewBuilder
     private var content: some View {
+        if let feedback = gateway.accountActionFeedback {
+            GatewayAccountActionFeedbackBanner(feedback: feedback, dismiss: gateway.dismissAccountActionFeedback)
+        }
         SearchField(text: $search, prompt: "Search gateway accounts")
         if locked {
             TintedStatusLabel(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason,
                               systemImage: "lock.fill", tint: .secondary, font: .callout)
+        }
+        if gateway.accountOperationInFlight {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small).accessibilityHidden(true)
+                Text(gateway.accountOperationSummary ?? "Updating gateway account…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
         }
         if let signIn = gateway.signIn {
             HStack(spacing: 8) {
@@ -155,7 +170,7 @@ struct GatewayAccountSettingsRow: View {
 
     private var disabledReason: String? {
         GatewayAccountListPresentation.mutationDisabledReason(
-            account, settingsLocked: gateway.cutoverSettingsLocked, lockReason: gateway.cutoverLockReason
+            account, settingsLocked: !gateway.canEditRouting, lockReason: gateway.cutoverLockReason
         )
     }
 
@@ -222,6 +237,15 @@ struct GatewayAccountSettingsRow: View {
             GatewayPriorityWeightChip(account: account, gateway: gateway)
             Menu {
                 Button("Refresh Credentials") { run(.refresh) }
+                ForEach(GatewaySettingsAccountAction.allCases, id: \.self) { action in
+                    Button {
+                        gateway.perform(action, on: account)
+                    } label: {
+                        Label(action.title, systemImage: action.systemImage)
+                    }
+                    .disabled(action.unavailableReason(for: account) != nil)
+                    .help(action.unavailableReason(for: account) ?? action.help)
+                }
                 Divider()
                 Button("Remove Account…", role: .destructive) { removalConfirmationPresented = true }
             } label: {
@@ -260,6 +284,39 @@ struct GatewayAccountSettingsRow: View {
     }
 }
 
+/// Dismissible one-line result of the last Settings account action.
+struct GatewayAccountActionFeedbackBanner: View {
+    let feedback: GatewayAccountActionFeedback
+    let dismiss: () -> Void
+
+    private var style: (systemImage: String, tint: Color) {
+        switch feedback.tone {
+        case .success: ("checkmark.circle.fill", .green)
+        case .warning: ("exclamationmark.circle.fill", .orange)
+        case .failure: ("exclamationmark.triangle.fill", .red)
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            TintedStatusLabel(feedback.message, systemImage: style.systemImage, tint: style.tint,
+                              font: .callout, emphasized: true)
+                .textSelection(.enabled)
+            Spacer(minLength: 8)
+            Button(action: dismiss) {
+                Label("Dismiss", systemImage: "xmark").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .help("Dismiss")
+            .accessibilityLabel("Dismiss account action result")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 8).fill(style.tint.opacity(0.10)))
+        .accessibilityElement(children: .contain)
+    }
+}
+
 /// Compact priority/weight badge that opens an inline editor.
 struct GatewayPriorityWeightChip: View {
     let account: GatewayAccount
@@ -268,7 +325,7 @@ struct GatewayPriorityWeightChip: View {
 
     private var disabledReason: String? {
         GatewayAccountListPresentation.mutationDisabledReason(
-            account, settingsLocked: gateway.cutoverSettingsLocked, lockReason: gateway.cutoverLockReason
+            account, settingsLocked: !gateway.canEditRouting, lockReason: gateway.cutoverLockReason
         )
     }
 
@@ -305,7 +362,7 @@ private struct GatewayPriorityWeightEditor: View {
     private var priority: GatewayAccountFieldValidation { GatewayAccountListPresentation.parsePriority(priorityText) }
     private var weight: GatewayAccountFieldValidation { GatewayAccountListPresentation.parseWeight(weightText) }
     private var weightActive: Bool { GatewayRoutingPresentation.weightIsActive(gateway.configuration.routing.strategy) }
-    private var fieldsDisabled: Bool { saving || gateway.cutoverSettingsLocked }
+    private var fieldsDisabled: Bool { saving || !gateway.canEditRouting }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -331,7 +388,7 @@ private struct GatewayPriorityWeightEditor: View {
             if let message = weight.message {
                 TintedStatusLabel(message, systemImage: "exclamationmark.triangle.fill", tint: .red, emphasized: true)
             }
-            if gateway.cutoverSettingsLocked {
+            if !gateway.canEditRouting {
                 TintedStatusLabel(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason,
                                   systemImage: "lock.fill", tint: .secondary)
             }

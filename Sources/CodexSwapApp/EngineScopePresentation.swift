@@ -83,7 +83,7 @@ enum EngineScopePresentation {
         case .gatewayRoutingPolicy:
             return EngineScopeBannerCopy(
                 title: gatewayOnlyTitle,
-                message: "Applies to requests served by the embedded gateway. Codex keeps the legacy rotation until you switch engines in Cutover below.",
+                message: "Applies to requests served by the embedded gateway. Codex keeps the legacy rotation until you switch engines in Cutover on the Overview tab.",
                 systemImage: "info.circle",
                 action: nil
             )

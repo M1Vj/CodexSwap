@@ -91,7 +91,10 @@ struct AccountsSettingsView: View {
                 Divider()
                     .padding(.vertical, 4)
 
-                GatewayAccountsSection(gateway: gateway) { model.requestedPane = .gateway }
+                GatewayAccountsSection(gateway: gateway) {
+                    gateway.requestedGatewayTab = .overview
+                    model.requestedPane = .gateway
+                }
             }
             .padding(.horizontal, 4)
             .padding(.bottom, 8)

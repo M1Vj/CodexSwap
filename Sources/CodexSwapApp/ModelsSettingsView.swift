@@ -3,6 +3,7 @@ import SwapKit
 
 enum ModelsSettingsTab: String, CaseIterable, Identifiable {
     case catalog
+    case aliases
     case connect
     case subagents
     case bridged
@@ -12,6 +13,7 @@ enum ModelsSettingsTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .catalog: "Catalog"
+        case .aliases: "Aliases"
         case .connect: "Connect"
         case .subagents: "Subagents"
         case .bridged: "Bridged"
@@ -42,11 +44,16 @@ struct ModelsSettingsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 440)
+            .frame(maxWidth: 520)
 
             switch tab.wrappedValue {
             case .catalog:
                 ModelCatalogSection(gateway: gateway, openGateway: openGateway)
+            case .aliases:
+                Form {
+                    GatewayModelRulesSection(gateway: gateway)
+                }
+                .formStyle(.grouped)
             case .connect:
                 ClientConnectionSection(
                     gateway: gateway,
@@ -72,6 +79,7 @@ struct ModelsSettingsView: View {
     }
 
     private func openGateway() {
+        gateway.requestedGatewayTab = .overview
         model.requestedPane = .gateway
     }
 }

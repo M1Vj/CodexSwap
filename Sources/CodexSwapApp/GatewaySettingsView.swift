@@ -2,6 +2,92 @@ import AppKit
 import SwiftUI
 import SwapKit
 
+/// Injectable async boundary for `GatewayViewModel` so tests run deterministically without
+/// touching host disk, Keychain, or a live supervisor process.
+struct GatewayViewModelActions: Sendable {
+    var configure: @Sendable (EmbeddedGatewaySettings) async -> Void
+    var syncModelCatalog: @Sendable () async -> Void
+    var listModels: @Sendable () async throws -> [GatewayModelDescriptor]
+    var refreshModelDefinitions: @Sendable () async throws -> Void
+    var refreshAccounts: @Sendable () async -> Void
+    var verifyAccount: @Sendable (GatewayAccount) async throws -> GatewayCredentialVerificationResult
+    var resetCooldown: @Sendable (GatewayAccount) async throws -> Void
+    var clearSessionAffinity: @Sendable (GatewayAccount) async throws -> Int
+    var setDisabled: @Sendable (Bool, GatewayAccount) async throws -> Void
+    var setPriority: @Sendable (Int, GatewayAccount) async throws -> Void
+    var setWeight: @Sendable (Int, GatewayAccount) async throws -> Void
+    var refreshCredential: @Sendable (GatewayAccount) async throws -> Void
+    var removeAccount: @Sendable (GatewayAccount) async throws -> Void
+
+    init(
+        configure: @escaping @Sendable (EmbeddedGatewaySettings) async -> Void = { _ in },
+        syncModelCatalog: @escaping @Sendable () async -> Void = {},
+        listModels: @escaping @Sendable () async throws -> [GatewayModelDescriptor] = { throw GatewayError.unavailable },
+        refreshModelDefinitions: @escaping @Sendable () async throws -> Void = { throw GatewayError.unavailable },
+        refreshAccounts: @escaping @Sendable () async -> Void = {},
+        verifyAccount: @escaping @Sendable (GatewayAccount) async throws -> GatewayCredentialVerificationResult = { _ in
+            throw GatewayError.unavailable
+        },
+        resetCooldown: @escaping @Sendable (GatewayAccount) async throws -> Void = { _ in
+            throw GatewayError.unavailable
+        },
+        clearSessionAffinity: @escaping @Sendable (GatewayAccount) async throws -> Int = { _ in
+            throw GatewayError.unavailable
+        },
+        setDisabled: @escaping @Sendable (Bool, GatewayAccount) async throws -> Void = { _, _ in
+            throw GatewayError.unavailable
+        },
+        setPriority: @escaping @Sendable (Int, GatewayAccount) async throws -> Void = { _, _ in
+            throw GatewayError.unavailable
+        },
+        setWeight: @escaping @Sendable (Int, GatewayAccount) async throws -> Void = { _, _ in
+            throw GatewayError.unavailable
+        },
+        refreshCredential: @escaping @Sendable (GatewayAccount) async throws -> Void = { _ in
+            throw GatewayError.unavailable
+        },
+        removeAccount: @escaping @Sendable (GatewayAccount) async throws -> Void = { _ in
+            throw GatewayError.unavailable
+        }
+    ) {
+        self.configure = configure
+        self.syncModelCatalog = syncModelCatalog
+        self.listModels = listModels
+        self.refreshModelDefinitions = refreshModelDefinitions
+        self.refreshAccounts = refreshAccounts
+        self.verifyAccount = verifyAccount
+        self.resetCooldown = resetCooldown
+        self.clearSessionAffinity = clearSessionAffinity
+        self.setDisabled = setDisabled
+        self.setPriority = setPriority
+        self.setWeight = setWeight
+        self.refreshCredential = refreshCredential
+        self.removeAccount = removeAccount
+    }
+
+    static func live(_ supervisor: GatewaySupervisor) -> Self {
+        Self(
+            configure: { await supervisor.configure($0) },
+            syncModelCatalog: {
+                guard let data = try? await CodexModelCatalogService().loadGatewayCatalog(),
+                      !Task.isCancelled else { return }
+                try? await supervisor.writeModelCatalog(data)
+            },
+            listModels: { try await supervisor.listModels() },
+            refreshModelDefinitions: { try await supervisor.refreshModelDefinitions() },
+            refreshAccounts: { await supervisor.refreshAccounts() },
+            verifyAccount: { try await supervisor.accountManagement().verify($0) },
+            resetCooldown: { try await supervisor.accountManagement().resetCooldown(for: $0) },
+            clearSessionAffinity: { try await supervisor.accountManagement().clearSessionAffinity(for: $0) },
+            setDisabled: { try await supervisor.accountManagement().setDisabled($0, for: $1) },
+            setPriority: { try await supervisor.accountManagement().setPriority($0, for: $1) },
+            setWeight: { try await supervisor.accountManagement().setWeight($0, for: $1) },
+            refreshCredential: { try await supervisor.accountManagement().refresh($0) },
+            removeAccount: { try await supervisor.accountManagement().remove($0) }
+        )
+    }
+}
+
 @MainActor
 final class GatewayViewModel: NSObject, ObservableObject {
     @Published private(set) var runtime = GatewayRuntime()
@@ -11,9 +97,15 @@ final class GatewayViewModel: NSObject, ObservableObject {
     @Published private(set) var routingSaveStatus: GatewayRoutingSaveStatus = .idle
     @Published private(set) var modelCatalog: ModelCatalogLoadState = .idle
     @Published private(set) var accountOperationInFlight = false
+    @Published private(set) var accountOperationSummary: String?
+    @Published private(set) var accountActionFeedback: GatewayAccountActionFeedback?
+    @Published private(set) var modelDefinitionsRefreshing = false
+    @Published private(set) var modelDefinitionsStatus: GatewayModelDefinitionsStatus?
+    @Published var requestedGatewayTab: GatewaySettingsTab?
 
     let settings: GatewaySettingsStore
-    let supervisor = GatewaySupervisor()
+    let supervisor: GatewaySupervisor
+    let actions: GatewayViewModelActions
     let secretPasteboard = SecretPasteboard()
     private var updates: Task<Void, Never>?
     private var request: Task<Void, Never>?
@@ -25,6 +117,10 @@ final class GatewayViewModel: NSObject, ObservableObject {
     var routingSaveTask: Task<Void, Never>?
     var modelCatalogTask: Task<Void, Never>?
     var modelCatalogGeneration: UInt = 0
+    var modelDefinitionsTask: Task<Void, Never>? {
+        didSet { modelDefinitionsRefreshing = modelDefinitionsTask != nil }
+    }
+    var modelDefinitionsGeneration: UInt = 0
     var signInWindow: NSPanel?
     @Published private(set) var cutoverSettingsLocked = false
 
@@ -47,15 +143,25 @@ final class GatewayViewModel: NSObject, ObservableObject {
     @Published private(set) var retryingLocalProxyRestore = false
 
     override init() {
-        settings = GatewaySettingsStore()
+        let supervisor = GatewaySupervisor()
+        self.supervisor = supervisor
+        self.settings = GatewaySettingsStore()
+        self.actions = .live(supervisor)
         super.init()
     }
 
-    init(runtime: GatewayRuntime, cutoverSettingsLocked: Bool = false,
-         settingsStore: GatewaySettingsStore = GatewaySettingsStore()) {
+    init(
+        runtime: GatewayRuntime,
+        cutoverSettingsLocked: Bool = false,
+        settingsStore: GatewaySettingsStore = GatewaySettingsStore(),
+        actions: GatewayViewModelActions? = nil
+    ) {
+        let supervisor = GatewaySupervisor()
+        self.supervisor = supervisor
         self.runtime = runtime
         self.cutoverSettingsLocked = cutoverSettingsLocked
-        settings = settingsStore
+        self.settings = settingsStore
+        self.actions = actions ?? .live(supervisor)
         super.init()
     }
 
@@ -91,6 +197,12 @@ final class GatewayViewModel: NSObject, ObservableObject {
     func updateRoutingSaveStatus(_ status: GatewayRoutingSaveStatus) { routingSaveStatus = status }
 
     func updateModelCatalog(_ state: ModelCatalogLoadState) { modelCatalog = state }
+
+    func updateModelDefinitionsStatus(_ status: GatewayModelDefinitionsStatus?) { modelDefinitionsStatus = status }
+
+    func updateAccountActionFeedback(_ feedback: GatewayAccountActionFeedback?) { accountActionFeedback = feedback }
+
+    func updateAccountOperationSummary(_ summary: String?) { accountOperationSummary = summary }
 
     /// Adopts a configuration the routing editor already validated and persisted (or is about to).
     func adoptConfiguration(_ value: EmbeddedGatewaySettings) { configuration = value }
@@ -151,10 +263,16 @@ final class GatewayViewModel: NSObject, ObservableObject {
         cancelPendingRoutingSave()
         let pendingModels = modelCatalogTask
         cancelPendingModelCatalog()
+        let pendingDefinitions = modelDefinitionsTask
+        cancelModelDefinitionsReload()
+        updateModelDefinitionsStatus(nil)
+        updateAccountActionFeedback(nil)
+        updateAccountOperationSummary(nil)
         await request?.value
         await catalog?.value
         await credentialTask?.value
         await pendingModels?.value
+        await pendingDefinitions?.value
     }
 
     func reloadAfterCutover(allowsGatewayStartup: Bool, clearLocalProxyRestoreError: Bool = false) {
@@ -171,19 +289,26 @@ final class GatewayViewModel: NSObject, ObservableObject {
         catalog?.cancel()
         signInTask?.cancel()
         credentialTask?.cancel()
-        routingSaveTask?.cancel()
+        updateAccountOperationSummary(nil)
+        flushPendingPolicyOnQuit()
         cancelPendingModelCatalog()
+        cancelModelDefinitionsReload()
         return supervisor
     }
 
     private func save(_ draft: EmbeddedGatewaySettings) {
         guard canChangeGatewayEndpoint else { return }
-        cancelPendingRoutingSave()
+        let hadPendingPolicy = routingSaveTask != nil
         do {
             try settings.save(draft)
+            routingSaveTask?.cancel()
+            routingSaveTask = nil
             configuration = draft
             settingsError = nil
             apply()
+            if hadPendingPolicy {
+                updateRoutingSaveStatus(draft.embeddedGatewayEnabled ? .applied : .savedPendingRestart)
+            }
         } catch {
             settingsError = GatewayError.settingsUnavailable.localizedDescription
         }
@@ -191,67 +316,151 @@ final class GatewayViewModel: NSObject, ObservableObject {
 
     func apply() {
         cancelGatewaySignIn()
+        cancelPendingModelCatalog()
+        cancelModelDefinitionsReload()
+        updateModelCatalog(.idle)
+        updateModelDefinitionsStatus(nil)
+        updateAccountActionFeedback(nil)
         request?.cancel()
         catalog?.cancel()
-        request = Task { [supervisor, configuration] in
+        let current = configuration
+        request = Task { [actions, current] in
             guard !Task.isCancelled else { return }
-            await supervisor.configure(configuration)
+            await actions.configure(current)
         }
         guard configuration.embeddedGatewayEnabled else { return }
-        catalog = Task { [supervisor] in
-            guard let data = try? await CodexModelCatalogService().loadGatewayCatalog(), !Task.isCancelled else { return }
-            try? await supervisor.writeModelCatalog(data)
+        catalog = Task { [actions] in
+            await actions.syncModelCatalog()
+        }
+    }
+}
+
+enum GatewaySettingsTab: String, CaseIterable, Identifiable {
+    case overview
+    case routing
+    case network
+    case providers
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .overview: "Overview"
+        case .routing: "Routing"
+        case .network: "Network"
+        case .providers: "Providers"
         }
     }
 }
 
 struct GatewaySettingsView: View {
     @ObservedObject var model: GatewayViewModel
+    /// The settings window is AppKit-hosted (no SwiftUI scene), so the tab persists in user defaults.
+    @AppStorage("codexswap.gatewayTab") private var storedTab = GatewaySettingsTab.overview.rawValue
     @State private var port = ""
 
+    private var tab: Binding<GatewaySettingsTab> {
+        Binding(
+            get: { GatewaySettingsTab(rawValue: storedTab) ?? .overview },
+            set: { storedTab = $0.rawValue }
+        )
+    }
+
     var body: some View {
-        Form {
-            statusSection
-            Section("Embedded Gateway") {
-                Toggle("Run embedded gateway", isOn: Binding(
-                    get: { model.configuration.embeddedGatewayEnabled },
-                    set: { model.setEnabled($0) }
-                ))
-                .disabled(!model.canChangeGatewayEndpoint)
-                .help(model.cutoverLockReason ?? "Run the bundled CLIProxyAPI gateway inside CodexSwap.")
-                LabeledContent("Codex routing engine",
-                               value: CutoverPresentation.engineDisplayName(model.configuration.engine))
-                HStack {
-                    TextField("Port", text: $port, prompt: Text("1–65535"))
-                        .monospacedDigit()
-                        .accessibilityLabel("Gateway port")
-                        .accessibilityHint("A port number from 1 to 65535")
-                        .onSubmit { model.setPort(port) }
-                    Button("Apply Port") { model.setPort(port) }
-                        .disabled(port == String(model.configuration.port))
-                }
-                .disabled(!model.canChangeGatewayEndpoint)
-                .help(model.cutoverLockReason ?? "Port for the embedded gateway, 1–65535.")
-                if let reason = model.cutoverLockReason {
-                    Label(reason, systemImage: "lock.fill")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                LabeledContent("Upstream CLIProxyAPI", value: model.upstreamVersion)
-                if let error = model.settingsError {
-                    TintedStatusLabel(error, systemImage: "exclamationmark.triangle.fill", tint: .red,
-                                      font: .callout, emphasized: true)
+        VStack(alignment: .leading, spacing: 14) {
+            Picker("Gateway section", selection: tab) {
+                ForEach(GatewaySettingsTab.allCases) { tab in
+                    Text(tab.title).tag(tab)
                 }
             }
-            GatewayRoutingSection(model: model)
-            CutoverSection(model: model)
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 440)
+
+            Form {
+                switch tab.wrappedValue {
+                case .overview:
+                    statusSection
+                    embeddedGatewaySection
+                    CutoverSection(model: model)
+                case .routing:
+                    GatewayRoutingSection(model: model)
+                case .network:
+                    GatewayNetworkSection(model: model)
+                case .providers:
+                    GatewayProvidersSection(model: model)
+                }
+            }
+            .formStyle(.grouped)
         }
-        .formStyle(.grouped)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             port = String(model.configuration.port)
+            applyRequestedTab(model.requestedGatewayTab)
             model.cutoverControls?.refresh()
         }
         .onChange(of: model.configuration.port) { _, newPort in port = String(newPort) }
+        .onChange(of: model.requestedGatewayTab) { _, requested in applyRequestedTab(requested) }
+        .onChange(of: model.settingsError) { _, error in
+            if let error { AccessibilityNotification.Announcement(error).post() }
+        }
+    }
+
+    private func applyRequestedTab(_ requested: GatewaySettingsTab?) {
+        guard let requested else { return }
+        storedTab = requested.rawValue
+        model.requestedGatewayTab = nil
+    }
+
+    private var embeddedGatewaySection: some View {
+        Section("Embedded Gateway") {
+            Toggle("Run embedded gateway", isOn: Binding(
+                get: { model.configuration.embeddedGatewayEnabled },
+                set: { model.setEnabled($0) }
+            ))
+            .disabled(!model.canChangeGatewayEndpoint)
+            .help(model.cutoverLockReason ?? "Run the bundled CLIProxyAPI gateway inside CodexSwap.")
+            LabeledContent("Codex routing engine",
+                           value: CutoverPresentation.engineDisplayName(model.configuration.engine))
+            HStack {
+                TextField("Port", text: $port, prompt: Text("1–65535"))
+                    .monospacedDigit()
+                    .accessibilityLabel("Gateway port")
+                    .accessibilityHint("A port number from 1 to 65535")
+                    .onSubmit { model.setPort(port) }
+                Button("Apply Port") { model.setPort(port) }
+                    .disabled(port == String(model.configuration.port))
+            }
+            .disabled(!model.canChangeGatewayEndpoint)
+            .help(model.cutoverLockReason ?? "Port for the embedded gateway, 1–65535.")
+            GatewayValueStepper(
+                title: "Health poll interval",
+                value: model.configuration.connection.pollingInterval,
+                range: GatewayConfiguration.pollRange,
+                step: GatewayPolicyFormat.pollStep,
+                label: GatewayPolicyFormat.pollLabel
+            ) { value in model.setPollSeconds(value) }
+            .disabled(!model.canEditRouting)
+            .help(model.canEditRouting
+                  ? "How often CodexSwap checks the gateway's health and accounts."
+                  : (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason))
+            if model.routingSaveStatus != .idle {
+                HStack {
+                    Spacer()
+                    GatewayPolicySaveStatusView(status: model.routingSaveStatus)
+                }
+            }
+            if let reason = model.cutoverLockReason {
+                Label(reason, systemImage: "lock.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            LabeledContent("Upstream CLIProxyAPI", value: model.upstreamVersion)
+            if let error = model.settingsError {
+                TintedStatusLabel(error, systemImage: "exclamationmark.triangle.fill", tint: .red,
+                                  font: .callout, emphasized: true)
+            }
+        }
     }
 
     private var statusSection: some View {

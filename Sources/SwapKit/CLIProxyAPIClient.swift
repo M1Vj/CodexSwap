@@ -99,11 +99,13 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectab
     let credentialName: String?
     let authIndex: String?
     public var canManage: Bool { credentialName != nil }
+    public var hasAuthIndex: Bool { !(authIndex ?? "").isEmpty }
     public var customMirror: Mirror {
         Mirror(self, children: ["id": id, "provider": provider, "email": email as Any,
                                 "disabled": disabled as Any, "priority": priority as Any,
                                 "weight": weight as Any, "status": status as Any,
-                                "statusMessage": statusMessage as Any, "canManage": canManage])
+                                "statusMessage": statusMessage as Any, "canManage": canManage,
+                                "hasAuthIndex": hasAuthIndex])
     }
 
     public init(
@@ -289,15 +291,36 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
 
     func accountManagement() throws -> GatewayAccountManagement {
         guard embeddedInstanceSecret != nil else { throw GatewayError.unavailable }
-        return GatewayAccountManagement { method, path, query, body in
-            let (data, _) = try await request(path: path, method: method, query: query, body: body,
-                                              accountOperation: true)
-            return data
-        }
+        return GatewayAccountManagement(
+            request: { method, path, query, body in
+                let timeout: TimeInterval = path == "models/refresh" ? 15 : 5
+                let (data, _) = try await request(
+                    path: path, method: method, query: query, body: body,
+                    accountOperation: true, timeout: timeout
+                )
+                return data
+            },
+            responseRequest: { method, path, query, body in
+                let timeout: TimeInterval = path == "credentials/verify" ? 20 : 5
+                let (data, http) = try await request(
+                    path: path, method: method, query: query, body: body,
+                    accountOperation: true, acceptingErrorBodies: true, timeout: timeout
+                )
+                return (http.statusCode, data)
+            },
+            redactedSecret: managementKey
+        )
     }
 
-    private func request(path: String, method: String, query: [URLQueryItem], body: Data?,
-                         accountOperation: Bool = false) async throws -> (Data, HTTPURLResponse) {
+    private func request(
+        path: String,
+        method: String,
+        query: [URLQueryItem],
+        body: Data?,
+        accountOperation: Bool = false,
+        acceptingErrorBodies: Bool = false,
+        timeout: TimeInterval = 5
+    ) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         let route = endpoint.appending(path: "v8/management/\(path)")
         guard var components = URLComponents(url: route, resolvingAgainstBaseURL: false) else {
@@ -327,13 +350,15 @@ public struct CLIProxyAPIClient: Sendable, CustomStringConvertible, CustomDebugS
             // The public initializer connects to independently managed CLIProxyAPI servers.
             request.setValue("Bearer \(managementKey)", forHTTPHeaderField: "Authorization")
         }
-        let session = Self.session()
+        let session = Self.session(requestTimeout: timeout)
         defer { session.invalidateAndCancel() }
 
         do {
             let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse else { throw GatewayError.invalidResponse }
-            try Self.checkStatus(http.statusCode, accountOperation: accountOperation)
+            if !acceptingErrorBodies {
+                try Self.checkStatus(http.statusCode, accountOperation: accountOperation)
+            }
             var body = Data()
             for try await byte in bytes {
                 guard body.count < 4 * 1024 * 1024 else { throw GatewayError.invalidResponse }
