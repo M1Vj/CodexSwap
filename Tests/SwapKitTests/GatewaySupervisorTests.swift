@@ -457,6 +457,97 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertFalse(records.contains { $0.outcome == .retrying || $0.outcome == .failed })
     }
 
+    func testFreshManualUnreachableAdvancesLongHealthyPollAndRecoversWithoutRestart() async throws {
+        let directory = try temporaryDirectory()
+        let keys = TestGatewayKeys()
+        let confirmationGate = TestProbeGate()
+        let probe = TestGatewayProbe(
+            responses: [
+                GatewaySnapshot(status: .reachable, version: "v8.1.8"),
+                GatewaySnapshot(status: .unreachable),
+            ],
+            fallback: GatewaySnapshot(status: .reachable, version: "v8.1.8")
+        )
+        let supervisor = try fixtureSupervisor(
+            directory,
+            keys: keys,
+            probe: { _ in
+                let index = probe.callIndex()
+                let result = probe.next()
+                if index == 2 { await confirmationGate.hold() }
+                return result
+            }
+        )
+        addTeardownBlock {
+            await confirmationGate.release()
+            await supervisor.stop()
+        }
+        let port = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(
+            embeddedGatewayEnabled: true, port: port, pollSeconds: 120
+        ))
+        try await eventually { await supervisor.runtime.connection.status == .reachable }
+        let initialPID = await supervisor.processIdentifier
+        let pid = try XCTUnwrap(initialPID)
+
+        await supervisor.refreshAccounts()
+        let failedStatus = await supervisor.runtime.connection.status
+        XCTAssertEqual(failedStatus, .unreachable)
+        try await eventually { await confirmationGate.isHeld() }
+        do {
+            _ = try await supervisor.proxyTarget(port: port)
+            XCTFail("Routing must remain closed until the confirmation succeeds")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .unavailable)
+        }
+
+        await confirmationGate.release()
+        try await eventually { await supervisor.runtime.connection.status == .reachable }
+        let recoveredPID = await supervisor.processIdentifier
+        XCTAssertEqual(recoveredPID, pid)
+        let target = try await supervisor.proxyTarget(port: port)
+        XCTAssertEqual(target.port, port)
+    }
+
+    func testCancelledManualRefreshDoesNotCloseHealthyRouting() async throws {
+        let directory = try temporaryDirectory()
+        let gate = TestProbeGate()
+        let probe = TestGatewayProbe(
+            responses: [
+                GatewaySnapshot(status: .reachable, version: "v8.1.8"),
+                GatewaySnapshot(status: .unreachable),
+            ],
+            fallback: GatewaySnapshot(status: .reachable, version: "v8.1.8")
+        )
+        let supervisor = try fixtureSupervisor(directory, keys: TestGatewayKeys(), probe: { _ in
+            let index = probe.callIndex()
+            let result = probe.next()
+            if index == 1 { await gate.hold() }
+            return result
+        })
+        addTeardownBlock {
+            await gate.release()
+            await supervisor.stop()
+        }
+        let port = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(
+            embeddedGatewayEnabled: true, port: port, pollSeconds: 120
+        ))
+        try await eventually { await supervisor.runtime.connection.status == .reachable }
+
+        let manualRefresh = Task { await supervisor.refreshAccounts() }
+        try await eventually { await gate.isHeld() }
+        manualRefresh.cancel()
+        await gate.release()
+        await manualRefresh.value
+
+        let status = await supervisor.runtime.connection.status
+        XCTAssertEqual(status, .reachable)
+        XCTAssertEqual(probe.callIndex(), 2)
+        let target = try await supervisor.proxyTarget(port: port)
+        XCTAssertEqual(target.port, port)
+    }
+
     func testStaleRefreshUnreachableCompletingAfterNewerMonitorReachableDoesNotOverwriteOrBreakProxyTarget() async throws {
         let directory = try temporaryDirectory()
         let keys = TestGatewayKeys()
