@@ -67,6 +67,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var startupTask: Task<Void, Never>?
     private var cutoverCommands: Task<Void, Never>?
     private var cutoverActive = false
+    private var pinToggleTask: Task<Void, Never>?
+    private var gatewaySnapshotRefreshTask: Task<Void, Never>?
+    private var gatewaySnapshotRefreshPending = false
     private var cutoverPromptActive = false
     private var cutoverProgress: Task<Void, Never>?
     private var quitBlockedAlertVisible = false
@@ -109,7 +112,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings,
             actions: makeTaskBoardActions()
         )
-        gateway.onRuntimeChange = { [weak self] in self?.rebuildMenu() }
+        gateway.onRuntimeChange = { [weak self] in
+            guard let self else { return }
+            self.rebuildMenu()
+            if self.latest.routingEngine == .gateway && !self.cutoverActive {
+                self.scheduleGatewaySnapshotRefresh()
+            }
+        }
         gateway.cutoverControls = GatewayViewModel.CutoverControls(
             refresh: { [weak self] in self?.refreshCutoverPlan() },
             apply: { [weak self] in self?.confirmCutoverApply() },
@@ -205,6 +214,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preparingToTerminate = true
         startupTask?.cancel()
         cutoverCommands?.cancel()
+        pinToggleTask?.cancel()
+        gatewaySnapshotRefreshTask?.cancel()
+        gatewaySnapshotRefreshPending = false
         Task { @MainActor [weak self] in
             guard let self else {
                 sender.reply(toApplicationShouldTerminate: true)
@@ -221,6 +233,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startupTask?.cancel()
         cutoverCommands?.cancel()
         cutoverProgress?.cancel()
+        pinToggleTask?.cancel()
+        gatewaySnapshotRefreshTask?.cancel()
+        gatewaySnapshotRefreshPending = false
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
         // The engine, gateway and bundled local proxy stop concurrently within one bounded wait.
@@ -261,6 +276,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         publishSnapshot()
     }
 
+    private func scheduleGatewaySnapshotRefresh() {
+        gatewaySnapshotRefreshPending = true
+        guard gatewaySnapshotRefreshTask == nil else { return }
+        gatewaySnapshotRefreshTask = Task { @MainActor [weak self] in
+            defer { self?.gatewaySnapshotRefreshTask = nil }
+            while let self, !Task.isCancelled, self.gatewaySnapshotRefreshPending {
+                self.gatewaySnapshotRefreshPending = false
+                guard self.latest.routingEngine == .gateway, !self.cutoverActive, !self.preparingToTerminate else {
+                    return
+                }
+                await self.refreshSnapshot()
+            }
+        }
+    }
+
     private func startCutoverCommands() {
         guard !preparingToTerminate else { return }
         let command = CutoverCommand()
@@ -299,7 +329,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             rebuildMenu()
             return .busy(operation)
         }
+        gatewaySnapshotRefreshTask?.cancel()
+        gatewaySnapshotRefreshPending = false
+        pinToggleTask?.cancel()
         await gateway.pauseForCutover()
+        await pinToggleTask?.value
         cutoverProgress = startCutoverProgressUpdates()
         let result = await cutover.run(
             operation,
@@ -959,22 +993,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         summary.view = summaryView
         menu.addItem(summary)
         let details = NSMenu()
-
+        let embeddedRouting = latest.routingEngine == .gateway
         let selectionPresentation = AccountMenuSelectionPresentation.resolve(
             defaultAlias: activeAlias,
             lastRoutedAlias: latest.lastActivityAlias,
             accounts: latest.accounts
         )
-        let lastRouted = NSMenuItem(title: selectionPresentation.lastRoutedTitle, action: nil, keyEquivalent: "")
-        lastRouted.isEnabled = false
-        details.addItem(lastRouted)
-        let defaultItem = NSMenuItem(title: selectionPresentation.defaultTitle, action: nil, keyEquivalent: "")
-        defaultItem.isEnabled = false
-        details.addItem(defaultItem)
-        if let stickyAlias = latest.stickyAlias {
-            let sticky = NSMenuItem(title: "Sticky account: \(stickyAlias) · until quota error", action: nil, keyEquivalent: "")
-            sticky.isEnabled = false
-            details.addItem(sticky)
+        if embeddedRouting {
+            for title in GatewayMenuPresentation.routingDetailsTitles(pinnedAlias: latest.stickyAlias) {
+                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                details.addItem(item)
+            }
+        } else {
+            let lastRouted = NSMenuItem(title: selectionPresentation.lastRoutedTitle, action: nil, keyEquivalent: "")
+            lastRouted.isEnabled = false
+            details.addItem(lastRouted)
+            let defaultItem = NSMenuItem(title: selectionPresentation.defaultTitle, action: nil, keyEquivalent: "")
+            defaultItem.isEnabled = false
+            details.addItem(defaultItem)
+            if let stickyAlias = latest.stickyAlias {
+                let sticky = NSMenuItem(
+                    title: "Sticky account: \(stickyAlias) · until quota error",
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                sticky.isEnabled = false
+                details.addItem(sticky)
+            }
         }
 
         if !activeTasks.isEmpty {
@@ -1026,7 +1072,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        let embeddedRouting = latest.routingEngine == .gateway
         if activeAccounts.isEmpty {
             let emptyTitle = embeddedRouting
                 ? "No accounts — add one under Providers below"
@@ -1045,20 +1090,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Routing-disabled accounts stay out of the rotation list; they get their own submenu.
         let activeRoster = rankedAccounts.filter(\.routingEnabled)
         let pausedRoster = rankedAccounts.filter { !$0.routingEnabled }
+        let rosterPolicy = GatewayMenuPresentation.rosterPolicy(
+            engine: latest.routingEngine,
+            cutoverActive: cutoverActive,
+            cutoverSettingsLocked: gateway.cutoverSettingsLocked,
+            cutoverLockReason: gateway.cutoverLockReason,
+            gatewaySnapshot: gateway.snapshot,
+            gatewayPhase: gateway.runtime.phase
+        )
         if embeddedRouting, !activeRoster.isEmpty {
-            // Rows stay visible in embedded mode so the roster never vanishes
-            // unexpectedly; this caption explains why they cannot be selected.
-            let caption = NSMenuItem(title: GatewayMenuPresentation.legacyRosterCaption, action: nil, keyEquivalent: "")
+            let caption = NSMenuItem(
+                title: rosterPolicy.caption,
+                action: nil,
+                keyEquivalent: ""
+            )
             caption.isEnabled = false
             menu.addItem(caption)
         }
         for (index, acc) in activeRoster.enumerated() {
+            let isRowPinned = acc.alias == latest.stickyAlias
+            let isRowEnabled = rosterPolicy.isEnabled
             let row = MenuAccountRow(
                 rank: index + 1,
                 alias: acc.alias,
-                isActive: acc.alias == selectionPresentation.displayedAlias,
-                isSticky: acc.alias == latest.stickyAlias,
-                isEnabled: !embeddedRouting,
+                isActive: embeddedRouting ? isRowPinned : (acc.alias == selectionPresentation.displayedAlias),
+                isSticky: isRowPinned,
+                isEnabled: isRowEnabled,
                 needsLogin: acc.needsLogin,
                 isDraining: activeAliases.contains(acc.alias) && latest.drainingAliases.contains(acc.alias),
                 cooldownUntil: acc.cooldownUntil(now: Date()),
@@ -1067,28 +1124,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     UsageAnalytics.costAvailability($0) == .complete ? UsageAnalytics.estimatedCost($0) : nil
                 },
                 usageLimitSettings: acc.usageLimitSettings,
-                selectionLabel: acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks",
-                disabledReason: embeddedRouting ? GatewayMenuPresentation.legacyRowDisabledReason : nil
+                selectionLabel: embeddedRouting ? "Pinned" : (acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"),
+                allowsSingleClick: !embeddedRouting,
+                disabledReason: rosterPolicy.disabledReason
             )
             let item = NSMenuItem(title: label(for: acc), action: nil, keyEquivalent: "")
             let alias = acc.alias
-            let container = MenuRowContainer(row: row, width: 360, isEnabled: latest.routingEngine == .legacy, onSelect: { [weak self] in
+            let container = MenuRowContainer(row: row, width: 360, isEnabled: isRowEnabled, onSelect: { [weak self] in
                 self?.activateAccount(alias)
             }, onDoubleClick: { [weak self] in
-                Task { @MainActor in
-                    guard let self else { return }
-                    await self.engine.toggleStickyAccount(alias)
-                    await self.refreshSnapshot()
-                }
+                self?.togglePinnedAccountFromMenu(alias)
             })
             item.view = container
-            item.target = container
-            item.action = #selector(MenuRowContainer.selectFromMenu(_:))
+            if isRowEnabled && row.allowsSingleClickSelection {
+                item.target = container
+                item.action = #selector(MenuRowContainer.selectFromMenu(_:))
+            } else {
+                item.target = nil
+                item.action = nil
+                item.isEnabled = false
+            }
             menu.addItem(item)
         }
 
         if !pausedRoster.isEmpty {
             let submenu = NSMenu()
+            submenu.autoenablesItems = false
             for acc in pausedRoster {
                 let entry = NSMenuItem(
                     title: "Enable Routing — \(acc.alias)",
@@ -1097,7 +1158,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 entry.target = self
                 entry.representedObject = acc.alias
-                entry.isEnabled = true
+                entry.isEnabled = rosterPolicy.isEnabled
+                entry.toolTip = rosterPolicy.disabledReason
                 submenu.addItem(entry)
             }
             let pausedItem = NSMenuItem(
@@ -1231,8 +1293,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setAccountRouting: { [weak self] alias, enabled in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    await self.engine.setAccountRouting(alias, enabled: enabled)
+                    let expectedEngine = self.latest.routingEngine
+                    if expectedEngine == .gateway {
+                        guard !self.cutoverActive,
+                              self.gateway.canEditRouting,
+                              self.gateway.snapshot.status == .reachable,
+                              !self.gateway.accountOperationInFlight else { return }
+                    }
+                    let errorMessage = await self.engine.setAccountRouting(
+                        alias,
+                        enabled: enabled,
+                        expectedEngine: expectedEngine
+                    )
                     await self.refreshSnapshot()
+                    if expectedEngine == .gateway || self.latest.routingEngine == .gateway {
+                        self.gateway.refreshGatewayAccounts()
+                    }
+                    if let errorMessage {
+                        self.presentMessage("Could not update routing for \(alias): \(errorMessage)")
+                    }
                 }
             },
             setUsageLimitSettings: { [weak self] alias, usageLimitSettings in
@@ -1561,18 +1640,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func showMenuActionError(title: String, message: String) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    private func togglePinnedAccountFromMenu(_ alias: String) {
+        let expectedEngine = latest.routingEngine
+        let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil)
+        guard gate.canBegin(
+            engine: expectedEngine,
+            cutoverActive: cutoverActive,
+            cutoverSettingsLocked: gateway.cutoverSettingsLocked,
+            gatewayReachable: gateway.snapshot.status == .reachable,
+            accountOperationInFlight: gateway.accountOperationInFlight
+        ) else { return }
+        pinToggleTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.pinToggleTask = nil }
+            let errorMessage = await self.engine.toggleStickyAccount(alias, expectedEngine: expectedEngine)
+            guard !Task.isCancelled, !self.cutoverActive else { return }
+            if errorMessage != nil {
+                self.menu.cancelTracking()
+            }
+            await self.refreshSnapshot()
+            if expectedEngine == .gateway {
+                self.gateway.refreshGatewayAccounts()
+            }
+            if let errorMessage {
+                guard !Task.isCancelled, !self.cutoverActive else { return }
+                self.showMenuActionError(title: "Couldn’t update pin for \(alias)", message: errorMessage)
+            }
+        }
+    }
+
     @objc private func enableRoutingFromMenu(_ sender: NSMenuItem) {
         guard let alias = sender.representedObject as? String else { return }
+        let expectedEngine = latest.routingEngine
+        guard !cutoverActive else { return }
+        if expectedEngine == .gateway {
+            guard !gateway.cutoverSettingsLocked,
+                  gateway.snapshot.status == .reachable,
+                  !gateway.accountOperationInFlight else { return }
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.engine.setAccountRouting(alias, enabled: true)
+            let errorMessage = await self.engine.setAccountRouting(
+                alias,
+                enabled: true,
+                expectedEngine: expectedEngine
+            )
+            guard !Task.isCancelled, !self.cutoverActive else { return }
             await self.refreshSnapshot()
-            self.presentMessage("\(alias) is back in the rotation.")
+            if expectedEngine == .gateway {
+                self.gateway.refreshGatewayAccounts()
+            }
+            if let errorMessage {
+                self.showMenuActionError(title: "Couldn’t enable routing for \(alias)", message: errorMessage)
+            } else if self.latest.routingEngine == expectedEngine {
+                self.presentMessage("\(alias) is back in the rotation.")
+            }
         }
     }
 
     private func changePriority(_ alias: String, priority: Int) {
-        Task { await engine.setPriority(alias, priority: priority); await refreshSnapshot() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.engine.setPriority(alias, priority: priority)
+            await self.refreshSnapshot()
+            if self.latest.routingEngine == .gateway {
+                self.gateway.refreshGatewayAccounts()
+            }
+        }
     }
 
     private func removeStandaloneAccount(_ alias: String) {

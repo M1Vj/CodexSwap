@@ -186,8 +186,8 @@ public actor AppEngine {
         self.store = store
         self.settingsStore = settingsStore
         self.usage = usage
-        let gatewaySource = gatewayAccounts ?? gatewaySupervisor.map { _ in
-            GatewayCodexAccounts(supportDirectory: supportDir, legacyStore: store)
+        let gatewaySource = gatewayAccounts ?? gatewaySupervisor.map { supervisor in
+            GatewayCodexAccounts(supportDirectory: supportDir, legacyStore: store, supervisor: supervisor)
         }
         self.gatewaySupervisor = gatewaySupervisor
         self.gatewaySource = gatewaySource
@@ -557,13 +557,35 @@ public actor AppEngine {
         let settings = await settingsStore.get()
         let routingState = verifiedRoutingState(settings: settings)
         let warmupSummary = await warmupService.lastSummary()
-        let accounts = gatewayAccounts == nil ? await store.all() : await gatewayAccounts?.all() ?? []
+        let currentGatewayAccounts = gatewayAccounts
+        let accounts: [Account]
+        let activeAlias: String?
+        let stickyAlias: String?
+        let strategy: RotationStrategy
+        let drainingAliases: Set<String>
+        let routingEngine: CodexRoutingEngine
+        if let currentGatewayAccounts {
+            let (roster, pinned) = await currentGatewayAccounts.rosterAndPinnedAlias()
+            accounts = roster
+            activeAlias = nil
+            stickyAlias = pinned
+            strategy = .roundRobin
+            drainingAliases = []
+            routingEngine = .gateway
+        } else {
+            accounts = await store.all()
+            activeAlias = await store.activeAlias()
+            stickyAlias = await store.stickyAlias()
+            strategy = await store.strategy
+            drainingAliases = await store.currentDrainingAliases()
+            routingEngine = .legacy
+        }
         return EngineSnapshot(
             accounts: accounts,
-            activeAlias: gatewayAccounts == nil ? await store.activeAlias() : nil,
-            stickyAlias: gatewayAccounts == nil ? await store.stickyAlias() : nil,
+            activeAlias: activeAlias,
+            stickyAlias: stickyAlias,
             proxyURL: await proxy?.proxyURL(),
-            strategy: gatewayAccounts == nil ? await store.strategy : .roundRobin,
+            strategy: strategy,
             servedCount: activity?.servedCount ?? 0,
             lastActivityAt: activity?.lastAt,
             lastActivityAlias: activity?.lastAlias,
@@ -574,8 +596,8 @@ public actor AppEngine {
             tasks: await taskStore.all(),
             runningTaskIDs: await taskRunner.runningIDs(),
             schedulingReasons: schedulingReasons,
-            drainingAliases: gatewayAccounts == nil ? await store.currentDrainingAliases() : [],
-            routingEngine: gatewayAccounts == nil ? .legacy : .gateway
+            drainingAliases: drainingAliases,
+            routingEngine: routingEngine
         )
     }
 
@@ -1184,21 +1206,60 @@ public actor AppEngine {
         await scheduleResetCreditStatusRefresh()
     }
 
-    public func toggleStickyAccount(_ alias: String) async {
-        guard gatewayAccounts == nil else { return }
+    @discardableResult
+    public func toggleStickyAccount(_ alias: String, expectedEngine: CodexRoutingEngine? = nil) async -> String? {
+        let currentGatewayAccounts = gatewayAccounts
+        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
+        if let expectedEngine, expectedEngine != currentEngine {
+            emit(.snapshotChanged)
+            return nil
+        }
+        if let currentGatewayAccounts {
+            do {
+                _ = try await currentGatewayAccounts.togglePin(alias: alias)
+                emit(.snapshotChanged)
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch {
+                emit(.snapshotChanged)
+                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+            }
+        }
         needsLoginNotified.remove(alias)
         _ = await store.toggleStickyAlias(alias)
         emit(.snapshotChanged)
+        return nil
     }
 
-    public func setAccountRouting(_ alias: String, enabled: Bool) async {
-        if let gatewayAccounts {
-            do { try await gatewayAccounts.setDisabled(!enabled, alias: alias) }
-            catch { return }
+    @discardableResult
+    public func setAccountRouting(
+        _ alias: String,
+        enabled: Bool,
+        expectedEngine: CodexRoutingEngine? = nil
+    ) async -> String? {
+        let currentGatewayAccounts = gatewayAccounts
+        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
+        if let expectedEngine, expectedEngine != currentEngine {
+            emit(.snapshotChanged)
+            return nil
+        }
+        if let currentGatewayAccounts {
+            do {
+                try await currentGatewayAccounts.setDisabled(!enabled, alias: alias)
+                emit(.snapshotChanged)
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch {
+                emit(.snapshotChanged)
+                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+            }
         } else {
             await store.setRoutingEnabled(alias, enabled: enabled)
         }
         emit(.snapshotChanged)
+        return nil
     }
 
     /// Archives due paused accounts using the same store transaction as manual

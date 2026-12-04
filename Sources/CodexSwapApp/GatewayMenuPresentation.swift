@@ -25,14 +25,113 @@ final class ClosureMenuTarget: NSObject {
     @objc func invoke(_ sender: Any?) { handler() }
 }
 
+struct EmbeddedMenuRosterPolicy: Equatable {
+    let isEnabled: Bool
+    let caption: String
+    let disabledReason: String?
+}
+
+struct MenuPinToggleGate: Equatable {
+    private(set) var inFlight: Bool
+
+    init(inFlight: Bool = false) {
+        self.inFlight = inFlight
+    }
+
+    func canBegin(
+        engine: CodexRoutingEngine,
+        cutoverActive: Bool,
+        cutoverSettingsLocked: Bool,
+        gatewayReachable: Bool,
+        accountOperationInFlight: Bool
+    ) -> Bool {
+        guard !cutoverActive, !inFlight else { return false }
+        if engine == .gateway {
+            return !cutoverSettingsLocked && gatewayReachable && !accountOperationInFlight
+        }
+        return true
+    }
+
+    mutating func tryBegin(
+        engine: CodexRoutingEngine,
+        cutoverActive: Bool,
+        cutoverSettingsLocked: Bool,
+        gatewayReachable: Bool,
+        accountOperationInFlight: Bool
+    ) -> Bool {
+        guard canBegin(
+            engine: engine,
+            cutoverActive: cutoverActive,
+            cutoverSettingsLocked: cutoverSettingsLocked,
+            gatewayReachable: gatewayReachable,
+            accountOperationInFlight: accountOperationInFlight
+        ) else {
+            return false
+        }
+        inFlight = true
+        return true
+    }
+
+    mutating func finish() {
+        inFlight = false
+    }
+}
+
 struct GatewayMenuPresentation {
     struct Group {
         let provider: String
         let accounts: [GatewayAccount]
     }
 
-    static let legacyRosterCaption = "Managed by the embedded engine — use Providers below."
-    static let legacyRowDisabledReason = "Managed by the embedded engine; manage accounts under Providers"
+    static let embeddedRosterCaption = "Embedded engine — double-click an account to pin."
+
+    static func rosterPolicy(
+        engine: CodexRoutingEngine,
+        cutoverActive: Bool,
+        cutoverSettingsLocked: Bool,
+        cutoverLockReason: String?,
+        gatewaySnapshot: GatewaySnapshot,
+        gatewayPhase: GatewayRuntime.Phase?
+    ) -> EmbeddedMenuRosterPolicy {
+        switch engine {
+        case .legacy:
+            return EmbeddedMenuRosterPolicy(
+                isEnabled: !cutoverActive,
+                caption: "",
+                disabledReason: cutoverActive ? CutoverPresentation.switchingLockReason : nil
+            )
+        case .gateway:
+            if cutoverActive || cutoverSettingsLocked {
+                let reason = cutoverLockReason ?? CutoverPresentation.switchingLockReason
+                return EmbeddedMenuRosterPolicy(
+                    isEnabled: false,
+                    caption: reason,
+                    disabledReason: reason
+                )
+            }
+            if gatewaySnapshot.status != .reachable {
+                let status = statusText(gatewaySnapshot, phase: gatewayPhase)
+                return EmbeddedMenuRosterPolicy(
+                    isEnabled: false,
+                    caption: "Embedded engine — \(status)",
+                    disabledReason: "Embedded gateway: \(status)"
+                )
+            }
+            return EmbeddedMenuRosterPolicy(
+                isEnabled: true,
+                caption: embeddedRosterCaption,
+                disabledReason: nil
+            )
+        }
+    }
+
+    static func routingDetailsTitles(pinnedAlias: String?) -> [String] {
+        [
+            "Routing: Embedded gateway",
+            pinnedAlias.map { "Pinned account: \($0) · highest priority until released or unavailable" }
+                ?? "Pinned account: none",
+        ]
+    }
 
     let title: String
     let groups: [Group]
