@@ -509,6 +509,45 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertEqual(target.port, port)
     }
 
+    func testCancelledManualRefreshDoesNotCloseHealthyRouting() async throws {
+        let directory = try temporaryDirectory()
+        let gate = TestProbeGate()
+        let probe = TestGatewayProbe(
+            responses: [
+                GatewaySnapshot(status: .reachable, version: "v8.1.8"),
+                GatewaySnapshot(status: .unreachable),
+            ],
+            fallback: GatewaySnapshot(status: .reachable, version: "v8.1.8")
+        )
+        let supervisor = try fixtureSupervisor(directory, keys: TestGatewayKeys(), probe: { _ in
+            let index = probe.callIndex()
+            let result = probe.next()
+            if index == 1 { await gate.hold() }
+            return result
+        })
+        addTeardownBlock {
+            await gate.release()
+            await supervisor.stop()
+        }
+        let port = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(
+            embeddedGatewayEnabled: true, port: port, pollSeconds: 120
+        ))
+        try await eventually { await supervisor.runtime.connection.status == .reachable }
+
+        let manualRefresh = Task { await supervisor.refreshAccounts() }
+        try await eventually { await gate.isHeld() }
+        manualRefresh.cancel()
+        await gate.release()
+        await manualRefresh.value
+
+        let status = await supervisor.runtime.connection.status
+        XCTAssertEqual(status, .reachable)
+        XCTAssertEqual(probe.callIndex(), 2)
+        let target = try await supervisor.proxyTarget(port: port)
+        XCTAssertEqual(target.port, port)
+    }
+
     func testStaleRefreshUnreachableCompletingAfterNewerMonitorReachableDoesNotOverwriteOrBreakProxyTarget() async throws {
         let directory = try temporaryDirectory()
         let keys = TestGatewayKeys()

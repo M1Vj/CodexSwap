@@ -241,7 +241,8 @@ public actor GatewaySupervisor {
         guard let (instance, client) = managedInstance, process?.isRunning == true else { return }
         let probeGen = nextProbeGeneration()
         let snapshot = await probe(client)
-        guard managedInstance?.0.secret == instance.secret, process?.isRunning == true else { return }
+        guard !Task.isCancelled, managedInstance?.0.secret == instance.secret,
+              process?.isRunning == true else { return }
         let wasUnreachable = runtime.connection.status == .unreachable
         if publishProbeSnapshot(snapshot, generation: probeGen),
            snapshot.status == .unreachable, !wasUnreachable {
