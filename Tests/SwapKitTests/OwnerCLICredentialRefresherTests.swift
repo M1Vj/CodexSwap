@@ -134,6 +134,57 @@ final class OwnerCLICredentialRefresherTests: XCTestCase {
         try await assertCancellationPreservesStartedRefresh(processTree: true)
     }
 
+    func testLeaderRemainsUnreapedDuringGroupTeardownAndIsReapedAfterward() async throws {
+        let fixture = try makeServer(mode: "success", processTree: true)
+        let recorder = GroupSignalRecorder()
+        let session = OwnerCLIRefreshSession(
+            binary: fixture.binary.path,
+            home: fixture.home,
+            timeout: 5,
+            onGroupSignal: { leaderPID, signal in
+                var info = siginfo_t()
+                let peekResult = waitid(P_PID, id_t(leaderPID), &info, WEXITED | WNOHANG | WNOWAIT)
+                recorder.record(
+                    leaderPID: leaderPID,
+                    signal: signal,
+                    peekResult: peekResult,
+                    peekPID: info.si_pid,
+                    peekCode: info.si_code,
+                    peekStatus: info.si_status
+                )
+            }
+        )
+
+        let refreshed = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: session.run())
+            }
+        }
+
+        XCTAssertTrue(refreshed)
+        try await waitForMarker("launcher-exited", home: fixture.home)
+
+        let events = recorder.events()
+        XCTAssertEqual(events.map(\.signal), [SIGTERM, SIGKILL])
+        let leaderPID = try XCTUnwrap(Int32(try String(contentsOf: fixture.home.appendingPathComponent("pid"), encoding: .utf8)))
+        for event in events {
+            XCTAssertEqual(event.leaderPID, leaderPID)
+            XCTAssertEqual(event.peekResult, 0, "leader must remain unreaped while signaling process group with \(event.signal)")
+            XCTAssertEqual(event.peekPID, leaderPID, "waitid(WNOWAIT) must still observe the exited leader during group teardown")
+            XCTAssertEqual(event.peekCode, CLD_EXITED)
+            XCTAssertEqual(event.peekStatus, 0)
+        }
+
+        var waitStatus: Int32 = 0
+        XCTAssertEqual(waitpid(leaderPID, &waitStatus, WNOHANG), -1)
+        XCTAssertEqual(errno, ECHILD)
+
+        session.stop()
+        XCTAssertEqual(recorder.events().count, events.count, "stop() must never invoke killpg after leader reap")
+
+        try await assertGroupGone(home: fixture.home)
+    }
+
     private func assertCancellationPreservesStartedRefresh(processTree: Bool) async throws {
         let fixture = try makeServer(mode: "gated", processTree: processTree)
         let binary = fixture.binary.path
@@ -304,5 +355,43 @@ final class OwnerCLICredentialRefresherTests: XCTestCase {
         try Data(script.utf8).write(to: binary)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
         return (home, binary)
+    }
+}
+
+private final class GroupSignalRecorder: @unchecked Sendable {
+    struct Event: Sendable {
+        let leaderPID: pid_t
+        let signal: Int32
+        let peekResult: Int32
+        let peekPID: pid_t
+        let peekCode: Int32
+        let peekStatus: Int32
+    }
+
+    private let lock = NSLock()
+    private var recorded: [Event] = []
+
+    func record(
+        leaderPID: pid_t,
+        signal: Int32,
+        peekResult: Int32,
+        peekPID: pid_t,
+        peekCode: Int32,
+        peekStatus: Int32
+    ) {
+        lock.withLock {
+            recorded.append(Event(
+                leaderPID: leaderPID,
+                signal: signal,
+                peekResult: peekResult,
+                peekPID: peekPID,
+                peekCode: peekCode,
+                peekStatus: peekStatus
+            ))
+        }
+    }
+
+    func events() -> [Event] {
+        lock.withLock { recorded }
     }
 }

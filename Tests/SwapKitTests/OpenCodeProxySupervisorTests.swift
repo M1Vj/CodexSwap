@@ -481,6 +481,95 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(stoppedPhase, .stopped)
     }
 
+    func testGroupInspectionErrorFailsClosedUnlessESRCH() async throws {
+        let stride = Int32(MemoryLayout<pid_t>.stride)
+        let pgid: pid_t = 42_424
+
+        // Estimate query error fails closed for non-ESRCH errors, and treats ESRCH as empty.
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
+            .init(bytes: -1, error: EPERM)
+        })
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
+            .init(bytes: -1, error: ENOMEM)
+        })
+        XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, _ in
+            .init(bytes: -1, error: ESRCH)
+        })
+
+        // Buffer listing error fails closed for non-ESRCH errors, and treats ESRCH as empty.
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride * 4) : .init(bytes: -1, error: EPERM)
+        })
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride * 4) : .init(bytes: -1, error: EIO)
+        })
+        XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride * 4) : .init(bytes: -1, error: ESRCH)
+        })
+
+        // Empty group and leader-only group return false; live non-leader returns true.
+        XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride * 4) : .init(bytes: 0)
+        })
+        XCTAssertFalse(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride) : .init(bytes: stride, pids: [pgid])
+        })
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            capacity == nil ? .init(bytes: stride * 2) : .init(bytes: stride * 2, pids: [pgid, pgid + 1])
+        })
+
+        // Saturated buffers across all retries fail closed instead of assuming an empty group.
+        XCTAssertTrue(ManagedChild.hasLiveNonLeaderGroupMembers(pgid: pgid) { _, capacity in
+            guard let capacity else { return .init(bytes: stride * 64) }
+            return .init(bytes: Int32(capacity) * stride, pids: Array(repeating: pgid, count: capacity))
+        })
+
+        // Live ManagedChild + reap() never reports clean shutdown when group inspection errors.
+        var actions: posix_spawn_file_actions_t?
+        XCTAssertEqual(posix_spawn_file_actions_init(&actions), 0)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        var attrs: posix_spawnattr_t?
+        XCTAssertEqual(posix_spawnattr_init(&attrs), 0)
+        defer { posix_spawnattr_destroy(&attrs) }
+        XCTAssertEqual(posix_spawnattr_setflags(&attrs, Int16(POSIX_SPAWN_SETPGROUP)), 0)
+        XCTAssertEqual(posix_spawnattr_setpgroup(&attrs, 0), 0)
+
+        var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/true"), nil]
+        defer { cArgs.forEach { if let p = $0 { free(p) } } }
+        var leaderPID: pid_t = 0
+        let spawnStatus = cArgs.withUnsafeMutableBufferPointer { buf in
+            posix_spawn(&leaderPID, "/usr/bin/true", &actions, &attrs, buf.baseAddress, nil)
+        }
+        XCTAssertEqual(spawnStatus, 0)
+        XCTAssertGreaterThan(leaderPID, 0)
+
+        let child = ManagedChild(pid: leaderPID) { _, _ in
+            .init(bytes: -1, error: EPERM)
+        }
+        defer { _ = child.finalizeReap() }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while child.isRunning && .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(child.isRunning)
+        XCTAssertTrue(child.groupHasLiveProcesses)
+
+        let reaped = await OpenCodeProxySupervisor.reap(
+            child,
+            grace: .milliseconds(30),
+            killGrace: .milliseconds(30)
+        )
+        XCTAssertFalse(reaped)
+
+        var peek = siginfo_t()
+        XCTAssertEqual(waitid(P_PID, id_t(leaderPID), &peek, WEXITED | WNOHANG | WNOWAIT), 0)
+        XCTAssertEqual(peek.si_pid, leaderPID)
+
+        XCTAssertTrue(child.finalizeReap())
+        XCTAssertFalse(child.groupHasLiveProcesses)
+    }
+
     private var stub: OpenCodeProxySupervisor.Launch {
         .init(executable: URL(fileURLWithPath: "/usr/bin/python3"), arguments: ["-c", """
         import http.server, json, os, pathlib, signal, sys, time

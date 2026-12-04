@@ -590,7 +590,7 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(fixture.runtime.startedGatewayEngines, [.gateway, .gateway])
     }
 
-    func testGivenLaunchdPrintDisabledOutputWhenCheckingIsDisabledThenParsesAndDefaultsSafely() async throws {
+    func testGivenLaunchdPrintDisabledOutputWhenCheckingIsDisabledThenParsesAndFailsClosed() async throws {
         let output = """
         disabled services = {
         \t"fixture.disabled" => disabled
@@ -613,15 +613,51 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertFalse(prefixMismatch)
         XCTAssertFalse(missing)
 
+        let emptyBlock = LaunchdCutoverController(uid: 502) { _ in .init(status: 0, stdout: "disabled services = {\n}\n") }
+        let emptyResult = try await emptyBlock.isDisabled("fixture.disabled")
+        XCTAssertFalse(emptyResult)
+
         let failingExit = LaunchdCutoverController(uid: 502) { _ in .init(status: 113, stdout: output) }
-        let exitFallback = try await failingExit.isDisabled("fixture.disabled")
-        XCTAssertFalse(exitFallback)
+        do {
+            _ = try await failingExit.isDisabled("fixture.disabled")
+            XCTFail("Non-zero print-disabled exit must fail closed")
+        } catch {
+            XCTAssertEqual(error as? CutoverError, .serviceUnavailable)
+        }
 
         let throwingController = LaunchdCutoverController(uid: 502) { _ -> LaunchdCutoverController.CommandOutput in
             throw CutoverError.serviceUnavailable
         }
-        let throwFallback = try await throwingController.isDisabled("fixture.disabled")
-        XCTAssertFalse(throwFallback)
+        do {
+            _ = try await throwingController.isDisabled("fixture.disabled")
+            XCTFail("Throwing print-disabled must fail closed")
+        } catch {
+            XCTAssertEqual(error as? CutoverError, .serviceUnavailable)
+        }
+
+        let spawnErrorController = LaunchdCutoverController(uid: 502) { _ -> LaunchdCutoverController.CommandOutput in
+            throw POSIXError(.ENOENT)
+        }
+        do {
+            _ = try await spawnErrorController.isDisabled("fixture.disabled")
+            XCTFail("Spawn error from print-disabled must fail closed")
+        } catch {
+            XCTAssertEqual(error as? CutoverError, .serviceUnavailable)
+        }
+
+        for malformed in [
+            "",
+            "disabled services = {\n\t\"fixture.disabled\" => disabled\n",
+            "disabled services = {\n\t\"fixture.disabled\" => unexpected\n}",
+        ] {
+            let unreadable = LaunchdCutoverController(uid: 502) { _ in .init(status: 0, stdout: malformed) }
+            do {
+                _ = try await unreadable.isDisabled("fixture.disabled")
+                XCTFail("Unreadable print-disabled output must fail closed: \(malformed)")
+            } catch {
+                XCTAssertEqual(error as? CutoverError, .serviceUnavailable)
+            }
+        }
     }
 
     func testGivenPreDisabledServiceAndDisableFailureWhenApplyingThenPreservesPreDisabledAndPersistsWriteAhead() async throws {
@@ -1033,6 +1069,197 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(applyResult.failureCode)
     }
 
+    func testGivenPhase2FinalizeSaveFailureWhenApplyingThenRollsBackOnlyPhase2AndPreservesPhase1() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let phase1Applied = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase1Applied.status, .applied)
+        let journalDir = fixture.journalURL.deletingLastPathComponent()
+        let phase1Journal = try XCTUnwrap(CutoverJournal.read(in: journalDir))
+
+        try writePhase2LocalConfig(for: fixture, existing: phase1Journal.configuration)
+        fixture.runtime.setLocalProxyPort(49_155)
+        fixture.runtime.clearEvents()
+
+        final class OneShotFinalizeWriteFault: @unchecked Sendable {
+            private let lock = NSLock()
+            private var triggered = false
+            var didTrigger: Bool { lock.withLock { triggered } }
+
+            func write(_ journal: CutoverJournal, to url: URL) throws {
+                let shouldFail = lock.withLock { () -> Bool in
+                    guard !triggered,
+                          journal.status == .applied,
+                          journal.phase2Baseline == nil,
+                          journal.completed == CutoverStep.allCases else {
+                        return false
+                    }
+                    triggered = true
+                    return true
+                }
+                if shouldFail { throw CutoverError.journalWrite }
+                try CutoverFiles.write(journal, to: url)
+            }
+        }
+
+        let fault = OneShotFinalizeWriteFault()
+        let phase2Failed = await fixture.makeOrchestrator(writeJournal: { try fault.write($0, to: $1) }).run(.apply)
+        XCTAssertTrue(fault.didTrigger)
+        XCTAssertEqual(phase2Failed.status, .rolledBack)
+        XCTAssertEqual(phase2Failed.failureStep, .finalize)
+        XCTAssertEqual(phase2Failed.failureCode, CutoverError.journalWrite.rawValue)
+        XCTAssertEqual(phase2Failed.steps, [.localProxy, .finalize])
+        XCTAssertEqual(phase2Failed.completedSteps, [])
+
+        // Phase-1 gateway routing, accounts, and retired external gateway remain untouched.
+        XCTAssertEqual(fixture.runtime.gatewaySettings.engine, .gateway)
+        XCTAssertEqual(fixture.runtime.importedNames.count, 2)
+        XCTAssertEqual(fixture.runtime.liveServices, ["fixture-monitor", "fixture-proxy"])
+        XCTAssertEqual(fixture.runtime.disabledServices, ["fixture-gateway"])
+        XCTAssertTrue(fixture.runtime.events.contains("local:stop"))
+        XCTAssertTrue(fixture.runtime.events.contains("enable:fixture-proxy"))
+        XCTAssertTrue(fixture.runtime.events.contains("bootstrap:fixture-proxy"))
+        XCTAssertTrue(fixture.runtime.events.contains("enable:fixture-monitor"))
+        XCTAssertTrue(fixture.runtime.events.contains("bootstrap:fixture-monitor"))
+        XCTAssertFalse(fixture.runtime.events.contains("engine:legacy"))
+        XCTAssertFalse(fixture.runtime.events.contains("settings:legacy"))
+        XCTAssertFalse(fixture.runtime.events.contains("gateway:stop"))
+        XCTAssertFalse(fixture.runtime.events.contains("enable:fixture-gateway"))
+        XCTAssertFalse(fixture.runtime.events.contains("bootstrap:fixture-gateway"))
+        XCTAssertTrue(fixture.makeOrchestrator().allowsGatewayStartup())
+
+        let persisted = try XCTUnwrap(CutoverJournal.read(in: journalDir))
+        XCTAssertEqual(persisted.status, .applied)
+        XCTAssertNil(persisted.localProxyPort)
+        XCTAssertNil(persisted.phase2Baseline)
+        XCTAssertEqual(persisted.completed, [.preflight, .gatewayAccounts, .retireExternalGateway, .engine, .finalize])
+        XCTAssertEqual(persisted.stoppedServices, ["fixture-gateway"])
+        XCTAssertEqual(persisted.disabledServices, ["fixture-gateway"])
+    }
+
+    func testGivenIsDisabledFailureWhenApplyingThenAbortsCleanlyWithoutMutatingLaunchd() async throws {
+        // Part 1: Phase-1 gatewayAccounts aborts before mutating launchd or re-enabling an operator-disabled service.
+        let phase1Fixture = try await fixture()
+        phase1Fixture.runtime.preDisable("fixture-gateway", unload: true)
+        phase1Fixture.runtime.setOnIsDisabled { _ in throw CutoverError.serviceUnavailable }
+        let phase1Failed = await phase1Fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase1Failed.status, .rolledBack)
+        XCTAssertEqual(phase1Failed.failureStep, .gatewayAccounts)
+        XCTAssertEqual(phase1Failed.failureCode, CutoverError.serviceUnavailable.rawValue)
+        XCTAssertFalse(phase1Fixture.runtime.events.contains {
+            $0.hasPrefix("disable:") || $0.hasPrefix("bootout:") || $0.hasPrefix("enable:") || $0.hasPrefix("bootstrap:")
+        })
+        XCTAssertEqual(phase1Fixture.runtime.disabledServices, ["fixture-gateway"])
+        let phase1Journal = try XCTUnwrap(CutoverJournal.read(in: phase1Fixture.journalURL.deletingLastPathComponent()))
+        XCTAssertTrue(phase1Journal.disabledServices.isEmpty)
+        XCTAssertTrue(phase1Journal.stoppedServices.isEmpty)
+
+        // Part 2: Multi-service Phase-2 localProxy aborts before mutating any local service when isDisabled fails.
+        let phase2Fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let applied = await phase2Fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(applied.status, .applied)
+        let appliedJournal = try XCTUnwrap(CutoverJournal.read(in: phase2Fixture.journalURL.deletingLastPathComponent()))
+        try writePhase2LocalConfig(for: phase2Fixture, existing: appliedJournal.configuration)
+        phase2Fixture.runtime.setLocalProxyPort(49_155)
+        phase2Fixture.runtime.preDisable("fixture-proxy", unload: true)
+        phase2Fixture.runtime.setOnIsDisabled { label in
+            if label == "fixture-proxy" { throw CutoverError.serviceUnavailable }
+        }
+        phase2Fixture.runtime.clearEvents()
+
+        let phase2Failed = await phase2Fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase2Failed.status, .rolledBack)
+        XCTAssertEqual(phase2Failed.failureStep, .localProxy)
+        XCTAssertEqual(phase2Failed.failureCode, CutoverError.serviceUnavailable.rawValue)
+        XCTAssertFalse(phase2Fixture.runtime.events.contains {
+            $0.hasPrefix("disable:") || $0.hasPrefix("bootout:") || $0.hasPrefix("enable:") || $0.hasPrefix("bootstrap:")
+        })
+        XCTAssertEqual(phase2Fixture.runtime.disabledServices, ["fixture-gateway", "fixture-proxy"])
+        XCTAssertEqual(phase2Fixture.runtime.gatewaySettings.engine, .gateway)
+    }
+
+    func testGivenLocalProxyAdoptionOnlyRollbackWhenPhase2AlreadySettledThenRefusesWithInvalidStateWithoutTouchingPhase1() async throws {
+        let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
+        let journalDir = fixture.journalURL.deletingLastPathComponent()
+
+        let phase1Applied = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase1Applied.status, .applied)
+        let phase1Journal = try XCTUnwrap(CutoverJournal.read(in: journalDir))
+
+        // Settled Phase-1-only state also refuses local-proxy-adoption-only rollback.
+        fixture.runtime.clearEvents()
+        let phase1Rejected = await fixture.makeOrchestrator().run(.rollback, expectingLocalProxyAdoptionOnly: true)
+        XCTAssertEqual(phase1Rejected.operation, .rollback)
+        XCTAssertEqual(phase1Rejected.status, .applied)
+        XCTAssertEqual(phase1Rejected.failureCode, CutoverError.invalidState.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(fixture.runtime.gatewaySettings.engine, .gateway)
+
+        // Complete Phase-2 adoption so Phase-1+Phase-2 is settled (.applied, phase2Baseline == nil).
+        try writePhase2LocalConfig(for: fixture, existing: phase1Journal.configuration)
+        fixture.runtime.setLocalProxyPort(49_155)
+        let phase2Applied = await fixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(phase2Applied.status, .applied)
+        fixture.runtime.clearEvents()
+
+        let settledRejected = await fixture.makeOrchestrator().run(.rollback, expectingLocalProxyAdoptionOnly: true)
+        XCTAssertEqual(settledRejected.operation, .rollback)
+        XCTAssertEqual(settledRejected.status, .applied)
+        XCTAssertEqual(settledRejected.steps, CutoverStep.allCases)
+        XCTAssertEqual(settledRejected.completedSteps, CutoverStep.allCases)
+        XCTAssertEqual(settledRejected.failureCode, CutoverError.invalidState.rawValue)
+        XCTAssertEqual(fixture.runtime.events, [])
+        XCTAssertEqual(fixture.runtime.gatewaySettings.engine, .gateway)
+        XCTAssertEqual(fixture.runtime.importedNames.count, 2)
+        XCTAssertEqual(fixture.runtime.disabledServices, ["fixture-gateway", "fixture-monitor", "fixture-proxy"])
+
+        let persisted = try XCTUnwrap(CutoverJournal.read(in: journalDir))
+        XCTAssertEqual(persisted.status, .applied)
+        XCTAssertNil(persisted.failureCode)
+        XCTAssertNil(persisted.phase2Baseline)
+        XCTAssertEqual(persisted.localProxyPort, 49_155)
+        XCTAssertEqual(persisted.completed, CutoverStep.allCases)
+
+        // Active Phase-2 adoption (phase2Baseline != nil) still rolls back Phase 2 cleanly when scoped.
+        let activeFixture = try await self.fixture(includeLocalServices: false, localProxyPort: nil)
+        let activePhase1 = await activeFixture.makeOrchestrator().run(.apply)
+        XCTAssertEqual(activePhase1.status, .applied)
+        let activeJournalDir = activeFixture.journalURL.deletingLastPathComponent()
+        let activePhase1Journal = try XCTUnwrap(CutoverJournal.read(in: activeJournalDir))
+        try writePhase2LocalConfig(for: activeFixture, existing: activePhase1Journal.configuration)
+        activeFixture.runtime.setLocalProxyPort(49_155)
+        let loaded = try XCTUnwrap(CutoverConfiguration.loadLocalProxyAdoption(activeFixture.configURL))
+        let merged = try CutoverOrchestrator.mergePhase2Configuration(
+            existing: activePhase1Journal.configuration,
+            loaded: loaded
+        )
+        var interruptedPhase2 = activePhase1Journal
+        interruptedPhase2.status = .applying
+        interruptedPhase2.configuration = merged
+        interruptedPhase2.localProxyPort = 49_155
+        interruptedPhase2.loadedServices = activePhase1Journal.loadedServices + ["fixture-monitor", "fixture-proxy"]
+        interruptedPhase2.completed = [.preflight, .gatewayAccounts, .retireExternalGateway, .engine]
+        interruptedPhase2.pending = .localProxy
+        interruptedPhase2.phase2Baseline = .init(
+            configuration: activePhase1Journal.configuration,
+            loadedServices: activePhase1Journal.loadedServices,
+            disabledServices: activePhase1Journal.disabledServices,
+            stoppedServices: activePhase1Journal.stoppedServices,
+            proxyPort: activePhase1Journal.proxyPort
+        )
+        try CutoverFiles.write(interruptedPhase2, to: activeFixture.journalURL)
+        activeFixture.runtime.clearEvents()
+
+        let scopedRollback = await activeFixture.makeOrchestrator().run(.rollback, expectingLocalProxyAdoptionOnly: true)
+        XCTAssertEqual(scopedRollback.status, .rolledBack)
+        XCTAssertNil(scopedRollback.failureCode)
+        XCTAssertEqual(scopedRollback.steps, [.localProxy, .finalize])
+        XCTAssertEqual(activeFixture.runtime.gatewaySettings.engine, .gateway)
+        let restoredPhase1 = try XCTUnwrap(CutoverJournal.read(in: activeJournalDir))
+        XCTAssertEqual(restoredPhase1.status, .applied)
+        XCTAssertNil(restoredPhase1.localProxyPort)
+        XCTAssertNil(restoredPhase1.phase2Baseline)
+    }
+
     private func writePhase2LocalConfig(for fixture: Fixture, existing: CutoverConfiguration) throws {
         let localRoles: [(String, CutoverConfiguration.Service.Role, Int?)] = [
             ("fixture-monitor", .localProxyMonitor, nil),
@@ -1156,10 +1383,14 @@ private struct Fixture: Sendable {
     let diagnosticsLog: DiagnosticsLog
     var journalURL: URL { CutoverJournal.url(in: CutoverFiles.directory(in: root)) }
 
-    func makeOrchestrator(diagnosticsLog: DiagnosticsLog? = nil) -> CutoverOrchestrator {
+    func makeOrchestrator(
+        diagnosticsLog: DiagnosticsLog? = nil,
+        writeJournal: (@Sendable (CutoverJournal, URL) throws -> Void)? = nil
+    ) -> CutoverOrchestrator {
         .init(supportDirectory: root, configurationURL: configURL, importer: importer,
               actions: runtime.actions, healthDeadline: .milliseconds(40),
-              diagnosticsLog: diagnosticsLog ?? self.diagnosticsLog)
+              diagnosticsLog: diagnosticsLog ?? self.diagnosticsLog,
+              writeJournal: writeJournal ?? { try CutoverFiles.write($0, to: $1) })
     }
 }
 
@@ -1177,6 +1408,7 @@ private final class StubRuntime: CutoverServiceControlling, @unchecked Sendable 
         var startedGatewayEngines: [CodexRoutingEngine] = []
         var startedGatewaySettings: [EmbeddedGatewaySettings] = []
         var verifiedCatalogPorts: [Int] = []
+        var onIsDisabled: (@Sendable (String) throws -> Void)?
         var onDisable: (@Sendable (String) throws -> Void)?
         var onEnable: (@Sendable (String) throws -> Void)?
         var onSetEngine: (@Sendable (CodexRoutingEngine) async throws -> Void)?
@@ -1223,6 +1455,7 @@ private final class StubRuntime: CutoverServiceControlling, @unchecked Sendable 
             if unload { state.services.remove(label) }
         }
     }
+    func setOnIsDisabled(_ handler: (@Sendable (String) throws -> Void)?) { lock.withLock { state.onIsDisabled = handler } }
     func setOnDisable(_ handler: (@Sendable (String) throws -> Void)?) { lock.withLock { state.onDisable = handler } }
     func setOnEnable(_ handler: (@Sendable (String) throws -> Void)?) { lock.withLock { state.onEnable = handler } }
     func setOnSetEngine(_ handler: (@Sendable (CodexRoutingEngine) async throws -> Void)?) { lock.withLock { state.onSetEngine = handler } }
@@ -1239,7 +1472,9 @@ private final class StubRuntime: CutoverServiceControlling, @unchecked Sendable 
     }
 
     func isDisabled(_ label: String) async throws -> Bool {
-        lock.withLock { state.disabled.contains(label) }
+        let hook = lock.withLock { state.onIsDisabled }
+        try hook?(label)
+        return lock.withLock { state.disabled.contains(label) }
     }
 
     func disable(_ label: String) async throws {

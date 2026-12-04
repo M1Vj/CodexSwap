@@ -542,7 +542,7 @@ public actor OpenCodeProxySupervisor {
         return max(0, Int(elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000))
     }
 
-    private static func reap(_ child: ManagedChild, grace: Duration) async -> Bool {
+    static func reap(_ child: ManagedChild, grace: Duration, killGrace: Duration = .seconds(1)) async -> Bool {
         if child.isRunning || child.groupHasLiveProcesses {
             child.signalGroup(SIGTERM)
         }
@@ -553,7 +553,7 @@ public actor OpenCodeProxySupervisor {
             }
             child.signalGroup(SIGKILL)
             child.signalLeader(SIGKILL)
-            guard await waitForGroupExit(child, timeout: .seconds(1)) else {
+            guard await waitForGroupExit(child, timeout: killGrace) else {
                 return false
             }
             return child.finalizeReap()
@@ -585,15 +585,52 @@ public actor OpenCodeProxySupervisor {
 }
 
 final class ManagedChild: @unchecked Sendable {
+    struct GroupPIDQueryResult: Sendable {
+        let bytes: Int32
+        let pids: [pid_t]
+        let error: Int32
+
+        init(bytes: Int32, pids: [pid_t] = [], error: Int32 = 0) {
+            self.bytes = bytes
+            self.pids = pids
+            self.error = error
+        }
+    }
+
+    typealias GroupPIDLister = @Sendable (pid_t, Int?) -> GroupPIDQueryResult
+
+    static let systemGroupPIDLister: GroupPIDLister = { pgid, capacity in
+        guard let capacity else {
+            errno = 0
+            let bytes = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), nil, 0)
+            return GroupPIDQueryResult(bytes: bytes, error: bytes < 0 ? errno : 0)
+        }
+        var pids = [pid_t](repeating: 0, count: capacity)
+        var capturedErrno: Int32 = 0
+        let bytes = pids.withUnsafeMutableBytes { buffer -> Int32 in
+            errno = 0
+            let result = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), buffer.baseAddress, Int32(buffer.count))
+            if result < 0 { capturedErrno = errno }
+            return result
+        }
+        return GroupPIDQueryResult(bytes: bytes, pids: pids, error: capturedErrno)
+    }
+
     let pid: pid_t
     private let lock = NSLock()
     private var leaderExited = false
     private var reaped = false
     private let stderrCapture: SanitizedStderrCapture?
+    private let listGroupPids: GroupPIDLister
 
-    init(pid: pid_t, stderrCapture: SanitizedStderrCapture? = nil) {
+    init(
+        pid: pid_t,
+        stderrCapture: SanitizedStderrCapture? = nil,
+        listGroupPids: @escaping GroupPIDLister = ManagedChild.systemGroupPIDLister
+    ) {
         self.pid = pid
         self.stderrCapture = stderrCapture
+        self.listGroupPids = listGroupPids
     }
 
     deinit {
@@ -610,7 +647,7 @@ final class ManagedChild: @unchecked Sendable {
         lock.withLock {
             if reaped { return false }
             if isRunningLocked() { return true }
-            return Self.hasLiveNonLeaderGroupMembers(pgid: pid)
+            return Self.hasLiveNonLeaderGroupMembers(pgid: pid, listPids: listGroupPids)
         }
     }
 
@@ -680,25 +717,33 @@ final class ManagedChild: @unchecked Sendable {
         }
     }
 
-    private static func hasLiveNonLeaderGroupMembers(pgid: pid_t) -> Bool {
+    static func hasLiveNonLeaderGroupMembers(
+        pgid: pid_t,
+        listPids: GroupPIDLister = systemGroupPIDLister
+    ) -> Bool {
         guard pgid > 0 else { return false }
         let stride = MemoryLayout<pid_t>.stride
-        let estimatedBytes = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), nil, 0)
-        var capacity = estimatedBytes > 0 ? min(max(Int(estimatedBytes) / stride + 32, 64), 65_536) : 64
+        let estimate = listPids(pgid, nil)
+        if estimate.bytes < 0 {
+            return estimate.error != ESRCH
+        }
+        var capacity = estimate.bytes > 0 ? min(max(Int(estimate.bytes) / stride + 32, 64), 65_536) : 64
         for _ in 0..<3 {
-            var pids = [pid_t](repeating: 0, count: capacity)
-            let actualBytes = pids.withUnsafeMutableBytes { buffer in
-                proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), buffer.baseAddress, Int32(buffer.count))
+            let result = listPids(pgid, capacity)
+            if result.bytes < 0 {
+                return result.error != ESRCH
             }
-            if actualBytes <= 0 { return false }
-            let count = min(Int(actualBytes) / stride, capacity)
-            if pids.prefix(count).contains(where: { $0 > 0 && $0 != pgid }) {
+            if result.bytes == 0 {
+                return false
+            }
+            let count = min(Int(result.bytes) / stride, result.pids.count, capacity)
+            if result.pids.prefix(count).contains(where: { $0 > 0 && $0 != pgid }) {
                 return true
             }
             if count < capacity { return false }
             capacity = min(capacity * 2, 65_536)
         }
-        return false
+        return true
     }
 }
 

@@ -55,7 +55,8 @@ public actor GatewaySupervisor {
     private var lifecycle: Task<Void, Never>?
     private var process: Process?
     private var managedInstance: (GatewayInstance, CLIProxyAPIClient)?
-    private var snapshotGeneration = 0
+    private var probeGeneration: UInt64 = 0
+    private var publishedProbeGeneration: UInt64 = 0
 
     static let unhealthyConfirmationDelay: Duration = .seconds(2)
 
@@ -116,6 +117,7 @@ public actor GatewaySupervisor {
 
     private func transition(_ settings: EmbeddedGatewaySettings?) -> Task<Void, Never> {
         managedInstance = nil
+        invalidateProbeGeneration()
         let previous = lifecycle
         previous?.cancel()
         let next = Task {
@@ -150,13 +152,29 @@ public actor GatewaySupervisor {
     func hasBundledExecutable() -> Bool { FileManager.default.isExecutableFile(atPath: binary.path) }
 
     public func refreshAccounts() async {
-        guard let (instance, client) = managedInstance else { return }
-        snapshotGeneration += 1
-        let generation = snapshotGeneration
+        guard let (instance, client) = managedInstance, process?.isRunning == true else { return }
+        let probeGen = nextProbeGeneration()
         let snapshot = await probe(client)
-        guard managedInstance?.0.secret == instance.secret, process?.isRunning == true,
-              snapshotGeneration == generation else { return }
+        guard managedInstance?.0.secret == instance.secret, process?.isRunning == true else { return }
+        publishProbeSnapshot(snapshot, generation: probeGen)
+    }
+
+    private func nextProbeGeneration() -> UInt64 {
+        probeGeneration += 1
+        return probeGeneration
+    }
+
+    private func invalidateProbeGeneration() {
+        probeGeneration += 1
+        publishedProbeGeneration = probeGeneration
+    }
+
+    @discardableResult
+    private func publishProbeSnapshot(_ snapshot: GatewaySnapshot, generation probeGen: UInt64) -> Bool {
+        guard probeGen >= publishedProbeGeneration else { return false }
+        publishedProbeGeneration = probeGen
         publish(GatewayRuntime(.running, connection: snapshot, lastError: connectionError(snapshot)))
+        return true
     }
 
     private func connectionError(_ snapshot: GatewaySnapshot) -> String? {
@@ -230,6 +248,7 @@ public actor GatewaySupervisor {
         var delay = initialBackoff
         var lastError: String?
         while !Task.isCancelled {
+            invalidateProbeGeneration()
             publish(GatewayRuntime(.starting, lastError: lastError))
             let started = ContinuousClock.now
             let attemptID = UUID()
@@ -246,6 +265,7 @@ public actor GatewaySupervisor {
                 let exit = await monitor(child, settings: settings, client: client, instance: instance,
                                          started: started, attemptID: attemptID)
                 managedInstance = nil
+                invalidateProbeGeneration()
                 await Self.terminate(child)
                 process = nil
                 try? FileManager.default.removeItem(at: GatewayInstance.file(in: dataDirectory))
@@ -268,6 +288,7 @@ public actor GatewaySupervisor {
                 }
             } catch {
                 managedInstance = nil
+                invalidateProbeGeneration()
                 process = nil
                 lastError = "The bundled gateway could not be started."
                 healthyEnd = started
@@ -344,13 +365,13 @@ public actor GatewaySupervisor {
         } ?? .milliseconds(150)
         while child.isRunning && !Task.isCancelled {
             if .now >= nextProbe {
-                let generation = snapshotGeneration
+                let probeGen = nextProbeGeneration()
                 let snapshot = await probe(client)
                 guard child.isRunning, !Task.isCancelled else { break }
-                var justIdentified = false
-                if snapshot.status == .reachable {
-                    consecutiveUnreachable = 0
-                    if !identified {
+                let statusForDelay: GatewayStatus
+                if !identified {
+                    if snapshot.status == .reachable {
+                        consecutiveUnreachable = 0
                         do {
                             try Self.writePrivate(try JSONEncoder().encode(instance), to: GatewayInstance.file(in: dataDirectory))
                         } catch {
@@ -358,22 +379,27 @@ public actor GatewaySupervisor {
                                             lastHealthyAt: lastHealthyAt)
                         }
                         identified = true
-                        justIdentified = true
                         managedInstance = (instance, client)
                         diagnosticsLog.record(component: .proxy, operation: .lifecycle, outcome: .succeeded,
                                               level: .info, correlationID: attemptID,
                                               durationMilliseconds: Self.durationMilliseconds(since: started))
+                        lastHealthyAt = .now
+                        publishProbeSnapshot(snapshot, generation: probeGen)
                     }
-                    lastHealthyAt = .now
-                } else if identified {
-                    if snapshot.status == .unreachable {
+                    statusForDelay = snapshot.status
+                } else if probeGen >= publishedProbeGeneration {
+                    if snapshot.status == .reachable {
+                        consecutiveUnreachable = 0
+                        lastHealthyAt = .now
+                    } else if snapshot.status == .unreachable {
                         consecutiveUnreachable += 1
                     } else {
                         consecutiveUnreachable = 0
                     }
-                }
-                if identified && (justIdentified || snapshotGeneration == generation) {
-                    publish(GatewayRuntime(.running, connection: snapshot, lastError: connectionError(snapshot)))
+                    publishProbeSnapshot(snapshot, generation: probeGen)
+                    statusForDelay = snapshot.status
+                } else {
+                    statusForDelay = runtime.connection.status
                 }
                 if identified && consecutiveUnreachable >= unhealthyProbeThreshold {
                     return .unhealthy(
@@ -384,7 +410,7 @@ public actor GatewaySupervisor {
                 }
                 let delay = Self.nextProbeDelay(
                     identified: identified,
-                    status: snapshot.status,
+                    status: statusForDelay,
                     tick: tick,
                     probeDelayOverride: probeDelayOverride,
                     schedule: &schedule

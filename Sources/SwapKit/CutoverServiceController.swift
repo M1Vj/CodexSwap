@@ -50,11 +50,13 @@ struct LaunchdCutoverController: CutoverServiceControlling {
             result = try await runCommand(["print-disabled", domain])
         } catch is CancellationError {
             throw CancellationError()
+        } catch let error as CutoverError {
+            throw error
         } catch {
-            return false
+            throw CutoverError.serviceUnavailable
         }
-        guard result.status == 0 else { return false }
-        return Self.parseDisabled(label, from: result.stdout)
+        guard result.status == 0 else { throw CutoverError.serviceUnavailable }
+        return try Self.parseDisabled(label, from: result.stdout)
     }
 
     func disable(_ label: String) async throws {
@@ -73,13 +75,41 @@ struct LaunchdCutoverController: CutoverServiceControlling {
         guard try await runCommand(["bootstrap", domain, plistPath]).status == 0 else { throw CutoverError.serviceUnavailable }
     }
 
-    static func parseDisabled(_ label: String, from output: String) -> Bool {
-        let disabledEntry = "\"\(label)\" => disabled"
-        let legacyTrueEntry = "\"\(label)\" => true"
-        return output.split(whereSeparator: \.isNewline).contains { line in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            return trimmed == disabledEntry || trimmed == legacyTrueEntry
+    static func parseDisabled(_ label: String, from output: String) throws -> Bool {
+        let entryPrefix = "\"\(label)\" => "
+        var inDisabledBlock = false
+        var sawClosedBlock = false
+        var isDisabled = false
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+            if !inDisabledBlock {
+                if trimmed == "disabled services = {}" {
+                    sawClosedBlock = true
+                    break
+                }
+                if trimmed == "disabled services = {" {
+                    inDisabledBlock = true
+                }
+                continue
+            }
+            if trimmed == "}" {
+                sawClosedBlock = true
+                break
+            }
+            if trimmed.hasPrefix(entryPrefix) {
+                switch trimmed.dropFirst(entryPrefix.count) {
+                case "disabled", "true":
+                    isDisabled = true
+                case "enabled", "false":
+                    isDisabled = false
+                default:
+                    throw CutoverError.serviceUnavailable
+                }
+            }
         }
+        guard sawClosedBlock else { throw CutoverError.serviceUnavailable }
+        return isDisabled
     }
 
     static func launch(_ arguments: [String]) async throws -> Int32 {
@@ -126,11 +156,14 @@ struct LaunchdCutoverController: CutoverServiceControlling {
         defer { try? stdoutPipe?.fileHandleForReading.close() }
 
         var outputData = Data()
+        var outputUnreadable = false
         let maxOutputBytes = 1_048_576
         let readFD = stdoutPipe?.fileHandleForReading.fileDescriptor ?? -1
         let deadline = ContinuousClock.now + .seconds(8)
         while child.isRunning {
-            if captureOutput { drainPipe(fd: readFD, into: &outputData, maxBytes: maxOutputBytes) }
+            if captureOutput, !drainPipe(fd: readFD, into: &outputData, maxBytes: maxOutputBytes) {
+                outputUnreadable = true
+            }
             guard !Task.isCancelled, .now < deadline else {
                 child.terminate()
                 let grace = ContinuousClock.now + .milliseconds(300)
@@ -142,26 +175,44 @@ struct LaunchdCutoverController: CutoverServiceControlling {
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        if captureOutput { drainPipe(fd: readFD, into: &outputData, maxBytes: maxOutputBytes) }
+        if captureOutput, !drainPipe(fd: readFD, into: &outputData, maxBytes: maxOutputBytes) {
+            outputUnreadable = true
+        }
         guard child.terminationReason == .exit else { throw CutoverError.serviceUnavailable }
-        return CommandOutput(status: child.terminationStatus, stdout: String(decoding: outputData, as: UTF8.self))
+        let stdout: String
+        if captureOutput {
+            guard !outputUnreadable, let decoded = String(data: outputData, encoding: .utf8) else {
+                throw CutoverError.serviceUnavailable
+            }
+            stdout = decoded
+        } else {
+            stdout = ""
+        }
+        return CommandOutput(status: child.terminationStatus, stdout: stdout)
     }
 
-    private static func drainPipe(fd: Int32, into output: inout Data, maxBytes: Int) {
-        guard fd >= 0 else { return }
+    private static func drainPipe(fd: Int32, into output: inout Data, maxBytes: Int) -> Bool {
+        guard fd >= 0 else { return false }
         var chunk = [UInt8](repeating: 0, count: 4_096)
+        var ok = true
         while true {
             let count = chunk.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
             if count > 0 {
                 let remaining = maxBytes - output.count
-                if remaining > 0 {
-                    output.append(contentsOf: chunk.prefix(min(count, remaining)))
+                if count <= remaining {
+                    output.append(contentsOf: chunk.prefix(count))
+                } else {
+                    if remaining > 0 {
+                        output.append(contentsOf: chunk.prefix(remaining))
+                    }
+                    ok = false
                 }
             } else if count == 0 {
-                return
+                return ok
             } else {
                 if errno == EINTR { continue }
-                return
+                if errno == EAGAIN || errno == EWOULDBLOCK { return ok }
+                return false
             }
         }
     }

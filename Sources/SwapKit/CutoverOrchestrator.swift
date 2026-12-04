@@ -221,20 +221,26 @@ public actor CutoverOrchestrator {
     private let actions: Actions
     private let deadline: Duration
     private let diagnosticsLog: DiagnosticsLog
+    private let writeJournal: @Sendable (CutoverJournal, URL) throws -> Void
     private var shuttingDownForTermination = false
 
     init(supportDirectory: URL, configurationURL: URL? = nil, importer: GatewayAccountImporter,
          actions: Actions, healthDeadline: Duration = .seconds(20),
-         diagnosticsLog: DiagnosticsLog = .shared) {
+         diagnosticsLog: DiagnosticsLog = .shared,
+         writeJournal: @escaping @Sendable (CutoverJournal, URL) throws -> Void = { try CutoverFiles.write($0, to: $1) }) {
         directory = CutoverFiles.directory(in: supportDirectory)
         self.configurationURL = configurationURL ?? supportDirectory.appendingPathComponent("cutover.local.json")
         self.importer = importer
         self.actions = actions
         self.deadline = healthDeadline
         self.diagnosticsLog = diagnosticsLog
+        self.writeJournal = writeJournal
     }
 
-    public func run(_ operation: CutoverOperation) async -> CutoverPlan {
+    public func run(
+        _ operation: CutoverOperation,
+        expectingLocalProxyAdoptionOnly: Bool = false
+    ) async -> CutoverPlan {
         let startedAt = ContinuousClock.now
         let runCorrelationID = UUID()
         do {
@@ -266,6 +272,15 @@ public actor CutoverOrchestrator {
                 guard var journal = existing else { throw CutoverError.invalidState }
                 if let baseline = journal.phase2Baseline {
                     return await rollbackPhase2(&journal, baseline: baseline, operation: operation, startedAt: startedAt)
+                }
+                if expectingLocalProxyAdoptionOnly {
+                    logLifecycle(outcome: .failed, level: .warning,
+                                 code: CutoverError.invalidState.diagnosticCode,
+                                 correlationID: journal.id,
+                                 durationMilliseconds: Self.elapsedMilliseconds(since: startedAt))
+                    var rejected = journal
+                    rejected.failureCode = CutoverError.invalidState.rawValue
+                    return report(rejected, for: operation)
                 }
                 if journal.status != .rolledBack { await rollback(&journal) }
                 return report(journal, for: operation)
@@ -318,13 +333,15 @@ public actor CutoverOrchestrator {
                     journal.pending = step
                     try save(journal)
                     try await apply(step, journal: &journal)
-                    journal.completed.append(step)
-                    journal.pending = nil
+                    var finalized = journal
+                    finalized.completed.append(step)
+                    finalized.pending = nil
                     if step == .finalize {
-                        journal.status = .applied
-                        journal.phase2Baseline = nil
+                        finalized.status = .applied
+                        finalized.phase2Baseline = nil
                     }
-                    try save(journal)
+                    try save(finalized)
+                    journal = finalized
                 } catch {
                     let cutoverError = CutoverError.classify(error)
                     journal.failureStep = step
@@ -390,7 +407,7 @@ public actor CutoverOrchestrator {
     private func read() throws -> CutoverJournal? { try CutoverJournal.read(in: directory) }
 
     private func save(_ journal: CutoverJournal) throws {
-        do { try CutoverFiles.write(journal, to: CutoverJournal.url(in: directory)) }
+        do { try writeJournal(journal, CutoverJournal.url(in: directory)) }
         catch { throw CutoverError.journalWrite }
     }
 
@@ -661,21 +678,23 @@ public actor CutoverOrchestrator {
                 journal.pending = nil
                 try save(journal)
             }
-            journal.configuration = baseline.configuration
+            var restored = journal
+            restored.configuration = baseline.configuration
             if let baselineProxyPort = baseline.proxyPort {
-                journal.proxyPort = baselineProxyPort
+                restored.proxyPort = baselineProxyPort
             }
-            journal.localProxyPort = nil
-            journal.loadedServices = baseline.loadedServices
-            journal.disabledServices = baseline.disabledServices
-            journal.stoppedServices = baseline.stoppedServices
-            journal.completed = [.preflight, .gatewayAccounts, .retireExternalGateway, .engine, .finalize]
-            journal.pending = nil
-            journal.failureStep = nil
-            journal.failureCode = nil
-            journal.phase2Baseline = nil
-            journal.status = .applied
-            try save(journal)
+            restored.localProxyPort = nil
+            restored.loadedServices = baseline.loadedServices
+            restored.disabledServices = baseline.disabledServices
+            restored.stoppedServices = baseline.stoppedServices
+            restored.completed = [.preflight, .gatewayAccounts, .retireExternalGateway, .engine, .finalize]
+            restored.pending = nil
+            restored.failureStep = nil
+            restored.failureCode = nil
+            restored.phase2Baseline = nil
+            restored.status = .applied
+            try save(restored)
+            journal = restored
             logLifecycle(outcome: .changed, level: .warning, correlationID: correlationID,
                          durationMilliseconds: Self.elapsedMilliseconds(since: startedAt))
             return .init(schemaVersion: 1, operation: operation, status: .rolledBack,
@@ -770,12 +789,17 @@ public actor CutoverOrchestrator {
 
     private func stopServices(_ services: [CutoverConfiguration.Service], journal: inout CutoverJournal,
                               verifyPort: Bool = true) async throws {
+        var states: [(service: CutoverConfiguration.Service, loaded: Bool, alreadyDisabled: Bool)] = []
+        states.reserveCapacity(services.count)
         for service in services {
             let loaded = try await actions.serviceController.isLoaded(service.label)
             if loaded {
                 guard journal.loadedServices.contains(service.label) else { throw CutoverError.serviceUnavailable }
             }
             let alreadyDisabled = try await actions.serviceController.isDisabled(service.label)
+            states.append((service, loaded, alreadyDisabled))
+        }
+        for (service, loaded, alreadyDisabled) in states {
             if !alreadyDisabled {
                 if !journal.disabledServices.contains(service.label) {
                     journal.disabledServices.append(service.label)
