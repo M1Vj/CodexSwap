@@ -15,7 +15,14 @@ extension CutoverOrchestrator {
                 guard CutoverPorts.isFree(port) else { throw CutoverError.portUnavailable }
             },
             gatewayCredentials: { Set(try await gateway.cutoverSnapshot().accounts.compactMap(\.credentialName)) },
-            setEngine: { try await engine.restartCutoverListener(engine: $0) },
+            setEngine: {
+                do {
+                    try await engine.restartCutoverListener(engine: $0)
+                } catch {
+                    let classified = CutoverError.classify(error)
+                    throw classified == .unavailable ? CutoverError.routingUnavailable : classified
+                }
+            },
             catalogHealthy: { port, engine in
                 if engine == .legacy { return CutoverPorts.isListening(port) }
                 return await CutoverRuntime.catalogHealthy(port)
@@ -27,6 +34,7 @@ extension CutoverOrchestrator {
             },
             startLocalProxy: { try await local.start(port: $0, state: $1) },
             stopLocalProxy: { try await local.stop() },
+            shutdownLocalProxyForTermination: { await local.shutdownForTermination() },
             localProxyReady: { await local.ready() },
             serviceController: LaunchdCutoverController(),
             portIsFree: CutoverPorts.isFree,
@@ -46,7 +54,12 @@ private enum CutoverRuntime {
         await gateway.stop()
         guard CutoverPorts.isFree(settings.port) else { throw CutoverError.portUnavailable }
         let data = try await CodexModelCatalogService().loadGatewayCatalog()
-        try await gateway.writeModelCatalog(data)
+        do {
+            try await gateway.writeModelCatalog(data)
+        } catch {
+            let classified = CutoverError.classify(error)
+            throw classified == .unavailable ? CutoverError.gatewayUnhealthy : classified
+        }
         await gateway.configure(settings)
         let deadline = ContinuousClock.now + .seconds(18)
         repeat {
@@ -84,10 +97,11 @@ private final class CutoverCatalogDelegate: NSObject, URLSessionTaskDelegate, Se
     }
 }
 
-private actor CutoverLocalProxy {
+actor CutoverLocalProxy {
     nonisolated let port: Int?
     private let launch: OpenCodeProxySupervisor.Launch?
     private var supervisor: OpenCodeProxySupervisor?
+    private var shuttingDown = false
 
     init(launch: OpenCodeProxySupervisor.Launch?) {
         self.launch = launch
@@ -95,22 +109,39 @@ private actor CutoverLocalProxy {
     }
 
     func start(port: Int, state: URL?) async throws {
-        guard let launch else { throw CutoverError.localProxyUnhealthy }
+        guard !shuttingDown else { throw CutoverError.unavailable }
+        guard let launch else { throw CutoverError.localProxyUnavailable }
         try await stop()
+        guard !shuttingDown else { throw CutoverError.unavailable }
         let dataDirectory = (state ?? OpenCodeProxySupervisor.defaultDataDirectory).standardizedFileURL
         let next = OpenCodeProxySupervisor(dataDirectory: dataDirectory, launch: launch,
                                            requiredDataDirectory: OpenCodeProxySupervisor.defaultDataDirectory.standardizedFileURL)
-        try await next.start(.init(bundledOpenCodeProxyEnabled: true, port: port), cutover: .init(
-            liveInstanceStopped: true, dataDirectory: dataDirectory, port: port, usesExistingStateDirectory: state != nil
-        ))
         supervisor = next
+        do {
+            try await next.start(.init(bundledOpenCodeProxyEnabled: true, port: port), cutover: .init(
+                liveInstanceStopped: true, dataDirectory: dataDirectory, port: port, usesExistingStateDirectory: state != nil
+            ))
+        } catch {
+            if supervisor === next { supervisor = nil }
+            throw error
+        }
+        if shuttingDown {
+            await next.stop()
+            if supervisor === next { supervisor = nil }
+            throw CutoverError.unavailable
+        }
     }
 
     func stop() async throws {
-        guard let supervisor else { return }
-        await supervisor.stop()
-        guard await supervisor.phase == .stopped else { throw CutoverError.localProxyUnhealthy }
-        self.supervisor = nil
+        guard let current = supervisor else { return }
+        await current.stop()
+        guard await current.phase == .stopped else { throw CutoverError.localProxyUnhealthy }
+        if supervisor === current { supervisor = nil }
+    }
+
+    func shutdownForTermination() async {
+        shuttingDown = true
+        try? await stop()
     }
 
     func ready() async -> Bool { await supervisor?.phase == .ready }

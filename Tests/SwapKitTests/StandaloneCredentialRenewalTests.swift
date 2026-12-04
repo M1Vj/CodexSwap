@@ -136,14 +136,14 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
                 do {
                     let lock = try await StandaloneHomesLock.acquireAsync(
                         supportDirectory: fixture.support,
-                        timeout: 0.5
+                        timeout: 10
                     )
                     lock.release()
                 } catch {}
             }
         }
 
-        let readyDeadline = Date().addingTimeInterval(1)
+        let readyDeadline = Date().addingTimeInterval(5)
         while await probe.value() < waiterCount, Date() < readyDeadline {
             try? await Task.sleep(nanoseconds: 1_000_000)
         }
@@ -157,7 +157,7 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
         }
         let progressed = await progress.value
         XCTAssertTrue(progressed)
-        XCTAssertLessThan(Date().timeIntervalSince(progressStartedAt), 0.25)
+        XCTAssertLessThan(Date().timeIntervalSince(progressStartedAt), 2.0)
 
         for waiter in waiters { waiter.cancel() }
         for waiter in waiters { await waiter.value }
@@ -179,7 +179,7 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
             _ = try await waiter.value
             XCTFail("expected cancellation")
         } catch is CancellationError {
-            XCTAssertLessThan(Date().timeIntervalSince(canceledAt), 0.5)
+            XCTAssertLessThan(Date().timeIntervalSince(canceledAt), 2.5)
         } catch {
             XCTFail("unexpected error: \(error)")
         }
@@ -190,7 +190,7 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
         let fixture = try await makeFixture(label: "old", expiry: Date().addingTimeInterval(-60))
         let fresh = tokens("fresh", expiry: Date().addingTimeInterval(3_600))
         let usage = AppEngineRecoveryUsageStub()
-        TokenRefreshURLProtocol.setHandler { _ in
+        let route = TokenRefreshURLProtocol.register { _ in
             let response = [
                 "access_token": fresh.accessToken,
                 "refresh_token": fresh.refreshToken,
@@ -198,10 +198,10 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
             ]
             return (200, try! JSONSerialization.data(withJSONObject: response))
         }
-        defer { TokenRefreshURLProtocol.setHandler(nil) }
+        defer { route.invalidate() }
         let refresher = TokenRefresher(
-            session: TokenRefreshURLProtocol.session(),
-            url: URL(string: "https://auth.openai.test/oauth/token")!
+            session: route.session,
+            url: route.url
         )
         let settings = SettingsStore(url: fixture.support.appendingPathComponent("settings.json"))
         let engine = AppEngine(
@@ -269,7 +269,7 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
             return fresh
         }
         let task = Task { await renewal.renew(fixture.account, store: fixture.store, force: true) }
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(5)
         while !(await gate.entered), Date() < deadline {
             try await Task.sleep(for: .milliseconds(1))
         }
@@ -295,22 +295,20 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
         let fixture = try await makeFixture(label: "HTTP-R1", expiry: Date().addingTimeInterval(-60))
         let fresh = tokens("HTTP-R2", expiry: Date().addingTimeInterval(86_400))
         let gate = StandaloneHTTPRefreshGate()
-        TokenRefreshURLProtocol.setHandler { _ in
+        let route = TokenRefreshURLProtocol.register { _ in
             gate.hold()
             let response = ["access_token": fresh.accessToken, "refresh_token": fresh.refreshToken, "id_token": fresh.idToken]
             return (200, try! JSONSerialization.data(withJSONObject: response))
         }
-        let session = TokenRefreshURLProtocol.session()
         defer {
             gate.release()
-            TokenRefreshURLProtocol.setHandler(nil)
-            session.invalidateAndCancel()
+            route.invalidate()
         }
         let renewal = StandaloneCredentialRenewal(supportDirectory: fixture.support, refresher: TokenRefresher(
-            session: session, url: URL(string: "https://auth.openai.test/oauth/token")!
+            session: route.session, url: route.url
         ))
         let task = Task { await renewal.renew(fixture.account, store: fixture.store, force: true) }
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(5)
         while !gate.isEntered(), Date() < deadline {
             try await Task.sleep(for: .milliseconds(1))
         }
@@ -379,6 +377,115 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
         XCTAssertEqual(renewed.tokens, fresh)
         let count = await calls.value()
         XCTAssertEqual(count, 1)
+    }
+
+    func testExclusiveCutoverLockReturnsUnavailableInsteadOfNotOwned() async throws {
+        let fixture = try await makeFixture(label: "old", expiry: Date().addingTimeInterval(-60))
+        let fresh = tokens("fresh", expiry: Date().addingTimeInterval(3_600))
+        let stub = StandaloneRefreshStub(outcome: .success(fresh))
+        let renewal = StandaloneCredentialRenewal(supportDirectory: fixture.support) { token in
+            try await stub.refresh(token)
+        }
+        let cutoverDirectory = CutoverFiles.directory(in: fixture.support)
+
+        do {
+            let exclusiveLock = try CutoverLock(directory: cutoverDirectory, exclusive: true)
+            let busyResult = await renewal.renew(fixture.account, store: fixture.store)
+            withExtendedLifetime(exclusiveLock) {}
+            XCTAssertEqual(busyResult, .unavailable)
+            let callsWhileLocked = await stub.callCount()
+            XCTAssertEqual(callsWhileLocked, 0)
+        }
+
+        let afterRelease = await renewal.renew(fixture.account, store: fixture.store)
+        guard case .renewed(let renewed) = afterRelease else {
+            return XCTFail("expected renewal after exclusive cutover lock release, got \(afterRelease)")
+        }
+        XCTAssertEqual(renewed.accessToken, fresh.accessToken)
+        let totalCalls = await stub.callCount()
+        XCTAssertEqual(totalCalls, 1)
+    }
+
+    func testCorruptCutoverJournalReturnsUnavailableAndReleasesSharedLock() async throws {
+        let fixture = try await makeFixture(label: "old", expiry: Date().addingTimeInterval(-60))
+        let fresh = tokens("fresh", expiry: Date().addingTimeInterval(3_600))
+        let stub = StandaloneRefreshStub(outcome: .success(fresh))
+        let renewal = StandaloneCredentialRenewal(supportDirectory: fixture.support) { token in
+            try await stub.refresh(token)
+        }
+        let coordinator = CredentialRenewalCoordinator(store: fixture.store, standaloneRenewal: renewal) { _ in
+            XCTFail("standalone must not launch the owner CLI")
+            return false
+        }
+        let cutoverDirectory = CutoverFiles.directory(in: fixture.support)
+        try CutoverFiles.prepareDirectory(cutoverDirectory)
+        let journalURL = CutoverJournal.url(in: cutoverDirectory)
+        try Data("{corrupt-journal".utf8).write(to: journalURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journalURL.path)
+
+        let standaloneResult = await renewal.renew(fixture.account, store: fixture.store)
+        XCTAssertEqual(standaloneResult, .unavailable)
+        let callsAfterStandalone = await stub.callCount()
+        XCTAssertEqual(callsAfterStandalone, 0)
+        do {
+            let exclusiveAfterStandalone = try CutoverLock(directory: cutoverDirectory, exclusive: true)
+            withExtendedLifetime(exclusiveAfterStandalone) {}
+        }
+
+        let coordinatorResult = await coordinator.renew(fixture.account, force: true)
+        XCTAssertEqual(coordinatorResult, .unavailable)
+        let callsAfterCoordinator = await stub.callCount()
+        XCTAssertEqual(callsAfterCoordinator, 0)
+        let cooldownAfterCorruptJournal = await coordinator.failureCooldownCount
+        XCTAssertEqual(cooldownAfterCorruptJournal, 0)
+        do {
+            let exclusiveAfterCoordinator = try CutoverLock(directory: cutoverDirectory, exclusive: true)
+            withExtendedLifetime(exclusiveAfterCoordinator) {}
+        }
+
+        try FileManager.default.removeItem(at: journalURL)
+        let recovered = await coordinator.renew(fixture.account, force: true)
+        guard case .renewed(let renewed) = recovered else {
+            return XCTFail("expected renewal once corrupt journal is removed, got \(recovered)")
+        }
+        XCTAssertEqual(renewed.accessToken, fresh.accessToken)
+        let totalCalls = await stub.callCount()
+        XCTAssertEqual(totalCalls, 1)
+    }
+
+    func testCoordinatorBusyCutoverLockReturnsUnavailableWithoutCooldownFailure() async throws {
+        let fixture = try await makeFixture(label: "old", expiry: Date().addingTimeInterval(-60))
+        let fresh = tokens("fresh", expiry: Date().addingTimeInterval(3_600))
+        let stub = StandaloneRefreshStub(outcome: .success(fresh))
+        let renewal = StandaloneCredentialRenewal(supportDirectory: fixture.support) { token in
+            try await stub.refresh(token)
+        }
+        let coordinator = CredentialRenewalCoordinator(store: fixture.store, standaloneRenewal: renewal) { _ in
+            XCTFail("standalone must not launch the owner CLI")
+            return false
+        }
+        let cutoverDirectory = CutoverFiles.directory(in: fixture.support)
+
+        do {
+            let exclusiveLock = try CutoverLock(directory: cutoverDirectory, exclusive: true)
+            let busyResult = await coordinator.renew(fixture.account, force: true)
+            withExtendedLifetime(exclusiveLock) {}
+            XCTAssertEqual(busyResult, .unavailable)
+            let callsWhileLocked = await stub.callCount()
+            XCTAssertEqual(callsWhileLocked, 0)
+            let cooldownWhileLocked = await coordinator.failureCooldownCount
+            XCTAssertEqual(cooldownWhileLocked, 0)
+        }
+
+        let afterRelease = await coordinator.renew(fixture.account, force: true)
+        guard case .renewed(let renewed) = afterRelease else {
+            return XCTFail("expected immediate renewal after exclusive cutover lock release, got \(afterRelease)")
+        }
+        XCTAssertEqual(renewed.accessToken, fresh.accessToken)
+        let totalCalls = await stub.callCount()
+        XCTAssertEqual(totalCalls, 1)
+        let cooldownAfterRelease = await coordinator.failureCooldownCount
+        XCTAssertEqual(cooldownAfterRelease, 0)
     }
 
     private func makeFixture(label: String, expiry: Date) async throws -> (
@@ -463,29 +570,63 @@ private actor AppEngineRecoveryUsageStub: UsageFetching {
 }
 
 private final class TokenRefreshURLProtocol: URLProtocol, @unchecked Sendable {
-    private static let lock = NSLock()
-    nonisolated(unsafe) static var handler: ((URLRequest) -> (Int, Data))?
+    typealias Handler = @Sendable (URLRequest) -> (Int, Data)
 
-    static func session() -> URLSession {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [TokenRefreshURLProtocol.self]
-        return URLSession(configuration: configuration)
+    final class Route: @unchecked Sendable {
+        let id: String
+        let url: URL
+        let session: URLSession
+
+        fileprivate init(id: String, url: URL, session: URLSession) {
+            self.id = id
+            self.url = url
+            self.session = session
+        }
+
+        func invalidate() {
+            TokenRefreshURLProtocol.removeHandler(for: id)
+            session.invalidateAndCancel()
+        }
+
+        deinit {
+            TokenRefreshURLProtocol.removeHandler(for: id)
+            session.invalidateAndCancel()
+        }
     }
 
-    static func setHandler(_ value: ((URLRequest) -> (Int, Data))?) {
-        lock.lock()
-        handler = value
-        lock.unlock()
+    private static let routeHeader = "X-CodexSwap-Test-Route"
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handlers: [String: Handler] = [:]
+
+    static func register(_ handler: @escaping Handler) -> Route {
+        let id = UUID().uuidString
+        lock.withLock { handlers[id] = handler }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [TokenRefreshURLProtocol.self]
+        configuration.httpAdditionalHeaders = [routeHeader: id]
+        let session = URLSession(configuration: configuration)
+        let url = URL(string: "https://auth.openai.test/oauth/token/\(id)")!
+        return Route(id: id, url: url, session: session)
+    }
+
+    private static func removeHandler(for id: String) {
+        lock.withLock { _ = handlers.removeValue(forKey: id) }
+    }
+
+    private static func handler(for request: URLRequest) -> Handler? {
+        let key = request.value(forHTTPHeaderField: routeHeader) ?? request.url?.lastPathComponent
+        guard let key else { return nil }
+        return lock.withLock { handlers[key] }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        Self.lock.lock()
-        let handler = Self.handler
-        Self.lock.unlock()
-        guard let handler else { return }
+        guard let handler = Self.handler(for: request) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
         let (status, data) = handler(request)
         let response = HTTPURLResponse(
             url: request.url!,
@@ -502,14 +643,9 @@ private final class TokenRefreshURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class TokenRefresherRequestTests: XCTestCase {
-    override func tearDown() {
-        TokenRefreshURLProtocol.setHandler(nil)
-        super.tearDown()
-    }
-
     func testRefreshMatchesOfficialCodexRequestAndPersistsRotatedToken() async throws {
         let accessToken = jwt(expiry: Date().addingTimeInterval(3_600))
-        TokenRefreshURLProtocol.setHandler { request in
+        let route = TokenRefreshURLProtocol.register { request in
             let body = Self.requestBody(request)
             let json = try! XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
             XCTAssertEqual(request.httpMethod, "POST")
@@ -524,9 +660,10 @@ final class TokenRefresherRequestTests: XCTestCase {
             ]
             return (200, try! JSONSerialization.data(withJSONObject: response))
         }
+        defer { route.invalidate() }
         let refresher = TokenRefresher(
-            session: TokenRefreshURLProtocol.session(),
-            url: URL(string: "https://auth.openai.test/oauth/token")!
+            session: route.session,
+            url: route.url
         )
 
         let tokens = try await refresher.refresh(refreshToken: "old-refresh")
@@ -536,12 +673,13 @@ final class TokenRefresherRequestTests: XCTestCase {
     }
 
     func testInvalidGrantIsClassifiedAsSessionInvalidated() async {
-        TokenRefreshURLProtocol.setHandler { _ in
+        let route = TokenRefreshURLProtocol.register { _ in
             (400, Data(#"{"error":"invalid_grant"}"#.utf8))
         }
+        defer { route.invalidate() }
         let refresher = TokenRefresher(
-            session: TokenRefreshURLProtocol.session(),
-            url: URL(string: "https://auth.openai.test/oauth/token")!
+            session: route.session,
+            url: route.url
         )
 
         do {

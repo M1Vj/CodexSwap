@@ -2,18 +2,56 @@ import AppKit
 import SwiftUI
 import SwapKit
 
+/// One recovery step matched to the Providers failure mode.
+enum ProvidersRecoveryAction: Equatable {
+    case restartGateway
+    case openGatewaySettings
+    case diagnostics
+
+    var title: String {
+        switch self {
+        case .restartGateway: "Restart Gateway"
+        case .openGatewaySettings: "Open Gateway Settings…"
+        case .diagnostics: "Diagnostics…"
+        }
+    }
+}
+
+/// NSMenuItem holds its target weakly; the item's representedObject keeps this alive.
+@MainActor
+final class ClosureMenuTarget: NSObject {
+    private let handler: () -> Void
+    init(_ handler: @escaping () -> Void) { self.handler = handler }
+    @objc func invoke(_ sender: Any?) { handler() }
+}
+
 struct GatewayMenuPresentation {
     struct Group {
         let provider: String
         let accounts: [GatewayAccount]
     }
 
+    static let legacyRosterCaption = "Managed by the embedded engine — use Providers below."
+    static let legacyRowDisabledReason = "Managed by the embedded engine; manage accounts under Providers"
+
     let title: String
     let groups: [Group]
     let collapsed: Bool
+    let needsAttention: Bool
+    let recoveryAction: ProvidersRecoveryAction?
+    let settingsLocked: Bool
 
-    init(_ snapshot: GatewaySnapshot) {
-        title = "Providers · \(Self.statusText(snapshot))"
+    init(
+        _ snapshot: GatewaySnapshot,
+        phase: GatewayRuntime.Phase? = nil,
+        engine: CodexRoutingEngine = .legacy,
+        settingsLocked: Bool = false
+    ) {
+        self.settingsLocked = settingsLocked
+        needsAttention = Self.needsAttention(status: snapshot.status, phase: phase, engine: engine)
+        recoveryAction = Self.recoveryAction(status: snapshot.status, phase: phase, engine: engine,
+                                             settingsLocked: settingsLocked)
+        title = (needsAttention ? "⚠ " : "") + "Providers · \(Self.statusText(snapshot, phase: phase))"
         let accounts = snapshot.status == .reachable ? snapshot.accounts : []
         groups = Dictionary(grouping: accounts, by: \.provider).map { provider, accounts in
             Group(provider: provider, accounts: accounts.sorted {
@@ -23,9 +61,72 @@ struct GatewayMenuPresentation {
         collapsed = accounts.count > 6
     }
 
-    static func statusText(_ snapshot: GatewaySnapshot) -> String {
+    static func statusText(_ snapshot: GatewaySnapshot, phase: GatewayRuntime.Phase? = nil) -> String {
+        if phase == .crashed { return "Gateway crashed" }
+        if phase == .starting, snapshot.status != .reachable { return "Starting…" }
         if snapshot.status == .reachable, let version = snapshot.version { return "Reachable · \(version)" }
         return snapshot.status.message
+    }
+
+    /// A quiet "Not configured" line is expected while the legacy engine runs
+    /// without the embedded gateway; everything else that isn't reachable warns.
+    static func needsAttention(status: GatewayStatus, phase: GatewayRuntime.Phase?, engine: CodexRoutingEngine) -> Bool {
+        if phase == .crashed { return true }
+        if phase == .starting || status == .reachable { return false }
+        return status != .notConfigured || engine == .gateway
+    }
+
+    static func recoveryAction(
+        status: GatewayStatus,
+        phase: GatewayRuntime.Phase?,
+        engine: CodexRoutingEngine,
+        settingsLocked: Bool = false
+    ) -> ProvidersRecoveryAction? {
+        guard needsAttention(status: status, phase: phase, engine: engine) else { return nil }
+        if phase == .crashed || status == .unreachable {
+            return settingsLocked ? .openGatewaySettings : .restartGateway
+        }
+        switch status {
+        case .notConfigured, .managementKeyMissing, .managementKeyRejected, .managementAccessDenied, .invalidConfiguration:
+            return .openGatewaySettings
+        case .unsupported, .invalidResponse, .keychainUnavailable:
+            return .diagnostics
+        case .unreachable:
+            return settingsLocked ? .openGatewaySettings : .restartGateway
+        case .reachable:
+            return nil
+        }
+    }
+
+    /// Worst signal across request failures and recent quota; nil when disabled or unknown.
+    static func accountHealth(_ account: GatewayAccount, now: Date = Date()) -> HealthTier? {
+        guard account.disabled != true else { return nil }
+        var tiers: [HealthTier] = []
+        if let success = account.success, let failed = account.failed, success + failed > 0 {
+            let rate = Double(failed) / Double(success + failed)
+            tiers.append(rate >= 0.5 ? .critical : rate >= 0.1 ? .strained : .healthy)
+        }
+        if let percent = quotaSummary(account, now: now).percent {
+            tiers.append(UsageAnalytics.healthTier(usedPercent: Int(percent.rounded())))
+        }
+        if tiers.contains(.critical) { return .critical }
+        if tiers.contains(.strained) { return .strained }
+        return tiers.isEmpty ? nil : .healthy
+    }
+
+    static func requestCountsDescription(_ account: GatewayAccount) -> String {
+        guard let success = account.success, let failed = account.failed else {
+            return "Request counts unavailable"
+        }
+        let total = success + failed
+        let base = "\(success) succeeded, \(failed) failed"
+        guard total > 0 else { return "No requests yet" }
+        let rate = Int((Double(failed) / Double(total) * 100).rounded())
+        return "\(base) (\(rate)% failed)"
+    }
+
+    static func compactCounts(_ account: GatewayAccount) -> String {
+        "\(account.success.map(String.init) ?? "—") ok · \(account.failed.map(String.init) ?? "—") failed"
     }
 
     static func providerName(_ provider: String) -> String {
@@ -53,9 +154,48 @@ struct GatewayMenuPresentation {
         return (percent, minutes == 0 ? "Updated just now" : "Updated \(minutes)m ago")
     }
 
+    static func healthSymbolName(for tier: HealthTier?) -> String? {
+        switch tier {
+        case .strained: "exclamationmark.triangle.fill"
+        case .critical: "xmark.octagon.fill"
+        case .healthy, nil: nil
+        }
+    }
+
+    static func accountHelp(_ account: GatewayAccount, now: Date = Date()) -> String {
+        let health = accountHealth(account, now: now)
+        let counts = requestCountsDescription(account)
+        let quota = quotaSummary(account, now: now)
+        return [
+            health.map { "Health: \($0.rawValue)" },
+            counts,
+            quota.percent.map { "\(Int($0.rounded()))% observed usage" },
+            quota.freshness,
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func accountAccessibilityLabel(provider: String, account: GatewayAccount, now: Date = Date()) -> String {
+        let name = [provider, account.email].compactMap { $0 }.joined(separator: " · ")
+        let state = account.disabled.map { $0 ? "Disabled" : "Enabled" } ?? "State unavailable"
+        let counts = requestCountsDescription(account)
+        let quota = quotaSummary(account, now: now)
+        let health = accountHealth(account, now: now)
+        return [
+            name, state, health.map { "health \($0.rawValue)" }, counts, quota.freshness,
+            quota.percent.map { "\(Int($0.rounded())) percent observed usage" },
+        ].compactMap { $0 }.joined(separator: ", ")
+    }
+
     @MainActor
-    func append(to menu: NSMenu, model: GatewayViewModel? = nil) {
+    func append(
+        to menu: NSMenu,
+        model: GatewayViewModel? = nil,
+        recovery: ((ProvidersRecoveryAction) -> Void)? = nil
+    ) {
+        let locked = settingsLocked || (model?.cutoverSettingsLocked ?? false)
+        let lockTip = model?.cutoverLockReason ?? CutoverPresentation.switchingLockReason
         let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        if needsAttention { header.toolTip = "The providers gateway needs attention." }
         menu.addItem(header)
         let list: NSMenu
         if collapsed {
@@ -74,14 +214,27 @@ struct GatewayMenuPresentation {
             list.addItem(cancel)
         } else if let model, model.snapshot.status == .reachable {
             let item = NSMenuItem(title: "Add Account", action: nil, keyEquivalent: "")
-            let providers = NSMenu()
-            for provider in GatewayOAuthProvider.builtIn + model.snapshot.pluginOAuthProviders {
-                let entry = NSMenuItem(title: provider.name, action: #selector(GatewayViewModel.addGatewayAccount(_:)), keyEquivalent: "")
-                entry.target = model
-                entry.representedObject = provider
-                providers.addItem(entry)
+            if locked {
+                item.isEnabled = false
+                item.toolTip = lockTip
+            } else {
+                let providers = NSMenu()
+                for provider in GatewayOAuthProvider.builtIn + model.snapshot.pluginOAuthProviders {
+                    let entry = NSMenuItem(title: provider.name, action: #selector(GatewayViewModel.addGatewayAccount(_:)), keyEquivalent: "")
+                    entry.target = model
+                    entry.representedObject = provider
+                    providers.addItem(entry)
+                }
+                item.submenu = providers
             }
-            item.submenu = providers
+            list.addItem(item)
+        }
+        if let recoveryAction, let recovery {
+            let target = ClosureMenuTarget { recovery(recoveryAction) }
+            let item = NSMenuItem(title: recoveryAction.title, action: #selector(ClosureMenuTarget.invoke(_:)), keyEquivalent: "")
+            item.target = target
+            item.representedObject = target
+            item.indentationLevel = 1
             list.addItem(item)
         }
         for group in groups {
@@ -112,7 +265,8 @@ struct GatewayMenuPresentation {
                     let command = NSMenuItem(title: action.title, action: #selector(GatewayViewModel.manageGatewayAccount(_:)), keyEquivalent: "")
                     command.target = model
                     command.representedObject = GatewayMenuAccountCommand(action: action, account: account)
-                    command.isEnabled = model.credentialTask == nil
+                    command.isEnabled = model.credentialTask == nil && !locked
+                    if locked { command.toolTip = lockTip }
                     actions.addItem(command)
                 }
                 manage.submenu = actions
@@ -127,33 +281,62 @@ private struct GatewayAccountRow: View {
     let account: GatewayAccount
 
     var body: some View {
+        let now = Date()
         let name = [provider, account.email].compactMap { $0 }.joined(separator: " · ")
         let state = account.disabled.map { $0 ? "Disabled" : "Enabled" } ?? "State unavailable"
-        let count = "\(account.success.map(String.init) ?? "—") succeeded · \(account.failed.map(String.init) ?? "—") failed"
-        let quota = GatewayMenuPresentation.quotaSummary(account)
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
+        let quota = GatewayMenuPresentation.quotaSummary(account, now: now)
+        let health = GatewayMenuPresentation.accountHealth(account, now: now)
+        let healthSymbol = GatewayMenuPresentation.healthSymbolName(for: health)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                if let healthSymbol, let health {
+                    Image(systemName: healthSymbol)
+                        .font(.caption2)
+                        .foregroundStyle(health.color)
+                        .accessibilityHidden(true)
+                } else if account.disabled == true {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
                 Text(name).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                Text(state).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text(state)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
-            HStack {
-                Text(count)
-                Spacer()
-                Text(quota.freshness)
+            HStack(spacing: 6) {
+                Text(GatewayMenuPresentation.compactCounts(account))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                if let percent = quota.percent {
+                    ProgressView(value: min(100, max(0, percent)), total: 100)
+                        .controlSize(.mini)
+                        .tint(health?.color)
+                        .frame(maxWidth: 70)
+                }
+                Spacer(minLength: 4)
+                Text(quota.freshness).lineLimit(1)
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            if let percent = quota.percent {
-                ProgressView(value: percent, total: 100)
-                    .controlSize(.small)
-            }
         }
+        .padding(.leading, 11)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(health?.color ?? Color.secondary.opacity(0.4))
+                .frame(width: 3)
+                .accessibilityHidden(true)
+        }
+        .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 16)
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
         .frame(width: 360)
+        .help(GatewayMenuPresentation.accountHelp(account, now: now))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([name, state, count, quota.freshness, quota.percent.map { "\(Int($0)) percent observed usage" }]
-            .compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel(GatewayMenuPresentation.accountAccessibilityLabel(provider: provider, account: account, now: now))
     }
 }

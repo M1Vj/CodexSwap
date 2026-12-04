@@ -74,6 +74,67 @@ final class GatewayCodexAccountsTests: XCTestCase {
         }
     }
 
+    func testCaseInsensitiveTypeAndWorkspaceAccountIDArePreserved() async throws {
+        let (root, auth, store) = try fixture()
+        await store.upsert(Account(
+            alias: "team-workspace",
+            email: "workspace@example.test",
+            accountID: "ws-selected-team",
+            userID: "synthetic-user",
+            credentialAccountID: "acct-personal",
+            accessToken: "legacy-access"
+        ))
+        let claim = Data(#"{"exp":4102444800,"chatgpt_account_id":"acct-personal","sub":"synthetic-user"}"#.utf8)
+        let jwt = "synthetic.\(claim.base64EncodedString().replacingOccurrences(of: "=", with: "")).fixture"
+        let workspaceCredential = auth.appendingPathComponent("workspace.json")
+        let workspaceBytes = try JSONSerialization.data(withJSONObject: [
+            "type": "Codex",
+            "email": "workspace@example.test",
+            "account_id": "ws-selected-team",
+            "access_token": jwt,
+            "refresh_token": "synthetic-unused",
+        ])
+        try workspaceBytes.write(to: workspaceCredential, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: workspaceCredential.path)
+
+        let fallbackCredential = auth.appendingPathComponent("fallback.json")
+        let fallbackClaim = Data(#"{"exp":4102444800,"chatgpt_account_id":"acct-fallback","sub":"user-fallback"}"#.utf8)
+        let fallbackJWT = "synthetic.\(fallbackClaim.base64EncodedString().replacingOccurrences(of: "=", with: "")).fixture"
+        let fallbackBytes = try JSONSerialization.data(withJSONObject: [
+            "type": "CODEX",
+            "email": "fallback@example.test",
+            "account_id": "",
+            "access_token": fallbackJWT,
+            "refresh_token": "synthetic-unused",
+        ])
+        try fallbackBytes.write(to: fallbackCredential, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fallbackCredential.path)
+
+        let invalidHeaderCredential = auth.appendingPathComponent("invalid-header.json")
+        let invalidBytes = try JSONSerialization.data(withJSONObject: [
+            "type": "codex",
+            "email": "invalid@example.test",
+            "account_id": "ws-bad\r\nheader",
+            "access_token": fallbackJWT,
+            "refresh_token": "synthetic-unused",
+        ])
+        try invalidBytes.write(to: invalidHeaderCredential, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: invalidHeaderCredential.path)
+
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let probe = GatewayQuotaProbe()
+        let accounts = await source.refreshUsage(using: probe)
+        XCTAssertEqual(accounts.count, 2)
+        let workspace = try XCTUnwrap(accounts.first(where: { $0.alias == "team-workspace" }))
+        XCTAssertEqual(workspace.accountID, "ws-selected-team")
+        XCTAssertEqual(workspace.credentialAccountID, "acct-personal")
+        let fallback = try XCTUnwrap(accounts.first(where: { $0.accountID == "acct-fallback" }))
+        XCTAssertEqual(fallback.credentialAccountID, "acct-fallback")
+        let requestedAccountIDs = await probe.usageAccountIDs
+        XCTAssertTrue(requestedAccountIDs.contains("ws-selected-team"))
+        XCTAssertTrue(requestedAccountIDs.contains("acct-fallback"))
+    }
+
     private func fixture() throws -> (URL, URL, AccountStore) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let auth = root.appendingPathComponent("Gateway/auth", isDirectory: true)
@@ -100,11 +161,13 @@ final class GatewayCodexAccountsTests: XCTestCase {
 
 private actor GatewayQuotaProbe: UsageFetching, QuotaResetServing {
     private(set) var usageTokens: [String] = []
+    private(set) var usageAccountIDs: [String] = []
     private(set) var resetTokens: [String] = []
     private var used = false
 
     func fetch(accessToken: String, accountID: String) async throws -> [UsageWindow] {
         usageTokens.append(accessToken)
+        usageAccountIDs.append(accountID)
         return [.init(label: "5h", usedPercent: 10, windowSeconds: 18_000, resetAt: nil),
                 .init(label: "Weekly", usedPercent: 20, windowSeconds: 604_800, resetAt: nil)]
     }

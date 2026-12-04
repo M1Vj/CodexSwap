@@ -22,22 +22,30 @@ struct OwnerCLICredentialRefresher: Sendable {
     }
 }
 
-private final class OwnerCLIRefreshSession: @unchecked Sendable {
+final class OwnerCLIRefreshSession: @unchecked Sendable {
     private let binary: String
     private let home: URL
     private let environment: [String: String]
     private let input = Pipe()
     private let output = Pipe()
     private let timeout: TimeInterval
+    private let onGroupSignal: (@Sendable (pid_t, Int32) -> Void)?
     private var buffer = Data()
     private var receivedBytes = 0
     private var pid: pid_t = 0
     private var exitStatus: Int32?
+    private var reaped = false
 
-    init(binary: String, home: URL, timeout: TimeInterval) {
+    init(
+        binary: String,
+        home: URL,
+        timeout: TimeInterval,
+        onGroupSignal: (@Sendable (pid_t, Int32) -> Void)? = nil
+    ) {
         self.timeout = timeout
         self.binary = binary
         self.home = home
+        self.onGroupSignal = onGroupSignal
         var environment = ProcessInfo.processInfo.environment
         environment["CODEX_HOME"] = home.standardizedFileURL.path
         environment["PATH"] = ProcessWarmupRunner.executableSearchPath(binary: binary, inheritedPath: environment["PATH"])
@@ -68,11 +76,11 @@ private final class OwnerCLIRefreshSession: @unchecked Sendable {
               let account = result["account"] as? [String: Any],
               account["type"] as? String == "chatgpt" else { return false }
         try? input.fileHandleForWriting.close()
-        let exitDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 0.2)
+        let exitDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + 5)
         while isRunning, ProcessInfo.processInfo.systemUptime < exitDeadline {
             usleep(10_000)
         }
-        return isRunning || exitStatus == 0
+        return !isRunning && exitedCleanly
     }
 
     private func send(_ message: [String: Any]) -> Bool {
@@ -116,31 +124,134 @@ private final class OwnerCLIRefreshSession: @unchecked Sendable {
         return nil
     }
 
-    private func stop() {
-        guard pid > 0 else { return }
-        // Descendants can outlive the leader, so teardown always targets the group.
-        _ = Darwin.killpg(pid, SIGTERM)
-        let deadline = ProcessInfo.processInfo.systemUptime + 0.2
-        while ProcessInfo.processInfo.systemUptime < deadline {
-            _ = isRunning
-            if Darwin.killpg(pid, 0) == -1, errno == ESRCH { break }
-            usleep(10_000)
-        }
-        _ = Darwin.killpg(pid, SIGKILL)
-        if exitStatus == nil {
-            var status: Int32 = 0
-            while waitpid(pid, &status, 0) == -1, errno == EINTR {}
-            exitStatus = status
+    func stop() {
+        guard pid > 0, !reaped else { return }
+        defer { reapLeader() }
+        // Keep the leader unreaped until process-group teardown completes so the kernel
+        // pins both PID and PGID and cannot reuse PGID for an unrelated process group.
+        if groupHasLiveProcesses {
+            signalGroup(SIGTERM)
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.2
+            while !reaped, groupHasLiveProcesses, ProcessInfo.processInfo.systemUptime < deadline {
+                usleep(10_000)
+            }
+            if !reaped, groupHasLiveProcesses {
+                signalGroup(SIGKILL)
+                let killDeadline = ProcessInfo.processInfo.systemUptime + 0.2
+                while !reaped, groupHasLiveProcesses, ProcessInfo.processInfo.systemUptime < killDeadline {
+                    usleep(10_000)
+                }
+            }
         }
     }
 
-    private var isRunning: Bool {
-        guard pid > 0, exitStatus == nil else { return false }
+    private func signalGroup(_ signal: Int32) {
+        guard pid > 0, !reaped else { return }
+        onGroupSignal?(pid, signal)
+        _ = Darwin.killpg(pid, signal)
+    }
+
+    private func reapLeader() {
+        guard pid > 0, !reaped else { return }
         var status: Int32 = 0
-        let result = waitpid(pid, &status, WNOHANG)
-        if result == pid { exitStatus = status; return false }
-        if result == -1, errno == ECHILD { exitStatus = -1; return false }
+        while true {
+            let result = waitpid(pid, &status, 0)
+            if result == pid {
+                if exitStatus == nil { exitStatus = status }
+                reaped = true
+                return
+            }
+            if result == -1, errno == EINTR { continue }
+            if exitStatus == nil { exitStatus = -1 }
+            reaped = true
+            return
+        }
+    }
+
+    private var groupHasLiveProcesses: Bool {
+        guard pid > 0, !reaped else { return false }
+        if isRunning { return true }
+        guard !reaped else { return false }
+        return Self.hasLiveNonLeaderGroupMembers(pgid: pid)
+    }
+
+    private static func hasLiveNonLeaderGroupMembers(pgid: pid_t) -> Bool {
+        guard pgid > 0 else { return false }
+        let stride = MemoryLayout<pid_t>.stride
+        errno = 0
+        let estimatedBytes = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), nil, 0)
+        let estimateErrno = errno
+        if estimatedBytes < 0 {
+            return estimateErrno != ESRCH
+        }
+        if estimatedBytes == 0 {
+            return estimateErrno != 0 && estimateErrno != ESRCH
+        }
+        var capacity = min(max(Int(estimatedBytes) / stride + 32, 64), 65_536)
+        for _ in 0..<3 {
+            var pids = [pid_t](repeating: 0, count: capacity)
+            var actualErrno: Int32 = 0
+            let actualBytes = pids.withUnsafeMutableBytes { buffer -> Int32 in
+                errno = 0
+                let result = proc_listpids(UInt32(PROC_PGRP_ONLY), UInt32(pgid), buffer.baseAddress, Int32(buffer.count))
+                if result <= 0 { actualErrno = errno }
+                return result
+            }
+            if actualBytes < 0 {
+                return actualErrno != ESRCH
+            }
+            if actualBytes == 0 {
+                return actualErrno != 0 && actualErrno != ESRCH
+            }
+            let count = min(Int(actualBytes) / stride, capacity)
+            if pids.prefix(count).contains(where: { $0 > 0 && $0 != pgid }) {
+                return true
+            }
+            if count < capacity {
+                return false
+            }
+            capacity = min(capacity * 2, 65_536)
+        }
         return true
+    }
+
+    private var isRunning: Bool {
+        guard pid > 0, !reaped, exitStatus == nil else { return false }
+        while true {
+            var info = siginfo_t()
+            let result = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
+            if result == 0 {
+                if info.si_pid == pid {
+                    exitStatus = Self.waitStatus(from: info)
+                    return false
+                }
+                return true
+            }
+            if errno == EINTR { continue }
+            if errno == ECHILD {
+                exitStatus = -1
+                reaped = true
+                return false
+            }
+            return true
+        }
+    }
+
+    private static func waitStatus(from info: siginfo_t) -> Int32 {
+        if info.si_code == CLD_EXITED {
+            let code = info.si_status & 0xff
+            if info.si_status != 0 && code == 0 {
+                return 1 << 8
+            }
+            return code << 8
+        }
+        let signal = info.si_status & 0x7f
+        return signal != 0 ? signal : -1
+    }
+
+    private var exitedCleanly: Bool {
+        guard let status = exitStatus else { return false }
+        return (status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0
     }
 
     private func spawn() -> Bool {
@@ -161,7 +272,16 @@ private final class OwnerCLIRefreshSession: @unchecked Sendable {
         var attributes: posix_spawnattr_t?
         guard posix_spawnattr_init(&attributes) == 0 else { return false }
         defer { posix_spawnattr_destroy(&attributes) }
-        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
+        var emptyMask = sigset_t()
+        sigemptyset(&emptyMask)
+        var defaultSignals = sigset_t()
+        sigfillset(&defaultSignals)
+        guard posix_spawnattr_setflags(
+                  &attributes,
+                  Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)
+              ) == 0,
+              posix_spawnattr_setsigmask(&attributes, &emptyMask) == 0,
+              posix_spawnattr_setsigdefault(&attributes, &defaultSignals) == 0,
               posix_spawnattr_setpgroup(&attributes, 0) == 0 else { return false }
         return withCStringArray([binary, "app-server"]) { argv in
             withCStringArray(environment.keys.sorted().map { "\($0)=\(environment[$0] ?? "")" }) { envp in

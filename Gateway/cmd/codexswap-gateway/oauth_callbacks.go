@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -13,16 +14,24 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
 
 const (
-	oauthStart   = "/v8/management/oauth/auth-url"
-	oauthSession = "/v8/management/oauth/session"
-	oauthReturn  = "/v8/management/oauth/callback"
+	oauthStart                = "/v8/management/oauth/auth-url"
+	oauthSession              = "/v8/management/oauth/session"
+	oauthReturn               = "/v8/management/oauth/callback"
+	oauthCallbackTimeout      = 5 * time.Minute
+	oauthCallbackWriteTimeout = 30 * time.Second
+	oauthClaimedTTL           = 10 * time.Minute
+	oauthClaimedLimit         = 256
+	oauthResponseBodyLimit    = 4 << 20
 )
+
+var errBufferedResponseTooLarge = errors.New("buffered OAuth response exceeded size limit")
 
 type callbackLocation struct{ port, path string }
 
@@ -40,14 +49,25 @@ type oauthCallbacks struct {
 	managementKey string
 	challenges    *managementChallenges
 	router        http.Handler
+	listenNet     func(network, address string) (net.Listener, error)
+	now           func() time.Time
+	responseLimit int
 	mu            sync.Mutex
 	active        map[string]context.CancelFunc
+	claimed       map[string]time.Time
 }
 
 func newOAuthCallbacks(ctx context.Context, port int, key string, challenges *managementChallenges) *oauthCallbacks {
 	return &oauthCallbacks{
-		ctx: ctx, gatewayHost: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-		managementKey: key, challenges: challenges, active: make(map[string]context.CancelFunc),
+		ctx:           ctx,
+		gatewayHost:   net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+		managementKey: key,
+		challenges:    challenges,
+		listenNet:     net.Listen,
+		now:           time.Now,
+		responseLimit: oauthResponseBodyLimit,
+		active:        make(map[string]context.CancelFunc),
+		claimed:       make(map[string]time.Time),
 	}
 }
 
@@ -88,13 +108,21 @@ func (b *oauthCallbacks) middleware() gin.HandlerFunc {
 		if !needsListener {
 			return
 		}
+		limit := b.responseLimit
+		if limit <= 0 {
+			limit = oauthResponseBodyLimit
+		}
 		original := c.Writer
-		buffer := &bufferedOAuthResponse{ResponseWriter: original, status: http.StatusOK}
+		buffer := newBufferedOAuthResponse(original, limit)
 		defer func() { c.Writer = original }()
 		c.Writer = buffer
 		r.Header.Set("Accept-Encoding", "identity")
 		c.Next()
 		c.Writer = original
+		if buffer.overflowed {
+			c.AbortWithStatus(http.StatusBadGateway)
+			return
+		}
 		if buffer.status == http.StatusOK {
 			var response struct {
 				URL   string `json:"url"`
@@ -110,8 +138,13 @@ func (b *oauthCallbacks) middleware() gin.HandlerFunc {
 				return
 			}
 		}
+		copyHeaders(original.Header(), buffer.header)
 		c.Status(buffer.status)
-		_, _ = c.Writer.Write(buffer.body.Bytes())
+		if buffer.body.Len() > 0 {
+			_, _ = c.Writer.Write(buffer.body.Bytes())
+		} else {
+			c.Writer.WriteHeaderNow()
+		}
 	}
 }
 
@@ -134,20 +167,69 @@ func (b *oauthCallbacks) gatewayRequest(method, target string) *http.Request {
 	return request
 }
 
-type bufferedOAuthResponse struct {
-	gin.ResponseWriter
-	body   bytes.Buffer
-	status int
+func copyHeaders(dst, src http.Header) {
+	for key, values := range src {
+		cloned := make([]string, len(values))
+		copy(cloned, values)
+		dst[key] = cloned
+	}
 }
 
-func (w *bufferedOAuthResponse) WriteHeader(status int) { w.status = status }
-func (w *bufferedOAuthResponse) WriteHeaderNow()        {}
-func (w *bufferedOAuthResponse) Status() int            { return w.status }
-func (w *bufferedOAuthResponse) Written() bool          { return w.body.Len() > 0 }
+type bufferedOAuthResponse struct {
+	gin.ResponseWriter
+	header     http.Header
+	body       bytes.Buffer
+	status     int
+	written    bool
+	overflowed bool
+	limit      int
+}
+
+func newBufferedOAuthResponse(original gin.ResponseWriter, limit int) *bufferedOAuthResponse {
+	return &bufferedOAuthResponse{
+		ResponseWriter: original,
+		header:         make(http.Header),
+		status:         http.StatusOK,
+		limit:          limit,
+	}
+}
+
+func (w *bufferedOAuthResponse) Header() http.Header { return w.header }
+func (w *bufferedOAuthResponse) WriteHeader(status int) {
+	if status > 0 && !w.written {
+		w.status = status
+	}
+}
+func (w *bufferedOAuthResponse) WriteHeaderNow() { w.written = true }
+func (w *bufferedOAuthResponse) Status() int     { return w.status }
+func (w *bufferedOAuthResponse) Written() bool   { return w.written }
+func (w *bufferedOAuthResponse) Flush()          {}
+func (w *bufferedOAuthResponse) Size() int {
+	if !w.written {
+		return -1
+	}
+	return w.body.Len()
+}
 func (w *bufferedOAuthResponse) Write(data []byte) (int, error) {
+	w.WriteHeaderNow()
+	if w.overflowed {
+		return 0, errBufferedResponseTooLarge
+	}
+	if len(data) > w.limit-w.body.Len() {
+		w.overflowed = true
+		return 0, errBufferedResponseTooLarge
+	}
 	return w.body.Write(data)
 }
 func (w *bufferedOAuthResponse) WriteString(data string) (int, error) {
+	w.WriteHeaderNow()
+	if w.overflowed {
+		return 0, errBufferedResponseTooLarge
+	}
+	if len(data) > w.limit-w.body.Len() {
+		w.overflowed = true
+		return 0, errBufferedResponseTooLarge
+	}
 	return w.body.WriteString(data)
 }
 
@@ -162,21 +244,56 @@ func (l callbackLocation) matches(authURL string) bool {
 		callback.RawQuery == "" && callback.Fragment == ""
 }
 
+func isIPv6Unavailable(err error) bool {
+	return errors.Is(err, syscall.EAFNOSUPPORT) ||
+		errors.Is(err, syscall.EADDRNOTAVAIL) ||
+		errors.Is(err, syscall.EPROTONOSUPPORT) ||
+		errors.Is(err, syscall.EPFNOSUPPORT)
+}
+
 func (b *oauthCallbacks) listen(location callbackLocation, state string) bool {
-	if b.ctx.Err() != nil {
+	if b.ctx.Err() != nil || state == "" {
 		return false
 	}
-	ipv4, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", location.port))
+	listenFn := b.listenNet
+	if listenFn == nil {
+		listenFn = net.Listen
+	}
+	ipv4, err := listenFn("tcp4", net.JoinHostPort("127.0.0.1", location.port))
 	if err != nil {
 		return false
 	}
-	ipv6, err := net.Listen("tcp6", net.JoinHostPort("::1", location.port))
+	ipv6, err := listenFn("tcp6", net.JoinHostPort("::1", location.port))
 	if err != nil {
-		_ = ipv4.Close()
-		return false
+		if !isIPv6Unavailable(err) {
+			_ = ipv4.Close()
+			return false
+		}
+		ipv6 = nil
 	}
-	ctx, cancel := context.WithTimeout(b.ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(b.ctx, oauthCallbackTimeout)
 	b.mu.Lock()
+	if b.ctx.Err() != nil {
+		b.mu.Unlock()
+		cancel()
+		_ = ipv4.Close()
+		if ipv6 != nil {
+			_ = ipv6.Close()
+		}
+		return false
+	}
+	b.pruneClaimedLocked(b.nowTime())
+	_, active := b.active[state]
+	_, alreadyClaimed := b.claimed[state]
+	if active || alreadyClaimed {
+		b.mu.Unlock()
+		cancel()
+		_ = ipv4.Close()
+		if ipv6 != nil {
+			_ = ipv6.Close()
+		}
+		return false
+	}
 	b.active[state] = cancel
 	b.mu.Unlock()
 	server := &http.Server{
@@ -184,11 +301,13 @@ func (b *oauthCallbacks) listen(location callbackLocation, state string) bool {
 			b.callback(w, r, location, state)
 		}),
 		ReadHeaderTimeout: 3 * time.Second,
-		WriteTimeout:      3 * time.Second,
+		WriteTimeout:      oauthCallbackWriteTimeout,
 		IdleTimeout:       3 * time.Second,
 	}
 	go func() { _ = server.Serve(ipv4) }()
-	go func() { _ = server.Serve(ipv6) }()
+	if ipv6 != nil {
+		go func() { _ = server.Serve(ipv6) }()
+	}
 	go func() {
 		<-ctx.Done()
 		b.stop(state)
@@ -199,13 +318,71 @@ func (b *oauthCallbacks) listen(location callbackLocation, state string) bool {
 	return true
 }
 
+func (b *oauthCallbacks) nowTime() time.Time {
+	if b.now != nil {
+		return b.now()
+	}
+	return time.Now()
+}
+
+func (b *oauthCallbacks) claim(state string) bool {
+	if state == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.nowTime()
+	b.pruneClaimedLocked(now)
+	if _, already := b.claimed[state]; already {
+		return false
+	}
+	b.markClaimedLocked(state, now)
+	return true
+}
+
 func (b *oauthCallbacks) stop(state string) {
+	if state == "" {
+		return
+	}
 	b.mu.Lock()
 	cancel := b.active[state]
 	delete(b.active, state)
+	now := b.nowTime()
+	b.pruneClaimedLocked(now)
+	b.markClaimedLocked(state, now)
 	b.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+}
+
+func (b *oauthCallbacks) markClaimedLocked(state string, now time.Time) {
+	if b.claimed == nil {
+		b.claimed = make(map[string]time.Time)
+	}
+	if _, exists := b.claimed[state]; !exists && len(b.claimed) >= oauthClaimedLimit {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, exp := range b.claimed {
+			if first || exp.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = exp
+				first = false
+			}
+		}
+		if !first {
+			delete(b.claimed, oldestKey)
+		}
+	}
+	b.claimed[state] = now.Add(oauthClaimedTTL)
+}
+
+func (b *oauthCallbacks) pruneClaimedLocked(now time.Time) {
+	for k, exp := range b.claimed {
+		if !now.Before(exp) {
+			delete(b.claimed, k)
+		}
 	}
 }
 
@@ -219,6 +396,11 @@ func (b *oauthCallbacks) callback(w http.ResponseWriter, r *http.Request, locati
 		http.Error(w, "Invalid OAuth callback.", http.StatusBadRequest)
 		return
 	}
+	if !b.claim(state) {
+		http.Error(w, "OAuth callback already processed.", http.StatusConflict)
+		return
+	}
+	defer b.stop(state)
 	payload := url.Values{"state": {state}, "code": {query.Get("code")}, "error": {query.Get("error")}}
 	response := httptest.NewRecorder()
 	callback := b.gatewayRequest(http.MethodGet, oauthReturn+"?"+payload.Encode())
@@ -229,5 +411,4 @@ func (b *oauthCallbacks) callback(w http.ResponseWriter, r *http.Request, locati
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = io.WriteString(w, "The gateway received the callback. Return to CodexSwap to check sign-in.")
-	b.stop(state)
 }

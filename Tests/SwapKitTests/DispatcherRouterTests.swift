@@ -174,6 +174,35 @@ final class DispatcherRouterTests: XCTestCase {
         XCTAssertEqual(listed.map(\.modelID), [])
     }
 
+    func testUnreachableLoopbackDispatcherFailsFastAndSkipsCodexSlugDiscovery() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.lock(); value += 1; lock.unlock() }
+            func read() -> Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let slugCalls = Counter()
+        let slugCache = CodexCatalogSlugCache(loader: {
+            slugCalls.increment()
+            return ["gpt-6.1-sol"]
+        })
+        let cache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: slugCache
+        )
+        var settings = Settings.default
+        settings.bridgedModels = [BridgedModel(modelID: "x-preview-f-free", baseURL: "https://opencode.ai/zen/v1")]
+
+        let start = ContinuousClock.now
+        let routable = await cache.mergedBridgedModels(settings: settings, httpClient: HTTPClient.shared)
+        let elapsed = start.duration(to: .now)
+
+        XCTAssertEqual(routable.map(\.modelID), ["x-preview-f-free"])
+        XCTAssertLessThan(elapsed, .seconds(2), "unreachable loopback dispatcher must fail fast instead of stalling on TCP retries")
+        XCTAssertEqual(slugCalls.read(), 0, "empty dispatcher roster should not spawn codex slug discovery")
+    }
+
     // MARK: - Catalog merge
 
     func testMergingDispatcherSlugsAppendsAndDedupes() throws {

@@ -103,7 +103,8 @@ final class GatewaySupervisorTests: XCTestCase {
         let directory = try temporaryDirectory()
         let keys = TestGatewayKeys()
         let supervisor = GatewaySupervisor(dataDirectory: directory, binary: directory.appendingPathComponent("missing"),
-                                           keys: keys, initialBackoff: .milliseconds(35))
+                                           keys: keys, initialBackoff: .milliseconds(35),
+                                           diagnosticsLog: DiagnosticsLog(url: directory.appendingPathComponent("diagnostics.jsonl")))
         addTeardownBlock { await supervisor.stop() }
         await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: try freePort()))
         try await eventually { await supervisor.runtime.phase == .crashed }
@@ -116,6 +117,466 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertNil(pid)
         XCTAssertEqual(keys.writes, 0)
         XCTAssertEqual(keys.clientWrites, 0)
+    }
+
+    func testConsecutiveUnreachableProbesDisableProxyTargetAndRestartWedgedChild() async throws {
+        let directory = try temporaryDirectory()
+        let diagnosticsDirectory = try temporaryDirectory()
+        let diagnosticsURL = diagnosticsDirectory.appendingPathComponent("diagnostics.jsonl")
+        let diagnostics = DiagnosticsLog(url: diagnosticsURL)
+        let keys = TestGatewayKeys()
+        let probe = TestGatewayProbe(fallback: GatewaySnapshot(status: .reachable, version: "v8.1.8"))
+        let supervisor = try fixtureSupervisor(
+            directory,
+            keys: keys,
+            backoff: .milliseconds(100),
+            probe: { _ in probe.next() },
+            probeDelayOverride: .milliseconds(30),
+            unhealthyProbeThreshold: 3,
+            diagnosticsLog: diagnostics
+        )
+        addTeardownBlock { await supervisor.stop() }
+        let port = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port))
+        try await eventually { await supervisor.runtime.phase == .running }
+
+        let rawFirstPID = await supervisor.processIdentifier
+        let firstPID = try XCTUnwrap(rawFirstPID)
+        let initialTarget = try await supervisor.proxyTarget(port: port)
+        XCTAssertEqual(initialTarget.port, port)
+
+        probe.setFallback(GatewaySnapshot(status: .unreachable))
+        try await eventually {
+            let records = diagnostics.snapshot(limit: 100, component: .proxy).records
+            return records.contains { $0.operation == .lifecycle && $0.outcome == .retrying && $0.code == .unavailable && $0.count == 3 }
+        }
+        try await eventually { kill(firstPID, 0) == -1 }
+        do {
+            _ = try await supervisor.proxyTarget(port: port)
+            XCTFail("wedged or restarting gateway must not vend a proxy target")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .unavailable)
+        }
+
+        probe.setFallback(GatewaySnapshot(status: .reachable, version: "v8.1.8"))
+        try await eventually {
+            let pid = await supervisor.processIdentifier
+            let phase = await supervisor.runtime.phase
+            return phase == .running && pid != nil && pid != firstPID
+        }
+        let recoveredTarget = try await supervisor.proxyTarget(port: port)
+        XCTAssertEqual(recoveredTarget.port, port)
+
+        let records = diagnostics.snapshot(limit: 100, component: .proxy).records
+        XCTAssertTrue(records.contains { $0.operation == .lifecycle && $0.outcome == .started })
+        XCTAssertTrue(records.contains { $0.operation == .lifecycle && $0.outcome == .succeeded })
+        XCTAssertTrue(records.contains { $0.operation == .lifecycle && $0.outcome == .retrying && $0.level == .warning && $0.code == .unavailable && $0.count == 3 })
+
+        let rawDiagnostics = try String(contentsOf: diagnosticsURL, encoding: .utf8)
+        let managementKey = try XCTUnwrap(keys.readEmbedded())
+        let clientKey = try await supervisor.embeddedClientAPIKey()
+        XCTAssertFalse(rawDiagnostics.contains(managementKey))
+        XCTAssertFalse(rawDiagnostics.contains(clientKey))
+    }
+
+    func testTransientUnreachableDisablesProxyTargetWithoutRestartingBelowThreshold() async throws {
+        let directory = try temporaryDirectory()
+        let diagnostics = DiagnosticsLog(url: try temporaryDirectory().appendingPathComponent("diagnostics.jsonl"))
+        let keys = TestGatewayKeys()
+        let gate = TestProbeGate()
+        let probe = TestGatewayProbe(
+            responses: [
+                GatewaySnapshot(status: .reachable, version: "v8.1.8"),
+                GatewaySnapshot(status: .unreachable),
+                GatewaySnapshot(status: .unreachable),
+            ],
+            fallback: GatewaySnapshot(status: .reachable, version: "v8.1.8")
+        )
+        let supervisor = try fixtureSupervisor(
+            directory,
+            keys: keys,
+            backoff: .milliseconds(100),
+            probe: { _ in
+                let index = probe.callIndex()
+                if index == 2 { await gate.hold() }
+                return probe.next()
+            },
+            probeDelayOverride: .milliseconds(25),
+            unhealthyProbeThreshold: 3,
+            diagnosticsLog: diagnostics
+        )
+        addTeardownBlock {
+            await gate.release()
+            await supervisor.stop()
+        }
+        let port = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port))
+        try await eventually { await supervisor.runtime.phase == .running }
+        let rawFirstPID = await supervisor.processIdentifier
+        let firstPID = try XCTUnwrap(rawFirstPID)
+
+        try await eventually {
+            let held = await gate.isHeld()
+            let status = await supervisor.runtime.connection.status
+            return held && status == .unreachable
+        }
+        do {
+            _ = try await supervisor.proxyTarget(port: port)
+            XCTFail("unreachable gateway must fail proxyTarget")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .unavailable)
+        }
+        let pidWhileUnreachable = await supervisor.processIdentifier
+        XCTAssertEqual(pidWhileUnreachable, firstPID)
+
+        await gate.release()
+        try await eventually { await supervisor.runtime.connection.status == .reachable }
+        let pidAfterRecovery = await supervisor.processIdentifier
+        XCTAssertEqual(pidAfterRecovery, firstPID)
+        let recoveredTarget = try await supervisor.proxyTarget(port: port)
+        XCTAssertEqual(recoveredTarget.port, port)
+
+        let records = diagnostics.snapshot(limit: 100, component: .proxy).records
+        XCTAssertFalse(records.contains { $0.outcome == .retrying || $0.outcome == .failed })
+    }
+
+    func testStaleRefreshUnreachableCompletingAfterNewerMonitorReachableDoesNotOverwriteOrBreakProxyTarget() async throws {
+        let directory = try temporaryDirectory()
+        let keys = TestGatewayKeys()
+        let refreshGate = TestProbeGate()
+        let afterRefreshMonitorGate = TestProbeGate()
+        let monitorState = TestMonitorProbeCounter()
+        let supervisor = try fixtureSupervisor(
+            directory,
+            keys: keys,
+            backoff: .milliseconds(100),
+            probe: { _ in
+                switch TestProbeOrigin.current {
+                case .refresh:
+                    await refreshGate.hold()
+                    return GatewaySnapshot(status: .unreachable)
+                case .monitor:
+                    if await refreshGate.isHeld() {
+                        let count = await monitorState.next()
+                        if count == 1 {
+                            return GatewaySnapshot(status: .reachable, version: "v8.1.8")
+                        }
+                        if count == 2 {
+                            return GatewaySnapshot(status: .reachable, version: "v8.1.9-newer-monitor")
+                        }
+                        await afterRefreshMonitorGate.hold()
+                        return GatewaySnapshot(status: .reachable, version: "v8.1.10-later-monitor")
+                    }
+                    return GatewaySnapshot(status: .reachable, version: "v8.1.8")
+                }
+            },
+            probeDelayOverride: .milliseconds(25),
+            unhealthyProbeThreshold: 3
+        )
+        addTeardownBlock {
+            await refreshGate.release()
+            await afterRefreshMonitorGate.release()
+            await supervisor.stop()
+        }
+        let port = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port))
+        try await eventually { await supervisor.runtime.phase == .running }
+
+        let refreshTask = Task {
+            await TestProbeOrigin.$current.withValue(.refresh) {
+                await supervisor.refreshAccounts()
+            }
+        }
+        addTeardownBlock {
+            await refreshGate.release()
+            await refreshTask.value
+        }
+
+        try await eventually { await refreshGate.isHeld() }
+        try await eventually {
+            let version = await supervisor.runtime.connection.version
+            let blocked = await afterRefreshMonitorGate.isHeld()
+            return version == "v8.1.9-newer-monitor" && blocked
+        }
+
+        await refreshGate.release()
+        await refreshTask.value
+
+        let runtime = await supervisor.runtime
+        XCTAssertEqual(runtime.phase, .running)
+        XCTAssertEqual(runtime.connection.status, .reachable)
+        XCTAssertEqual(runtime.connection.version, "v8.1.9-newer-monitor")
+        XCTAssertNil(runtime.lastError)
+        let target = try await supervisor.proxyTarget(port: port)
+        XCTAssertEqual(target.port, port)
+    }
+
+    func testStaleMonitorUnreachableCompletingAfterNewerRefreshReachableDoesNotOverwriteOrBreakProxyTarget() async throws {
+        let directory = try temporaryDirectory()
+        let keys = TestGatewayKeys()
+        let monitorGate = TestProbeGate()
+        let postTestMonitorGate = TestProbeGate()
+        let monitorState = TestMonitorProbeCounter()
+        let supervisor = try fixtureSupervisor(
+            directory,
+            keys: keys,
+            backoff: .milliseconds(100),
+            probe: { _ in
+                switch TestProbeOrigin.current {
+                case .monitor:
+                    let call = await monitorState.next()
+                    if call == 1 {
+                        return GatewaySnapshot(status: .reachable, version: "v8.1.8")
+                    }
+                    if call == 2 {
+                        await monitorGate.hold()
+                        return GatewaySnapshot(status: .unreachable)
+                    }
+                    await postTestMonitorGate.hold()
+                    return GatewaySnapshot(status: .reachable, version: "v8.1.10-later-monitor")
+                case .refresh:
+                    return GatewaySnapshot(status: .reachable, version: "v8.1.9-newer-refresh")
+                }
+            },
+            probeDelayOverride: .milliseconds(25),
+            unhealthyProbeThreshold: 1
+        )
+        addTeardownBlock {
+            await monitorGate.release()
+            await postTestMonitorGate.release()
+            await supervisor.stop()
+        }
+
+        let port = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port))
+        try await eventually { await supervisor.runtime.phase == .running }
+        let rawFirstPID = await supervisor.processIdentifier
+        let firstPID = try XCTUnwrap(rawFirstPID)
+
+        try await eventually { await monitorGate.isHeld() }
+
+        await TestProbeOrigin.$current.withValue(.refresh) {
+            await supervisor.refreshAccounts()
+        }
+        let afterRefresh = await supervisor.runtime
+        XCTAssertEqual(afterRefresh.connection.status, .reachable)
+        XCTAssertEqual(afterRefresh.connection.version, "v8.1.9-newer-refresh")
+
+        await monitorGate.release()
+        try await eventually { await postTestMonitorGate.isHeld() }
+
+        let runtime = await supervisor.runtime
+        XCTAssertEqual(runtime.phase, .running)
+        XCTAssertEqual(runtime.connection.status, .reachable)
+        XCTAssertEqual(runtime.connection.version, "v8.1.9-newer-refresh")
+        XCTAssertNil(runtime.lastError)
+        let target = try await supervisor.proxyTarget(port: port)
+        XCTAssertEqual(target.port, port)
+        let pidAfterStaleMonitor = await supervisor.processIdentifier
+        XCTAssertEqual(pidAfterStaleMonitor, firstPID)
+    }
+
+    func testConfigurationErrorAndCrashLogToDiagnostics() async throws {
+        let missingDir = try temporaryDirectory()
+        let diagnostics = DiagnosticsLog(url: try temporaryDirectory().appendingPathComponent("diagnostics.jsonl"))
+        let missingSupervisor = GatewaySupervisor(
+            dataDirectory: missingDir,
+            binary: missingDir.appendingPathComponent("missing"),
+            keys: TestGatewayKeys(),
+            initialBackoff: .milliseconds(35),
+            diagnosticsLog: diagnostics
+        )
+        addTeardownBlock { await missingSupervisor.stop() }
+        await missingSupervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: try freePort()))
+        try await eventually { await missingSupervisor.runtime.phase == .crashed }
+
+        let configRecords = diagnostics.snapshot(limit: 100, component: .proxy).records
+        XCTAssertTrue(configRecords.contains { $0.operation == .configuration && $0.outcome == .failed && $0.level == .error && $0.code == .notFound })
+
+        let crashDir = try temporaryDirectory()
+        let crashSupervisor = try fixtureSupervisor(
+            crashDir,
+            keys: TestGatewayKeys(),
+            backoff: .milliseconds(300),
+            diagnosticsLog: diagnostics
+        )
+        addTeardownBlock { await crashSupervisor.stop() }
+        await crashSupervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: try freePort()))
+        try await eventually { await crashSupervisor.runtime.phase == .running }
+        let rawPID = await crashSupervisor.processIdentifier
+        let pid = try XCTUnwrap(rawPID)
+        XCTAssertEqual(kill(pid, SIGKILL), 0)
+        try await eventually {
+            diagnostics.snapshot(limit: 100, component: .proxy).records.contains {
+                $0.operation == .lifecycle && $0.outcome == .failed && $0.level == .error && $0.code == .unavailable
+            }
+        }
+
+        let crashRecords = diagnostics.snapshot(limit: 100, component: .proxy).records
+        XCTAssertTrue(crashRecords.contains { $0.operation == .lifecycle && $0.outcome == .failed && $0.level == .error && $0.code == .unavailable })
+    }
+
+    func testUnreachableConfirmationUsesShortDefaultDelayInsteadOfPollSchedule() {
+        var schedule = GatewayPollSchedule(interval: GatewayConfiguration.defaultPollSeconds)
+        let tick = Duration.milliseconds(150)
+
+        XCTAssertEqual(
+            GatewaySupervisor.nextProbeDelay(
+                identified: false,
+                status: .unreachable,
+                tick: tick,
+                probeDelayOverride: nil,
+                schedule: &schedule
+            ),
+            tick
+        )
+        XCTAssertEqual(
+            GatewaySupervisor.nextProbeDelay(
+                identified: true,
+                status: .reachable,
+                tick: tick,
+                probeDelayOverride: nil,
+                schedule: &schedule
+            ),
+            .seconds(30)
+        )
+        XCTAssertEqual(
+            GatewaySupervisor.nextProbeDelay(
+                identified: true,
+                status: .unreachable,
+                tick: tick,
+                probeDelayOverride: nil,
+                schedule: &schedule
+            ),
+            .seconds(2)
+        )
+        XCTAssertEqual(
+            GatewaySupervisor.nextProbeDelay(
+                identified: true,
+                status: .unreachable,
+                tick: tick,
+                probeDelayOverride: nil,
+                schedule: &schedule
+            ),
+            .seconds(2)
+        )
+        XCTAssertEqual(
+            GatewaySupervisor.nextProbeDelay(
+                identified: true,
+                status: .reachable,
+                tick: tick,
+                probeDelayOverride: nil,
+                schedule: &schedule
+            ),
+            .seconds(30)
+        )
+        XCTAssertEqual(
+            GatewaySupervisor.nextProbeDelay(
+                identified: true,
+                status: .managementKeyRejected,
+                tick: tick,
+                probeDelayOverride: nil,
+                schedule: &schedule
+            ),
+            .seconds(GatewayPollSchedule.maximumDelay)
+        )
+        XCTAssertEqual(
+            GatewaySupervisor.nextProbeDelay(
+                identified: true,
+                status: .unreachable,
+                tick: tick,
+                probeDelayOverride: .milliseconds(30),
+                schedule: &schedule
+            ),
+            .milliseconds(30)
+        )
+    }
+
+    func testImmediatePostStartupWedgeEscalatesBackoff() async throws {
+        let directory = try temporaryDirectory()
+        let diagnostics = DiagnosticsLog(url: try temporaryDirectory().appendingPathComponent("diagnostics.jsonl"))
+        let probe = TestGatewayProbe(
+            responses: [
+                GatewaySnapshot(status: .reachable, version: "v8.1.8"),
+                GatewaySnapshot(status: .unreachable),
+                GatewaySnapshot(status: .reachable, version: "v8.1.8"),
+                GatewaySnapshot(status: .unreachable),
+            ],
+            fallback: GatewaySnapshot(status: .reachable, version: "v8.1.8")
+        )
+        let supervisor = try fixtureSupervisor(
+            directory,
+            keys: TestGatewayKeys(),
+            backoff: .milliseconds(300),
+            probe: { _ in probe.next() },
+            probeDelayOverride: .milliseconds(650),
+            unhealthyProbeThreshold: 1,
+            backoffResetWindow: .milliseconds(500),
+            diagnosticsLog: diagnostics
+        )
+        addTeardownBlock { await supervisor.stop() }
+        await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: try freePort()))
+        try await eventually(timeout: .seconds(8)) {
+            let phase = await supervisor.runtime.phase
+            return probe.callIndex() >= 5 && phase == .running
+        }
+
+        let times = probe.timestamps()
+        XCTAssertGreaterThanOrEqual(times.count, 5)
+        let firstRestartGap = times[1].duration(to: times[2])
+        let secondRestartGap = times[3].duration(to: times[4])
+        XCTAssertGreaterThanOrEqual(firstRestartGap, .milliseconds(250))
+        XCTAssertGreaterThanOrEqual(
+            secondRestartGap,
+            .milliseconds(550),
+            "an immediate post-startup wedge must escalate backoff even when the first failure poll runs after the reset window"
+        )
+        let retryRecords = diagnostics.snapshot(limit: 100, component: .proxy).records.filter {
+            $0.operation == .lifecycle && $0.outcome == .retrying && $0.code == .unavailable
+        }
+        XCTAssertEqual(retryRecords.count, 2)
+    }
+
+    func testHungThenCrashingChildEscalatesBackoff() async throws {
+        let directory = try temporaryDirectory()
+        let supervisor = try fixtureSupervisor(
+            directory,
+            keys: TestGatewayKeys(),
+            backoff: .milliseconds(350),
+            probe: { _ in GatewaySnapshot(status: .reachable, version: "v8.1.8") },
+            probeDelayOverride: .seconds(10),
+            backoffResetWindow: .milliseconds(500)
+        )
+        addTeardownBlock { await supervisor.stop() }
+        await supervisor.configure(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: try freePort()))
+        try await eventually { await supervisor.runtime.phase == .running }
+        let rawFirstPID = await supervisor.processIdentifier
+        let firstPID = try XCTUnwrap(rawFirstPID)
+
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(kill(firstPID, SIGKILL), 0)
+        try await eventually(timeout: .seconds(6)) {
+            let pid = await supervisor.processIdentifier
+            let phase = await supervisor.runtime.phase
+            return phase == .running && pid != nil && pid != firstPID
+        }
+        let rawSecondPID = await supervisor.processIdentifier
+        let secondPID = try XCTUnwrap(rawSecondPID)
+
+        try await Task.sleep(for: .milliseconds(600))
+        let secondKillAt = ContinuousClock.now
+        XCTAssertEqual(kill(secondPID, SIGKILL), 0)
+        try await eventually(timeout: .seconds(6)) {
+            let pid = await supervisor.processIdentifier
+            let phase = await supervisor.runtime.phase
+            return phase == .running && pid != nil && pid != secondPID
+        }
+        let thirdStartAt = ContinuousClock.now
+        XCTAssertGreaterThanOrEqual(
+            secondKillAt.duration(to: thirdStartAt),
+            .milliseconds(650),
+            "a hung child crashing after the reset window without another healthy probe must escalate backoff"
+        )
     }
 
     func testOnlyServerChildReceivesLaunchSecretsAndStderrRedactsThem() async throws {
@@ -142,7 +603,8 @@ final class GatewaySupervisorTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
         let supervisor = GatewaySupervisor(
             dataDirectory: directory, binary: fixture, keys: keys,
-            probe: { _ in .init(status: .reachable) }
+            probe: { _ in .init(status: .reachable) },
+            diagnosticsLog: DiagnosticsLog(url: directory.appendingPathComponent("diagnostics.jsonl"))
         )
         addTeardownBlock { await supervisor.stop() }
         await supervisor.configure(.init(embeddedGatewayEnabled: true, port: try freePort()))
@@ -192,7 +654,8 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertTrue(FileManager.default.isExecutableFile(atPath: binary.path))
         let directory = try temporaryDirectory()
         let keys = TestGatewayKeys()
-        let supervisor = GatewaySupervisor(dataDirectory: directory, binary: binary, keys: keys)
+        let supervisor = GatewaySupervisor(dataDirectory: directory, binary: binary, keys: keys,
+                                           diagnosticsLog: DiagnosticsLog(url: directory.appendingPathComponent("diagnostics.jsonl")))
         addTeardownBlock { await supervisor.stop() }
         let port = try freePort()
         let settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port, engine: .gateway)
@@ -339,7 +802,8 @@ final class GatewaySupervisorTests: XCTestCase {
         guard canBindLoopback(port: 1455) else { throw XCTSkip("Codex’s registered callback port is already in use.") }
         let directory = try temporaryDirectory()
         let keys = TestGatewayKeys()
-        let supervisor = GatewaySupervisor(dataDirectory: directory, binary: URL(fileURLWithPath: binaryPath), keys: keys)
+        let supervisor = GatewaySupervisor(dataDirectory: directory, binary: URL(fileURLWithPath: binaryPath), keys: keys,
+                                           diagnosticsLog: DiagnosticsLog(url: directory.appendingPathComponent("diagnostics.jsonl")))
         addTeardownBlock { await supervisor.stop() }
         let port = try freePort()
         let settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: port)
@@ -423,15 +887,25 @@ final class GatewaySupervisorTests: XCTestCase {
     }
 
     private func fixtureSupervisor(_ directory: URL, keys: TestGatewayKeys,
-                                   backoff: Duration = .milliseconds(100)) throws -> GatewaySupervisor {
+                                   backoff: Duration = .milliseconds(100),
+                                   probe: @escaping GatewaySupervisor.Probe = { _ in GatewaySnapshot(status: .reachable, version: "v8.1.8") },
+                                   probeDelayOverride: Duration? = nil,
+                                   unhealthyProbeThreshold: Int = 3,
+                                   backoffResetWindow: Duration = .seconds(30),
+                                   diagnosticsLog: DiagnosticsLog? = nil) throws -> GatewaySupervisor {
         let fixture = directory.deletingLastPathComponent().appendingPathComponent("test-gateway-\(UUID().uuidString)")
         try Data("#!/bin/sh\nexec /bin/sleep 60\n".utf8).write(to: fixture)
         addTeardownBlock { try FileManager.default.removeItem(at: fixture) }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fixture.path)
+        let log = diagnosticsLog ?? DiagnosticsLog(url: directory.appendingPathComponent("diagnostics.jsonl"))
         return GatewaySupervisor(dataDirectory: directory, binary: fixture, keys: keys,
                                  hash: { _, _, _ in Self.fakeHash },
-                                 probe: { _ in GatewaySnapshot(status: .reachable, version: "v8.1.8") },
-                                 initialBackoff: backoff)
+                                 probe: probe,
+                                 initialBackoff: backoff,
+                                 probeDelayOverride: probeDelayOverride,
+                                 unhealthyProbeThreshold: unhealthyProbeThreshold,
+                                 backoffResetWindow: backoffResetWindow,
+                                 diagnosticsLog: log)
     }
 
     private func eventually(timeout: Duration = .seconds(4), condition: () async -> Bool) async throws {
@@ -532,5 +1006,73 @@ private final class TestGatewayKeys: EmbeddedGatewayKeyStore, @unchecked Sendabl
             clientSaveCount += 1
             return key
         }
+    }
+}
+
+private final class TestGatewayProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var responses: [GatewaySnapshot]
+    private var fallback: GatewaySnapshot
+    private var count = 0
+    private var callTimestamps: [ContinuousClock.Instant] = []
+
+    init(responses: [GatewaySnapshot] = [], fallback: GatewaySnapshot) {
+        self.responses = responses
+        self.fallback = fallback
+    }
+
+    func callIndex() -> Int {
+        lock.withLock { count }
+    }
+
+    func timestamps() -> [ContinuousClock.Instant] {
+        lock.withLock { callTimestamps }
+    }
+
+    func next() -> GatewaySnapshot {
+        lock.withLock {
+            count += 1
+            callTimestamps.append(.now)
+            if !responses.isEmpty { return responses.removeFirst() }
+            return fallback
+        }
+    }
+
+    func setFallback(_ snapshot: GatewaySnapshot) {
+        lock.withLock { fallback = snapshot }
+    }
+}
+
+private actor TestProbeGate {
+    private var held = false
+    private var released = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func hold() async {
+        held = true
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func isHeld() -> Bool { held }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private enum TestProbeOrigin {
+    enum Kind: Sendable { case monitor, refresh }
+    @TaskLocal static var current: Kind = .monitor
+}
+
+private actor TestMonitorProbeCounter {
+    private var count = 0
+
+    func next() -> Int {
+        count += 1
+        return count
     }
 }

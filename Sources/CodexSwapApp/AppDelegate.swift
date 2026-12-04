@@ -57,10 +57,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         static let openBoardAction = "OPEN_TASK_BOARD"
     }
 
+    private enum GatewayNotification {
+        static let restoreFailureCategory = "LOCAL_PROXY_RESTORE_FAILURE"
+        static let openGatewaySettingsAction = "OPEN_GATEWAY_SETTINGS"
+    }
+
     private lazy var engine = AppEngine(settingsStore: SettingsStoreBridge.shared, gatewaySupervisor: gateway.supervisor)
     private lazy var cutover = CutoverOrchestrator.production(engine: engine, gateway: gateway.supervisor)
+    private var startupTask: Task<Void, Never>?
     private var cutoverCommands: Task<Void, Never>?
     private var cutoverActive = false
+    private var cutoverPromptActive = false
+    private var cutoverProgress: Task<Void, Never>?
+    private var quitBlockedAlertVisible = false
     private var preparingToTerminate = false
     /// The engine owns the live store internally. This app-side handle uses the
     /// same default persistence path for settings-only writes until the engine
@@ -100,6 +109,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings,
             actions: makeTaskBoardActions()
         )
+        gateway.onRuntimeChange = { [weak self] in self?.rebuildMenu() }
+        gateway.cutoverControls = GatewayViewModel.CutoverControls(
+            refresh: { [weak self] in self?.refreshCutoverPlan() },
+            apply: { [weak self] in self?.confirmCutoverApply() },
+            rollback: { [weak self] confirm in self?.requestCutoverRollback(confirm: confirm) },
+            retryLocalProxyRestore: { [weak self] in self?.retryLocalProxyRestore() },
+            openDiagnostics: { [weak self] in self?.presentSettings(pane: .diagnostics) }
+        )
         gateway.start(allowsGatewayStartup: cutover.allowsGatewayStartup())
         rebuildMenu()
 
@@ -128,32 +145,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        Task { @MainActor in
-            await engine.setEventHandler { [weak self] event in
+        startupTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.startupTask = nil }
+            await self.engine.setEventHandler { [weak self] event in
                 Task { @MainActor in self?.handle(event: event) }
             }
-            do { try await engine.start() } catch {
+            do { try await self.engine.start() } catch {
                 self.notify(title: "CodexSwap", body: "Failed to start proxy: \(error.localizedDescription)")
             }
-            if self.latest.accounts.isEmpty {
+            // Accept `swapd agent cutover` requests before the slower account
+            // import and local-proxy restore so the CLI never waits out startup.
+            self.startCutoverCommands()
+            // `latest` is still the empty launch placeholder here; read the real
+            // engine state first so gateway mode (no legacy store) is not mistaken
+            // for an empty legacy roster and Settings still gets its snapshot.
+            await self.refreshSnapshot()
+            if !Task.isCancelled, !self.preparingToTerminate,
+               self.latest.routingEngine == .legacy, self.latest.accounts.isEmpty {
                 await self.engine.importAccounts()
-                await self.refreshSnapshot()
-            } else {
+            }
+            if !Task.isCancelled, !self.preparingToTerminate {
                 await self.refreshSettingsSnapshot()
             }
-            do { try await self.cutover.restoreAppliedLocalProxy() }
-            catch { self.notify(title: "Embedded engine", body: "The bundled local proxy could not be restored. Check the cutover plan before retrying.") }
-            self.startCutoverCommands()
+            if !Task.isCancelled, !self.preparingToTerminate, !self.cutoverActive {
+                do {
+                    try await self.cutover.restoreAppliedLocalProxy()
+                    self.gateway.setLocalProxyRestoreError(nil)
+                    self.rebuildMenu()
+                } catch {
+                    if !Task.isCancelled, !self.preparingToTerminate {
+                        if let copy = CutoverPresentation.localProxyRestoreFailureCopy(for: error) {
+                            self.gateway.setLocalProxyRestoreError(copy)
+                            self.rebuildMenu()
+                            self.notify(
+                                title: "Embedded engine",
+                                body: "The bundled local proxy could not be restored. Open Gateway settings to review the engine switch before retrying.",
+                                category: GatewayNotification.restoreFailureCategory
+                            )
+                        } else {
+                            self.gateway.setLocalProxyRestoreError(nil)
+                            self.rebuildMenu()
+                        }
+                    }
+                }
+            }
+            if !Task.isCancelled, !self.preparingToTerminate, !self.cutoverActive, !self.cutover.allowsGatewayStartup() {
+                self.refreshCutoverPlan()
+            }
         }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !cutoverActive else { return .terminateCancel }
+        guard !cutoverActive else {
+            Task { @MainActor [weak self] in self?.presentQuitBlockedAlert() }
+            return .terminateCancel
+        }
         if preparingToTerminate { return .terminateLater }
         preparingToTerminate = true
+        startupTask?.cancel()
         cutoverCommands?.cancel()
-        Task { @MainActor in
-            await cutover.shutdownLocalProxy()
+        Task { @MainActor [weak self] in
+            guard let self else {
+                sender.reply(toApplicationShouldTerminate: true)
+                return
+            }
+            await self.cutover.shutdownLocalProxyForTermination()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -161,16 +218,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         let gatewaySupervisor = gateway.prepareForQuit()
+        startupTask?.cancel()
+        cutoverCommands?.cancel()
+        cutoverProgress?.cancel()
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
+        // The engine, gateway and bundled local proxy stop concurrently within one bounded wait.
         let sem = DispatchSemaphore(value: 0)
-        Task.detached { [engine, gatewaySupervisor] in
+        Task.detached { [engine, gatewaySupervisor, cutover] in
             async let gatewayShutdown: Void = gatewaySupervisor.stop()
+            async let localProxyShutdown: Void = cutover.shutdownLocalProxyForTermination()
             await engine.stop()
             await gatewayShutdown
+            await localProxyShutdown
             sem.signal()
         }
-        let shutdown = sem.wait(timeout: .now() + 2)
+        let shutdown = sem.wait(timeout: .now() + 5)
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: shutdown == .success ? .succeeded : .failed, level: shutdown == .success ? .info : .error, code: shutdown == .success ? .none : .timeout)
     }
 
@@ -210,50 +273,294 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func runCutover(_ operation: CutoverOperation) async -> CutoverPlan {
-        if operation == .plan { return await cutover.run(operation) }
+    private func runCutover(
+        _ operation: CutoverOperation,
+        expectingLocalProxyAdoptionOnly: Bool = false
+    ) async -> CutoverPlan {
+        if operation == .plan {
+            if cutoverActive, let progress = cutover.activeProgress() { return progress }
+            let plan = await cutover.run(operation)
+            if !cutoverActive {
+                gateway.updateCutover(plan: plan)
+                rebuildMenu()
+            }
+            return plan
+        }
         if cutoverActive || preparingToTerminate { return .busy(operation) }
         cutoverActive = true
-        defer { cutoverActive = false }
+        gateway.setCutoverOperation(operation)
+        rebuildMenu()
+        if let pendingStartup = startupTask {
+            await pendingStartup.value
+        }
+        if preparingToTerminate {
+            cutoverActive = false
+            gateway.setCutoverOperation(nil)
+            rebuildMenu()
+            return .busy(operation)
+        }
         await gateway.pauseForCutover()
-        let result = await cutover.run(operation)
-        gateway.reloadAfterCutover(allowsGatewayStartup: cutover.allowsGatewayStartup())
+        cutoverProgress = startCutoverProgressUpdates()
+        let result = await cutover.run(
+            operation,
+            expectingLocalProxyAdoptionOnly: expectingLocalProxyAdoptionOnly
+        )
+        cutoverProgress?.cancel()
+        cutoverProgress = nil
+        cutoverActive = false
+        gateway.setCutoverOperation(nil)
+        gateway.updateCutover(plan: result)
+        gateway.reloadAfterCutover(
+            allowsGatewayStartup: cutover.allowsGatewayStartup(),
+            clearLocalProxyRestoreError: CutoverPresentation.shouldClearLocalProxyRestoreError(after: result)
+        )
         await refreshSnapshot()
         return result
     }
 
-    @objc private func showCutoverConfirmation() {
-        Task { @MainActor in
-            let plan = await cutover.run(.plan)
-            presentSettings(pane: .gateway)
-            guard let window = settingsWindowController?.window, window.attachedSheet == nil else { return }
-            let alert = NSAlert()
-            alert.messageText = "Switch to embedded engine?"
-            if let failure = plan.failureCode {
-                alert.informativeText = "The cutover needs attention (\(failure)). Use swapd agent cutover plan for details."
-                alert.addButton(withTitle: "OK")
-                _ = await alert.beginSheetModal(for: window)
-                return
+    /// The orchestrator journals each step; reading active progress directly from the
+    /// journal gives live step updates without running `prepare()` or writing logs.
+    private func startCutoverProgressUpdates() -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
+                guard let self, self.cutoverActive else { return }
+                guard let plan = self.cutover.activeProgress() else { continue }
+                guard !Task.isCancelled, self.cutoverActive else { return }
+                self.gateway.updateCutover(plan: plan)
             }
-            if plan.status == .planned, plan.accounts.conflict > 0 || plan.accounts.alreadyPresent > 0 || plan.accounts.ready == 0 {
-                alert.informativeText = "Resolve existing gateway credentials and import conflicts first. Use swapd agent cutover plan to inspect the counts."
-                alert.addButton(withTitle: "OK")
-                _ = await alert.beginSheetModal(for: window)
-                return
-            }
-            guard plan.status == .planned || plan.status == .applying else { return }
-            let steps = plan.steps.map { "• \($0.title)" }.joined(separator: "\n")
-            alert.informativeText = steps + "\n\n" + CutoverPlan.rotationNotice
-            alert.addButton(withTitle: "Switch Engine")
-            alert.addButton(withTitle: "Cancel")
-            guard await alert.beginSheetModal(for: window) == .alertFirstButtonReturn else { return }
-            let result = await runCutover(.apply)
-            let outcome = NSAlert()
-            outcome.messageText = result.status == .applied ? "Embedded engine enabled" : "Cutover needs attention"
-            outcome.informativeText = "State: \(result.status.rawValue)" + (result.failureCode.map { " (\($0))" } ?? "")
-            outcome.addButton(withTitle: "OK")
-            _ = await outcome.beginSheetModal(for: window)
         }
+    }
+
+    private func retryLocalProxyRestore() {
+        guard !cutoverActive, !preparingToTerminate, !gateway.retryingLocalProxyRestore else { return }
+        gateway.setRetryingLocalProxyRestore(true)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.gateway.setRetryingLocalProxyRestore(false) }
+            guard !self.cutoverActive, !self.preparingToTerminate else { return }
+            do {
+                try await self.cutover.restoreAppliedLocalProxy()
+                self.gateway.setLocalProxyRestoreError(nil)
+                self.rebuildMenu()
+            } catch {
+                guard !Task.isCancelled, !self.preparingToTerminate else { return }
+                if let copy = CutoverPresentation.localProxyRestoreFailureCopy(for: error) {
+                    self.gateway.setLocalProxyRestoreError(copy)
+                    self.rebuildMenu()
+                } else {
+                    self.gateway.setLocalProxyRestoreError(nil)
+                    self.refreshCutoverPlan()
+                }
+            }
+        }
+    }
+
+    private func refreshCutoverPlan() {
+        guard !cutoverActive else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let plan = await self.cutover.run(.plan)
+            guard !self.cutoverActive else { return }
+            self.gateway.updateCutover(plan: plan)
+            self.rebuildMenu()
+        }
+    }
+
+    @objc private func showEngineManagement() {
+        presentSettings(pane: .gateway)
+        refreshCutoverPlan()
+    }
+
+    /// Every path ends in visible feedback: a sheet on Settings when possible,
+    /// otherwise an app-modal alert.
+    private func presentCutoverAlert(_ alert: NSAlert) async -> NSApplication.ModalResponse {
+        if let window = settingsWindowController?.window, window.isVisible, window.attachedSheet == nil {
+            return await alert.beginSheetModal(for: window)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
+    }
+
+    private func presentCutoverInfo(title: String, message: String) async {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        _ = await presentCutoverAlert(alert)
+    }
+
+    private static func secondaryAccessory(title: String, body: String, monospaced: Bool) -> NSView {
+        let field = NSTextField(wrappingLabelWithString: "\(title)\n\(body)")
+        field.isSelectable = true
+        field.font = monospaced
+            ? NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+            : NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        field.textColor = .secondaryLabelColor
+        field.preferredMaxLayoutWidth = 320
+        field.frame = NSRect(x: 0, y: 0, width: 320, height: ceil(field.fittingSize.height))
+        return field
+    }
+
+    private func presentCutoverOutcome(_ result: CutoverPlan) async -> Bool {
+        let outcome = CutoverPresentation.outcome(for: result)
+        let alert = NSAlert()
+        alert.alertStyle = outcome.succeeded ? .informational : .warning
+        alert.messageText = outcome.title
+        alert.informativeText = outcome.message
+        alert.accessoryView = Self.secondaryAccessory(title: "Technical details", body: outcome.details, monospaced: true)
+        alert.addButton(withTitle: "OK")
+        let canRetryRollback = result.status == .rollbackFailed || result.status == .rollingBack
+        if canRetryRollback { alert.addButton(withTitle: "Retry Rollback") }
+        if !outcome.succeeded { alert.addButton(withTitle: "Open Diagnostics") }
+        let response = await presentCutoverAlert(alert)
+        switch response {
+        case .alertSecondButtonReturn where canRetryRollback:
+            return true
+        case .alertSecondButtonReturn, .alertThirdButtonReturn:
+            presentSettings(pane: .diagnostics)
+            return false
+        default:
+            return false
+        }
+    }
+
+    private func runCutoverWithOutcome(
+        _ initialOperation: CutoverOperation,
+        expectingLocalProxyAdoptionOnly: Bool = false
+    ) async {
+        var operation: CutoverOperation? = initialOperation
+        var localProxyAdoptionOnly = expectingLocalProxyAdoptionOnly
+        while let current = operation {
+            let result = await runCutover(
+                current,
+                expectingLocalProxyAdoptionOnly: current == .rollback && localProxyAdoptionOnly
+            )
+            if await presentCutoverOutcome(result) {
+                operation = .rollback
+                localProxyAdoptionOnly = localProxyAdoptionOnly || CutoverPresentation.isActiveLocalProxyAdoption(result)
+            } else {
+                operation = nil
+            }
+        }
+    }
+
+    private func confirmCutoverApply() {
+        presentSettings(pane: .gateway)
+        guard !cutoverPromptActive else { return }
+        cutoverPromptActive = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.cutoverPromptActive = false }
+            guard !self.cutoverActive else {
+                await self.presentCutoverInfo(
+                    title: "An engine switch is already running",
+                    message: "\(CutoverPresentation.switchingLockReason) Progress is shown in Settings › Gateway."
+                )
+                return
+            }
+            let plan = await self.cutover.run(.plan)
+            guard !self.cutoverActive else { return }
+            self.gateway.updateCutover(plan: plan)
+            self.rebuildMenu()
+            switch plan.status {
+            case .applied:
+                await self.presentCutoverInfo(
+                    title: "The embedded engine is already active",
+                    message: "Codex already routes through the embedded engine. To go back, use Roll Back to Legacy Routing in Settings › Gateway."
+                )
+                return
+            case .rollingBack, .rollbackFailed:
+                if await self.presentCutoverOutcome(plan) {
+                    await self.runCutoverWithOutcome(
+                        .rollback,
+                        expectingLocalProxyAdoptionOnly: CutoverPresentation.isActiveLocalProxyAdoption(plan)
+                    )
+                }
+                return
+            case .planned, .rolledBack, .applying:
+                break
+            }
+            if plan.status != .applying, plan.failureCode != nil {
+                if await self.presentCutoverOutcome(plan) {
+                    await self.runCutoverWithOutcome(
+                        .rollback,
+                        expectingLocalProxyAdoptionOnly: CutoverPresentation.isActiveLocalProxyAdoption(plan)
+                    )
+                }
+                return
+            }
+            if plan.status != .applying, let reason = CutoverPresentation.blockedReason(for: plan) {
+                await self.presentCutoverInfo(title: "Resolve accounts before switching", message: reason)
+                return
+            }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = CutoverPresentation.applyConfirmationTitle(for: plan)
+            alert.informativeText = CutoverPresentation.applyConfirmationMessage(plan)
+            if !plan.steps.isEmpty {
+                alert.accessoryView = Self.secondaryAccessory(
+                    title: "What happens", body: CutoverPresentation.stepsList(plan), monospaced: false
+                )
+            }
+            let cancel = alert.addButton(withTitle: "Cancel")
+            cancel.keyEquivalent = "\u{1b}"
+            let confirm = alert.addButton(withTitle: CutoverPresentation.applyConfirmationButtonTitle(for: plan))
+            confirm.keyEquivalent = ""
+            confirm.hasDestructiveAction = true
+            guard await self.presentCutoverAlert(alert) == .alertSecondButtonReturn else { return }
+            await self.runCutoverWithOutcome(.apply)
+        }
+    }
+
+    private func requestCutoverRollback(confirm: Bool) {
+        presentSettings(pane: .gateway)
+        guard !cutoverPromptActive else { return }
+        cutoverPromptActive = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.cutoverPromptActive = false }
+            guard !self.cutoverActive else {
+                await self.presentCutoverInfo(
+                    title: "An engine switch is already running",
+                    message: "\(CutoverPresentation.switchingLockReason) Progress is shown in Settings › Gateway."
+                )
+                return
+            }
+            let plan = self.gateway.cutoverPlan
+            let expectingLocalProxyAdoptionOnly = plan.map(CutoverPresentation.isActiveLocalProxyAdoption) == true
+            if confirm {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = CutoverPresentation.rollbackConfirmationTitle(for: plan)
+                alert.informativeText = CutoverPresentation.rollbackConfirmationMessage(for: plan)
+                let cancel = alert.addButton(withTitle: "Cancel")
+                cancel.keyEquivalent = "\u{1b}"
+                let rollBack = alert.addButton(withTitle: "Roll Back")
+                rollBack.keyEquivalent = ""
+                rollBack.hasDestructiveAction = true
+                guard await self.presentCutoverAlert(alert) == .alertSecondButtonReturn else { return }
+            }
+            await self.runCutoverWithOutcome(
+                .rollback,
+                expectingLocalProxyAdoptionOnly: expectingLocalProxyAdoptionOnly
+            )
+        }
+    }
+
+    private func presentQuitBlockedAlert() {
+        guard cutoverActive, !quitBlockedAlertVisible else { return }
+        quitBlockedAlertVisible = true
+        defer { quitBlockedAlertVisible = false }
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "CodexSwap can't quit while the engine switch runs"
+        alert.informativeText = "Quitting now could leave Codex routing half-switched. Quit again after the switch finishes or rolls back; progress is shown in Settings › Gateway."
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Show Progress")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn { presentSettings(pane: .gateway) }
     }
 
     // MARK: - Subagent policy
@@ -624,25 +931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateStatusIcon()
         menu.removeAllItems()
 
-        let statusTitle: String
-        if let port = latest.proxyURL?.port {
-            switch latest.routingState {
-            case .disabled:
-                statusTitle = "● Proxy Ready — routing disabled"
-            case .needsRepair:
-                statusTitle = "⚠ Proxy Ready — routing needs repair"
-            case .enabled:
-                if latest.servedCount == 0 {
-                    statusTitle = "● Ready — waiting for Codex on :\(port)"
-                } else if let last = latest.lastActivityAt, Date().timeIntervalSince(last) < 90 {
-                    statusTitle = "● Working — \(latest.lastActivityAlias ?? "account") · \(Self.ago(last))"
-                } else {
-                    statusTitle = "● Ready — idle · \(latest.servedCount) served"
-                }
-            }
-        } else {
-            statusTitle = "○ Offline — proxy not running"
-        }
+        let statusTitle = menuStatusPresentation().summaryTitle
         let activeAccounts = AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
         let archivedAccounts = latest.accounts.filter(\.isArchived)
         let activeAlias = latest.activeAlias.flatMap { alias in
@@ -737,8 +1026,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        let embeddedRouting = latest.routingEngine == .gateway
         if activeAccounts.isEmpty {
-            let empty = NSMenuItem(title: "No accounts — open Settings to add one", action: nil, keyEquivalent: "")
+            let emptyTitle = embeddedRouting
+                ? "No accounts — add one under Providers below"
+                : "No accounts — open Settings to add one"
+            let empty = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
             empty.isEnabled = false
             menu.addItem(empty)
         }
@@ -752,13 +1045,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Routing-disabled accounts stay out of the rotation list; they get their own submenu.
         let activeRoster = rankedAccounts.filter(\.routingEnabled)
         let pausedRoster = rankedAccounts.filter { !$0.routingEnabled }
+        if embeddedRouting, !activeRoster.isEmpty {
+            // Rows stay visible in embedded mode so the roster never vanishes
+            // unexpectedly; this caption explains why they cannot be selected.
+            let caption = NSMenuItem(title: GatewayMenuPresentation.legacyRosterCaption, action: nil, keyEquivalent: "")
+            caption.isEnabled = false
+            menu.addItem(caption)
+        }
         for (index, acc) in activeRoster.enumerated() {
             let row = MenuAccountRow(
                 rank: index + 1,
                 alias: acc.alias,
                 isActive: acc.alias == selectionPresentation.displayedAlias,
                 isSticky: acc.alias == latest.stickyAlias,
-                isEnabled: true,
+                isEnabled: !embeddedRouting,
                 needsLogin: acc.needsLogin,
                 isDraining: activeAliases.contains(acc.alias) && latest.drainingAliases.contains(acc.alias),
                 cooldownUntil: acc.cooldownUntil(now: Date()),
@@ -767,7 +1067,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     UsageAnalytics.costAvailability($0) == .complete ? UsageAnalytics.estimatedCost($0) : nil
                 },
                 usageLimitSettings: acc.usageLimitSettings,
-                selectionLabel: acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"
+                selectionLabel: acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks",
+                disabledReason: embeddedRouting ? GatewayMenuPresentation.legacyRowDisabledReason : nil
             )
             let item = NSMenuItem(title: label(for: acc), action: nil, keyEquivalent: "")
             let alias = acc.alias
@@ -813,8 +1114,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         menu.addItem(.separator())
-        GatewayMenuPresentation(gateway.snapshot).append(to: menu, model: gateway)
-        if latest.routingEngine == .legacy { addAction("Switch to embedded engine…", #selector(showCutoverConfirmation)) }
+        GatewayMenuPresentation(
+            gateway.snapshot,
+            phase: gateway.runtime.phase,
+            engine: latest.routingEngine,
+            settingsLocked: gateway.cutoverSettingsLocked
+        ).append(to: menu, model: gateway) { [weak self] action in
+            self?.performProvidersRecovery(action)
+        }
+        let engineItem = NSMenuItem(
+            title: CutoverPresentation.engineMenuTitle(engine: latest.routingEngine, cutoverActive: cutoverActive),
+            action: cutoverActive ? nil : #selector(showEngineManagement),
+            keyEquivalent: ""
+        )
+        engineItem.target = self
+        engineItem.isEnabled = !cutoverActive
+        if cutoverActive { engineItem.toolTip = CutoverPresentation.switchingLockReason }
+        menu.addItem(engineItem)
         menu.addItem(.separator())
         let detailsItem = NSMenuItem(title: "Routing & Task Details", action: nil, keyEquivalent: "")
         detailsItem.submenu = details
@@ -840,6 +1156,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         quitItem.keyEquivalentModifierMask = [.command]
         menu.addItem(quitItem)
+    }
+
+    private func performProvidersRecovery(_ action: ProvidersRecoveryAction) {
+        switch action {
+        case .restartGateway:
+            guard !gateway.cutoverSettingsLocked else {
+                presentSettings(pane: .gateway)
+                return
+            }
+            gateway.restart()
+        case .openGatewaySettings:
+            presentSettings(pane: .gateway)
+        case .diagnostics:
+            presentSettings(pane: .diagnostics)
+        }
     }
 
     private func label(for acc: Account) -> String {
@@ -1101,6 +1432,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleTaskNotification(action: String, taskID: UUID) async {
+        guard action == UNNotificationDefaultActionIdentifier
+            || action == TaskNotification.openBoardAction
+            || action == TaskNotification.openLogAction
+            || action == TaskNotification.retryAction else { return }
         await refreshSnapshot()
         guard focusTaskBoard(taskID: taskID) != .missing else {
             taskBoardViewModel.showTaskNoLongerExists()
@@ -1125,6 +1460,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default:
             break
         }
+    }
+
+    private func openGatewaySettingsFromNotification() {
+        presentSettings(pane: .gateway)
+        refreshCutoverPlan()
     }
 
     @objc private func showSettings() {
@@ -1453,10 +1793,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 
     private func updateSettings(_ mutate: @escaping @Sendable (inout Settings) -> Void) {
-        Task {
-            let previousSettings = settings
-            settings = await SettingsStoreBridge.update(mutate)
-            await engine.settingsDidChange(from: previousSettings, to: settings) { @MainActor [weak self] in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let previousSettings = self.settings
+            self.settings = await SettingsStoreBridge.update(mutate)
+            let updatedSettings = self.settings
+            let engine = self.engine
+            await engine.settingsDidChange(from: previousSettings, to: updatedSettings) { @MainActor [weak self] in
                 await self?.refreshSnapshot()
             }
             Task { await engine.automationTick() }
@@ -1497,7 +1840,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             title: "Open Board",
             options: [.foreground]
         )
+        let openGatewaySettings = UNNotificationAction(
+            identifier: GatewayNotification.openGatewaySettingsAction,
+            title: "Open Gateway Settings",
+            options: [.foreground]
+        )
         center.setNotificationCategories([
+            UNNotificationCategory(
+                identifier: GatewayNotification.restoreFailureCategory,
+                actions: [openGatewaySettings],
+                intentIdentifiers: []
+            ),
             UNNotificationCategory(
                 identifier: TaskNotification.failureCategory,
                 actions: [openLog, retry],
@@ -1546,19 +1899,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return "\(seconds / 3_600)h \((seconds % 3_600) / 60)m"
     }
 
+    private func menuStatusPresentation() -> MenuStatusPresentation {
+        let activeAccounts = AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
+        let activeAliases = Set(activeAccounts.map(\.alias))
+        let pool = UsageAnalytics.poolSummary(
+            accounts: activeAccounts,
+            drainingAliases: latest.drainingAliases.intersection(activeAliases)
+        )
+        // Pool eligibility describes the legacy roster only.
+        let legacy = latest.routingEngine == .legacy
+        return MenuStatusPresentation(MenuStatusInput(
+            proxyPort: latest.proxyURL?.port,
+            routingState: latest.routingState,
+            servedCount: latest.servedCount,
+            lastActivityAt: latest.lastActivityAt,
+            lastActivityAlias: latest.lastActivityAlias,
+            tasksRunning: !latest.runningTaskIDs.isEmpty,
+            engine: latest.routingEngine,
+            gatewayEnabled: gateway.configuration.embeddedGatewayEnabled,
+            gatewayPhase: gateway.runtime.phase,
+            gatewayStatus: gateway.snapshot.status,
+            cutoverActive: cutoverActive,
+            cutoverStatus: gateway.cutoverPlan?.status,
+            settingsLocked: gateway.cutoverSettingsLocked,
+            localProxyRestoreFailed: gateway.localProxyRestoreError != nil,
+            accountCount: legacy ? pool.accountCount : 0,
+            eligibleAccountCount: legacy ? pool.eligibleCount : 0,
+            now: Date()
+        ))
+    }
+
     private func updateStatusIcon() {
-        guard let button = statusItem.button else { return }
-        let routingEnabled = latest.routingState == .enabled
-        let taskRunning = !latest.runningTaskIDs.isEmpty
-        let proxyWorking = routingEnabled && latest.isRunning
-            && latest.lastActivityAt.map { Date().timeIntervalSince($0) < 90 } == true
-        let working = proxyWorking || taskRunning
-        let name = taskRunning
-            ? "play.circle.fill"
-            : latest.isRunning ? "arrow.triangle.2.circlepath.circle.fill" : "arrow.triangle.2.circlepath.circle"
-        button.image = NSImage(systemSymbolName: name, accessibilityDescription: "CodexSwap")
-        button.image?.isTemplate = !working
-        button.contentTintColor = working ? .systemGreen : nil
+        guard let button = statusItem?.button else { return }
+        let status = menuStatusPresentation()
+        let image = NSImage(systemSymbolName: status.symbolName, accessibilityDescription: status.accessibilityDescription)
+        image?.isTemplate = status.usesTemplateImage
+        button.image = image
+        button.contentTintColor = status.tint.color
+        button.setAccessibilityLabel(status.accessibilityDescription)
+        button.toolTip = status.accessibilityDescription
     }
 
 }
@@ -1578,10 +1957,24 @@ extension AppDelegate: NSMenuDelegate {
 extension AppDelegate: UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .sound]
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        guard response.actionIdentifier != UNNotificationDismissActionIdentifier,
-              let rawTaskID = response.notification.request.content.userInfo[TaskNotification.taskIDKey] as? String,
+        guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return }
+        let content = response.notification.request.content
+        if content.categoryIdentifier == GatewayNotification.restoreFailureCategory {
+            guard response.actionIdentifier == UNNotificationDefaultActionIdentifier
+                || response.actionIdentifier == GatewayNotification.openGatewaySettingsAction else { return }
+            await openGatewaySettingsFromNotification()
+            return
+        }
+        guard let rawTaskID = content.userInfo[TaskNotification.taskIDKey] as? String,
               let taskID = UUID(uuidString: rawTaskID) else { return }
         await handleTaskNotification(action: response.actionIdentifier, taskID: taskID)
     }

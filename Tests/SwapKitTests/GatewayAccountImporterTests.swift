@@ -108,6 +108,158 @@ final class GatewayAccountImporterTests: XCTestCase {
                        .gatewayImport(.codexswap))
     }
 
+    func testGivenCodexSwapStoreEncodedWithCodexEncoderAndDatesWhenPlanningThenSucceeds() throws {
+        let directory = try fixtureDirectory()
+        let file = directory.appendingPathComponent("accounts.json")
+        let gateway = directory.appendingPathComponent("Gateway")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var account = Account(
+            alias: "dated",
+            email: "dated@example.test",
+            accountID: "acct-dated",
+            accessToken: secret,
+            refreshToken: "fixture-refresh",
+            idToken: "fixture-id",
+            disabledUntil: ["5h": now.addingTimeInterval(1_200)],
+            lastUsedAt: now.addingTimeInterval(-60),
+            usage: [UsageWindow(label: "5h", usedPercent: 30, windowSeconds: 18_000, resetAt: now.addingTimeInterval(3_600))],
+            routingPausedAt: now.addingTimeInterval(-300)
+        )
+        account.usageStats = UsageStats(totalRequests: 5, inputTokens: 120, outputTokens: 80, updatedAt: now)
+        account.usageHistory = [WindowSample(capturedAt: now, label: "5h", usedPercent: 30, resetAt: now.addingTimeInterval(3_600))]
+        account.lastServedByUs = now.addingTimeInterval(-120)
+        let bytes = try JSONEncoder.codex.encode(StoreData(accounts: [account]))
+        try bytes.write(to: file, options: .atomic)
+
+        let importer = GatewayAccountImporter(accountStoreFile: file, gatewayDataDirectory: gateway)
+        let plan = try importer.plan(.codexswap)
+        XCTAssertEqual(plan.report.accounts.count, 1)
+        XCTAssertEqual(plan.report.accounts.first?.disposition, .ready)
+        XCTAssertEqual(plan.report.accounts.first?.email, "dated@example.test")
+    }
+
+    func testGivenCodexBarWorkspaceAccountWhenPlanningAndApplyingThenPreservesWorkspaceAccountID() throws {
+        let directory = try fixtureDirectory()
+        let file = directory.appendingPathComponent("accounts.json")
+        let gateway = directory.appendingPathComponent("Gateway")
+        let managedHome = directory.appendingPathComponent("managed-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: managedHome, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+
+        let claim = Data(#"{"exp":4102444800,"chatgpt_account_id":"acct-personal","sub":"user-1"}"#.utf8)
+        let jwt = "synthetic.\(claim.base64EncodedString().replacingOccurrences(of: "=", with: "")).fixture"
+        let authURL = managedHome.appendingPathComponent("auth.json")
+        let authFile = CodexAuthFile(
+            tokens: CodexTokens(idToken: "fixture-id", accessToken: jwt, refreshToken: "fixture-refresh", accountId: "acct-personal"),
+            lastRefresh: "2026-12-01T00:00:00Z"
+        )
+        try JSONEncoder().encode(authFile).write(to: authURL, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: authURL.path)
+
+        let workspaceAccount = Account(
+            alias: "team-ws",
+            email: "workspace@example.test",
+            accountID: "ws-selected-team",
+            credentialAccountID: "acct-personal",
+            accessToken: jwt,
+            refreshToken: "fixture-refresh",
+            idToken: "fixture-id",
+            managedHomePath: managedHome.path
+        )
+        let unsafeWorkspaceAccount = Account(
+            alias: "unsafe-ws",
+            email: "unsafe@example.test",
+            accountID: "ws-bad\r\nheader",
+            credentialAccountID: "acct-unsafe",
+            accessToken: "fixture-unsafe-access",
+            refreshToken: "fixture-unsafe-refresh",
+            idToken: "fixture-unsafe-id"
+        )
+        let storeBytes = try JSONEncoder.codex.encode(StoreData(accounts: [workspaceAccount, unsafeWorkspaceAccount]))
+        try storeBytes.write(to: file, options: .atomic)
+
+        let importer = GatewayAccountImporter(accountStoreFile: file, gatewayDataDirectory: gateway)
+        let plan = try importer.plan(.codexswap)
+        XCTAssertEqual(plan.report.accounts.map(\.disposition), [.ready, .skipped])
+        XCTAssertEqual(plan.report.accounts.last?.reason, "invalidOAuthCredentials")
+        XCTAssertEqual(plan.cutoverEntries.count, 1)
+        XCTAssertEqual(plan.cutoverEntries.first?.codexID, "acct-personal")
+
+        let cutover = GatewayAccountImporter.CutoverContext(stoppedSource: .codexswap, stoppedGatewayDataDirectory: gateway)
+        XCTAssertEqual(try importer.apply(plan, cutover: cutover), 1)
+        let entryName = try XCTUnwrap(plan.cutoverEntries.first?.name)
+        let written = try Data(contentsOf: gateway.appendingPathComponent("auth").appendingPathComponent(entryName))
+        let record = try XCTUnwrap(JSONSerialization.jsonObject(with: written) as? [String: Any])
+        XCTAssertEqual(record["type"] as? String, "codex")
+        XCTAssertEqual(record["account_id"] as? String, "ws-selected-team")
+        XCTAssertEqual(record["access_token"] as? String, jwt)
+        XCTAssertEqual(record["refresh_token"] as? String, "fixture-refresh")
+    }
+
+    func testGivenExternalAuthDirWithDuplicateCodexIDWhenPlanningThenMarksBothConflictDuplicateAccount() throws {
+        let directory = try fixtureDirectory()
+        let source = directory.appendingPathComponent("external")
+        let gateway = directory.appendingPathComponent("Gateway")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+
+        let claim = Data(#"{"exp":4102444800,"chatgpt_account_id":"acct-shared-dup","sub":"user-dup"}"#.utf8)
+        let jwt = "synthetic.\(claim.base64EncodedString().replacingOccurrences(of: "=", with: "")).fixture"
+        try put(
+            Data(#"{"type":"codex","email":"first@example.test","access_token":"\#(jwt)","refresh_token":"refresh-1"}"#.utf8),
+            "01-first.json",
+            in: source
+        )
+        try put(
+            Data(#"{"type":"codex","email":"second@example.test","account_id":"acct-shared-dup","access_token":"opaque-token-2","refresh_token":"refresh-2"}"#.utf8),
+            "02-second.json",
+            in: source
+        )
+        try put(
+            Data(#"{"type":"codex","email":"unique@example.test","account_id":"acct-unique","access_token":"opaque-token-3","refresh_token":"refresh-3"}"#.utf8),
+            "03-unique.json",
+            in: source
+        )
+
+        let importer = GatewayAccountImporter(gatewayDataDirectory: gateway)
+        let plan = try importer.plan(.external(source))
+        XCTAssertEqual(plan.report.accounts.map(\.disposition), [.conflict, .conflict, .ready])
+        XCTAssertEqual(plan.report.accounts.prefix(2).map(\.reason), ["duplicateAccount", "duplicateAccount"])
+        XCTAssertEqual(plan.cutoverEntries.count, 1)
+        XCTAssertEqual(plan.cutoverEntries.first?.codexID, "acct-unique")
+    }
+
+    func testGivenCodexSwapStoreWithDuplicateCodexIDAcrossWorkspacesWhenPlanningThenMarksBothConflictDuplicateAccount() throws {
+        let directory = try fixtureDirectory()
+        let file = directory.appendingPathComponent("accounts.json")
+        let gateway = directory.appendingPathComponent("Gateway")
+        let first = Account(
+            alias: "ws-one",
+            email: "one@example.test",
+            accountID: "ws-distinct-1",
+            credentialAccountID: "acct-shared-cred",
+            accessToken: "fixture-access-1",
+            refreshToken: "fixture-refresh-1",
+            idToken: "fixture-id-1"
+        )
+        let second = Account(
+            alias: "ws-two",
+            email: "two@example.test",
+            accountID: "ws-distinct-2",
+            credentialAccountID: "acct-shared-cred",
+            accessToken: "fixture-access-2",
+            refreshToken: "fixture-refresh-2",
+            idToken: "fixture-id-2"
+        )
+        let storeBytes = try JSONEncoder.codex.encode(StoreData(accounts: [first, second]))
+        try storeBytes.write(to: file, options: .atomic)
+
+        let importer = GatewayAccountImporter(accountStoreFile: file, gatewayDataDirectory: gateway)
+        let plan = try importer.plan(.codexswap)
+        XCTAssertEqual(plan.report.accounts.map(\.disposition), [.conflict, .conflict])
+        XCTAssertEqual(plan.report.accounts.map(\.reason), ["duplicateAccount", "duplicateAccount"])
+        XCTAssertTrue(plan.cutoverEntries.isEmpty)
+    }
+
     private func externalFixture() throws -> (source: URL, gateway: URL, importer: GatewayAccountImporter) {
         let directory = try fixtureDirectory()
         let source = directory.appendingPathComponent("external")

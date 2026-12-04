@@ -19,7 +19,6 @@ MARKERS = (
 
 # Existing matches in e2bef04, bound to their paths and full lines.
 BASELINE = {
-    "a9f78e4957771c2e921038f006887a4c6f9642284af49638854ab70b0cde26ac": 1,
     "0e36fce78babe50bc3fad15af31c1eae65fc00e45971b690502fb207c4bc8745": 1,
     "7ff28251166981587961c7f51c357b079d937fbbca3772a4d3486d64adbdc551": 1,
     "0b552d57141c39a20f5ef2f9606265399498edf1e9cd455a50c70704fb0d24ff": 1,
