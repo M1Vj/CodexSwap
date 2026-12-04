@@ -72,6 +72,36 @@ final class CutoverPresentationTests: XCTestCase {
         XCTAssertEqual(routing.recovery, "Enable or repair Codex routing in Settings › General, then retry.")
     }
 
+    func testChangedPlanOutcomeRefreshesWithoutMakingClaimsAboutPriorEffects() throws {
+        let result = try plan("apply", status: "planned", code: "configChanged")
+        let outcome = CutoverPresentation.outcome(for: result)
+        XCTAssertFalse(outcome.succeeded)
+        XCTAssertEqual(outcome.title, "The switch plan changed")
+        XCTAssertTrue(outcome.message.contains("Refresh the plan"))
+        XCTAssertTrue(outcome.message.contains("If a switch is already in progress"))
+        XCTAssertFalse(outcome.message.contains("Nothing was changed"))
+
+        let interrupted = try plan("apply", status: "applying", steps: allSteps, code: "configChanged")
+        let recovery = CutoverPresentation.outcome(for: interrupted)
+        XCTAssertFalse(recovery.succeeded)
+        XCTAssertTrue(recovery.message.contains("Restore the previous configuration or roll back"))
+    }
+
+    func testChangedPlanUsesTheSameGuidanceInGatewaySettings() throws {
+        let cases: [([String], CodexRoutingEngine)] = [(allSteps, .legacy), (phase2Steps, .gateway)]
+        for (steps, engine) in cases {
+            let result = try plan("apply", status: "planned", steps: steps, code: "configChanged")
+            let state = CutoverPresentation.sectionState(plan: result, runningOperation: nil, engine: engine)
+            guard case .unavailable(let copy) = state else {
+                XCTFail("Changed plan should show refresh guidance")
+                continue
+            }
+            let outcome = CutoverPresentation.outcome(for: result)
+            XCTAssertEqual(copy.headline, outcome.title)
+            XCTAssertEqual(copy.recovery, outcome.message)
+        }
+    }
+
     func testOriginalAndStructuredCodesAreAllCovered() {
         let original = ["invalidConfig", "unsafeJournal", "busy", "unavailable", "invalidState", "configChanged",
                         "accountConflict", "sourceChanged", "serviceUnavailable", "portUnavailable", "gatewayUnhealthy",
