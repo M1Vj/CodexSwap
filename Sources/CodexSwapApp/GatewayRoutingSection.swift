@@ -7,11 +7,16 @@ struct GatewayRoutingSection: View {
 
     private var routing: GatewayRoutingOptions { model.configuration.routing }
     private var lockHelp: String? {
-        model.canEditRouting ? nil : CutoverPresentation.switchingLockReason
+        model.canEditRouting ? nil : (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
     }
 
     var body: some View {
         Section {
+            if let lockHelp {
+                Label(lockHelp, systemImage: "lock.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
             if let banner = EngineScopePresentation.banner(for: .gatewayRoutingPolicy, engine: model.configuration.engine) {
                 EngineScopeBanner(copy: banner)
             }

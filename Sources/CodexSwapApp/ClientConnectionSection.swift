@@ -8,6 +8,7 @@ struct ClientConnectionSection: View {
     let codexProxyURL: URL?
     let openGateway: () -> Void
     @State private var revealedKey: String?
+    @State private var revealTask: Task<Void, Never>?
     @State private var remaskTask: Task<Void, Never>?
     @State private var keyStatus: KeyStatus?
 
@@ -19,7 +20,9 @@ struct ClientConnectionSection: View {
     private var port: Int { gateway.configuration.port }
 
     private var sampleModel: String? {
-        if case let .loaded(models, _) = gateway.modelCatalog { return models.first?.id }
+        if case let .loaded(models, _) = gateway.modelCatalog {
+            return models.first(where: { ClientConnectionPresentation.isSafeSnippetModelID($0.id) })?.id
+        }
         return nil
     }
 
@@ -58,7 +61,8 @@ struct ClientConnectionSection: View {
                             .font(.callout.monospaced())
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .accessibilityLabel(revealedKey == nil ? "API key hidden" : "API key")
+                            .accessibilityLabel("API key")
+                            .accessibilityValue(revealedKey ?? "Hidden")
                         Button(ClientConnectionPresentation.revealButtonTitle(isRevealed: revealedKey != nil)) {
                             toggleReveal()
                         }
@@ -108,13 +112,18 @@ struct ClientConnectionSection: View {
     }
 
     private func toggleReveal() {
-        guard revealedKey == nil else {
+        if revealedKey != nil {
             mask()
             return
         }
-        Task {
+        guard revealTask == nil else { return }
+        revealTask = Task {
+            defer {
+                if !Task.isCancelled { revealTask = nil }
+            }
             do {
                 let key = try await gateway.clientAPIKey()
+                guard !Task.isCancelled else { return }
                 revealedKey = key
                 keyStatus = nil
                 remaskTask?.cancel()
@@ -122,8 +131,10 @@ struct ClientConnectionSection: View {
                     try? await Task.sleep(for: ClientConnectionPresentation.revealDuration)
                     guard !Task.isCancelled else { return }
                     revealedKey = nil
+                    remaskTask = nil
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 keyStatus = .failed(keyErrorMessage(error))
             }
         }
@@ -146,6 +157,8 @@ struct ClientConnectionSection: View {
     }
 
     private func mask() {
+        revealTask?.cancel()
+        revealTask = nil
         remaskTask?.cancel()
         remaskTask = nil
         revealedKey = nil
@@ -162,6 +175,7 @@ struct CopyTextButton: View {
     let label: String
     var title: String?
     @State private var copied = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
 
     var body: some View {
         Button {
@@ -170,8 +184,10 @@ struct CopyTextButton: View {
             pasteboard.setString(text, forType: .string)
             copied = true
             AccessibilityNotification.Announcement("Copied").post()
-            Task {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = Task {
                 try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled else { return }
                 copied = false
             }
         } label: {
@@ -184,5 +200,9 @@ struct CopyTextButton: View {
         .buttonStyle(.borderless)
         .help(label)
         .accessibilityLabel(label)
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
+        }
     }
 }

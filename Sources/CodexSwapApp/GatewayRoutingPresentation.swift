@@ -93,8 +93,8 @@ enum GatewayRoutingPresentation {
         options.normalized() == GatewayRoutingOptions()
     }
 
-    static func canEditRouting(cutoverOperationRunning: Bool) -> Bool {
-        !cutoverOperationRunning
+    static func canEditRouting(settingsLocked: Bool, cutoverOperation: CutoverOperation?) -> Bool {
+        !settingsLocked && cutoverOperation == nil
     }
 
     private static func shortTTL(_ ttl: GatewaySessionAffinityTTL) -> String {

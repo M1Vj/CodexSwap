@@ -272,7 +272,7 @@ final class GatewayAccountImporterTests: XCTestCase {
             in: source
         )
         try put(
-            Data(#"{"type":"GEMINI","email":"\#(secret)","access_token":"\#(secret)"}"#.utf8),
+            Data(#"{"type":"  GEMINI  ","email":"\#(secret)","access_token":"\#(secret)"}"#.utf8),
             "02-legacy-gemini-redacted.json",
             in: source
         )
@@ -292,12 +292,17 @@ final class GatewayAccountImporterTests: XCTestCase {
             in: source
         )
         try put(credential("codex@example.test"), "06-codex.json", in: source)
+        try put(
+            Data(#"{"type":"custom-plugin","email":"plugin@example.test","access_token":"fixture-token"}"#.utf8),
+            "07-custom-plugin.json",
+            in: source
+        )
 
         let defaultImporter = GatewayAccountImporter(gatewayDataDirectory: gateway)
         let defaultPlan = try defaultImporter.plan(.external(source))
         XCTAssertEqual(
             defaultPlan.report.accounts.map(\.disposition),
-            [.skipped, .skipped, .ready, .ready, .ready, .ready]
+            [.skipped, .skipped, .ready, .ready, .ready, .ready, .skipped]
         )
         XCTAssertEqual(defaultPlan.report.accounts[0].provider, "gemini")
         XCTAssertEqual(defaultPlan.report.accounts[0].email, "legacy@example.test")
@@ -306,9 +311,10 @@ final class GatewayAccountImporterTests: XCTestCase {
         XCTAssertNil(defaultPlan.report.accounts[1].email)
         XCTAssertEqual(defaultPlan.report.accounts[1].reason, "unsupportedGatewayProvider")
         XCTAssertEqual(
-            defaultPlan.report.accounts.dropFirst(2).map(\.provider),
+            defaultPlan.report.accounts[2...5].map(\.provider),
             ["gemini-cli", "vertex", "antigravity", "codex"]
         )
+        XCTAssertEqual(defaultPlan.report.accounts[6].reason, "unknownProvider")
         XCTAssertEqual(
             defaultPlan.cutoverEntries.map(\.name),
             ["03-gemini-cli.json", "04-vertex.json", "05-antigravity.json", "06-codex.json"]
@@ -317,17 +323,29 @@ final class GatewayAccountImporterTests: XCTestCase {
 
         let pluginImporter = GatewayAccountImporter(
             gatewayDataDirectory: gateway,
-            pluginProviders: [GatewayOAuthProvider(id: "gemini", name: "Gemini")]
+            pluginProviders: [
+                GatewayOAuthProvider(id: "gemini", name: "Gemini"),
+                GatewayOAuthProvider(id: "custom-plugin", name: "Custom Plugin"),
+            ]
         )
         let pluginPlan = try pluginImporter.plan(.external(source))
         XCTAssertEqual(
             pluginPlan.report.accounts.map(\.disposition),
-            [.ready, .ready, .ready, .ready, .ready, .ready]
+            [.skipped, .skipped, .ready, .ready, .ready, .ready, .ready]
         )
         XCTAssertEqual(pluginPlan.report.accounts[0].provider, "gemini")
         XCTAssertEqual(pluginPlan.report.accounts[0].email, "legacy@example.test")
-        XCTAssertNil(pluginPlan.report.accounts[0].reason)
-        XCTAssertEqual(pluginPlan.cutoverEntries.count, 6)
+        XCTAssertEqual(pluginPlan.report.accounts[0].reason, "unsupportedGatewayProvider")
+        XCTAssertEqual(pluginPlan.report.accounts[1].provider, "gemini")
+        XCTAssertNil(pluginPlan.report.accounts[1].email)
+        XCTAssertEqual(pluginPlan.report.accounts[1].reason, "unsupportedGatewayProvider")
+        XCTAssertEqual(pluginPlan.report.accounts[6].provider, "custom-plugin")
+        XCTAssertEqual(pluginPlan.report.accounts[6].email, "plugin@example.test")
+        XCTAssertNil(pluginPlan.report.accounts[6].reason)
+        XCTAssertEqual(
+            pluginPlan.cutoverEntries.map(\.name),
+            ["03-gemini-cli.json", "04-vertex.json", "05-antigravity.json", "06-codex.json", "07-custom-plugin.json"]
+        )
     }
 
     private func externalFixture() throws -> (source: URL, gateway: URL, importer: GatewayAccountImporter) {

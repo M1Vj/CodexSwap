@@ -27,6 +27,11 @@ final class EngineScopePresentationTests: XCTestCase {
 
     func testGivenGatewayModeWhenShowingTaskBoardAccountsThenBannerOffersGateway() throws {
         let banner = try XCTUnwrap(EngineScopePresentation.banner(for: .taskBoardAllowedAccounts, engine: .gateway))
+        XCTAssertEqual(banner.title, "Legacy engine only")
+        XCTAssertEqual(
+            banner.message,
+            "Gateway mode suspends account-scoped Task Board runs. Allowed Accounts applies again after rollback."
+        )
         XCTAssertEqual(banner.action, .openGateway)
     }
 

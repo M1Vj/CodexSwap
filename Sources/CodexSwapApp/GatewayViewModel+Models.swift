@@ -6,28 +6,49 @@ extension GatewayViewModel {
         configuration.embeddedGatewayEnabled && runtime.phase == .running
     }
 
-    func refreshModelCatalog() {
+    func cancelPendingModelCatalog() {
+        modelCatalogGeneration &+= 1
         modelCatalogTask?.cancel()
+        modelCatalogTask = nil
+        if modelCatalog == .loading { updateModelCatalog(.idle) }
+    }
+
+    func refreshModelCatalog() {
+        cancelPendingModelCatalog()
         guard gatewayIsServing, !cutoverSettingsLocked else {
-            modelCatalogTask = nil
             updateModelCatalog(.idle)
             return
         }
+        let gen = modelCatalogGeneration
         updateModelCatalog(.loading)
         modelCatalogTask = Task { [weak self, supervisor] in
+            defer {
+                if let self, self.modelCatalogGeneration == gen {
+                    self.modelCatalogTask = nil
+                    if self.modelCatalog == .loading { self.updateModelCatalog(.idle) }
+                }
+            }
             do {
                 let models = try await supervisor.listModels()
-                guard !Task.isCancelled else { return }
-                self?.updateModelCatalog(.loaded(models, updatedAt: Date()))
+                guard let self, self.modelCatalogGeneration == gen else { return }
+                if Task.isCancelled {
+                    if self.modelCatalog == .loading { self.updateModelCatalog(.idle) }
+                    return
+                }
+                self.updateModelCatalog(.loaded(models, updatedAt: Date()))
             } catch is CancellationError {
-                return
+                guard let self, self.modelCatalogGeneration == gen else { return }
+                if self.modelCatalog == .loading { self.updateModelCatalog(.idle) }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard let self, self.modelCatalogGeneration == gen else { return }
+                if Task.isCancelled {
+                    if self.modelCatalog == .loading { self.updateModelCatalog(.idle) }
+                    return
+                }
                 let message = (error as? GatewayError)?.localizedDescription
                     ?? "The gateway didn't return its model list."
-                self?.updateModelCatalog(.failed(message))
+                self.updateModelCatalog(.failed(message))
             }
-            self?.modelCatalogTask = nil
         }
     }
 

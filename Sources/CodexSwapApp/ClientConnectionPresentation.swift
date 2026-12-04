@@ -49,19 +49,24 @@ enum ClientConnectionPresentation {
         return "http://127.0.0.1:\(SwapKit.Settings.defaultProxyPort)\(codexFrontDoorPath)"
     }
 
+    static func isSafeSnippetModelID(_ id: String) -> Bool {
+        !id.unicodeScalars.contains(where: CharacterSet.newlines.contains)
+            && id.range(of: #"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$"#, options: .regularExpression) != nil
+    }
+
     static func snippets(port: Int, model: String? = nil) -> [ClientSetupSnippet] {
         let base = "http://127.0.0.1:\(port)"
-        let model = model.flatMap { $0.isEmpty ? nil : $0 } ?? modelPlaceholder
+        let chosenModel = model.flatMap { isSafeSnippetModelID($0) ? $0 : nil } ?? modelPlaceholder
         let env = apiKeyEnvironmentVariable
         return [
             ClientSetupSnippet(id: "claude-code", title: "Claude Code", language: "shell", body: """
             export ANTHROPIC_BASE_URL="\(base)"
             export ANTHROPIC_AUTH_TOKEN="$\(env)"
-            claude --model \(model)
+            claude --model "\(chosenModel)"
             """),
             ClientSetupSnippet(id: "codex", title: "Codex", language: "toml", body: """
             # ~/.codex/config.toml
-            model = "\(model)"
+            model = "\(chosenModel)"
             model_provider = "codexswap-gateway"
 
             [model_providers.codexswap-gateway]
@@ -81,7 +86,7 @@ enum ClientConnectionPresentation {
                     "baseURL": "\(base)/v1",
                     "apiKey": "{env:\(env)}"
                   },
-                  "models": { "\(model)": {} }
+                  "models": { "\(chosenModel)": {} }
                 }
               }
             }
@@ -91,7 +96,7 @@ enum ClientConnectionPresentation {
             from openai import OpenAI
 
             client = OpenAI(base_url="\(base)/v1", api_key=os.environ["\(env)"])
-            reply = client.responses.create(model="\(model)", input="Hello")
+            reply = client.responses.create(model="\(chosenModel)", input="Hello")
             """),
             ClientSetupSnippet(id: "curl", title: "curl", language: "shell", body: """
             curl \(base)/v1/models \\

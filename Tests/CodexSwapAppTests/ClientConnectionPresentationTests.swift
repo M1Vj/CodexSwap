@@ -69,6 +69,55 @@ final class ClientConnectionPresentationTests: XCTestCase {
         let named = ClientConnectionPresentation.snippets(port: 1, model: "gpt-5")
         XCTAssertFalse(named.contains { $0.body.contains("<model-id>") })
         XCTAssertTrue(named.first { $0.id == "codex" }?.body.contains("model = \"gpt-5\"") == true)
+        XCTAssertTrue(named.first { $0.id == "claude-code" }?.body.contains("claude --model \"gpt-5\"") == true)
+    }
+
+    func testGivenSafeAndUnsafeModelIDsWhenValidatingAndRenderingSnippetsThenUnsafeValuesFallBackToPlaceholder() {
+        let valid = [
+            "gpt-5",
+            "claude-opus-4-6",
+            "openai/gpt-5.2:latest",
+            "gemini_2.5-pro",
+            String(repeating: "a", count: 160),
+        ]
+        for id in valid {
+            XCTAssertTrue(ClientConnectionPresentation.isSafeSnippetModelID(id), id)
+            let snippets = ClientConnectionPresentation.snippets(port: 58_433, model: id)
+            XCTAssertTrue(snippets.first { $0.id == "claude-code" }?.body.contains("claude --model \"\(id)\"") == true, id)
+            XCTAssertTrue(snippets.first { $0.id == "codex" }?.body.contains("model = \"\(id)\"") == true, id)
+        }
+
+        let unsafe = [
+            "",
+            ".leading-dot",
+            "-leading-dash",
+            "$(evil)",
+            "gpt-5$(evil)",
+            "gpt-5\" ; id",
+            "gpt-5' ; id",
+            "gpt-5\\n",
+            "gpt-5\nid",
+            "gpt-5\n",
+            "gpt-5\r",
+            "gpt-5\u{07}",
+            "gpt-5;rm -rf /",
+            "gpt-5|cat",
+            "gpt-5&bg",
+            "claude-opus-4-6(high)",
+            "gpt 5",
+            String(repeating: "a", count: 161),
+        ]
+        for id in unsafe {
+            XCTAssertFalse(ClientConnectionPresentation.isSafeSnippetModelID(id), id)
+            let snippets = ClientConnectionPresentation.snippets(port: 58_433, model: id)
+            for snippet in snippets where snippet.id != "curl" {
+                XCTAssertTrue(snippet.body.contains("<model-id>"), "\(snippet.id) for \(id)")
+                if !id.isEmpty {
+                    XCTAssertFalse(snippet.body.contains(id), "\(snippet.id) leaked \(id)")
+                }
+            }
+            XCTAssertTrue(snippets.first { $0.id == "claude-code" }?.body.contains("claude --model \"<model-id>\"") == true, id)
+        }
     }
 
     func testGivenKeyVisibilityWhenDisplayingThenKeyIsMaskedUnlessRevealed() {

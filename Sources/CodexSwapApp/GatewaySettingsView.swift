@@ -24,6 +24,7 @@ final class GatewayViewModel: NSObject, ObservableObject {
     }
     var routingSaveTask: Task<Void, Never>?
     var modelCatalogTask: Task<Void, Never>?
+    var modelCatalogGeneration: UInt = 0
     var signInWindow: NSPanel?
     @Published private(set) var cutoverSettingsLocked = false
 
@@ -148,10 +149,12 @@ final class GatewayViewModel: NSObject, ObservableObject {
         catalog?.cancel()
         credentialTask?.cancel()
         cancelPendingRoutingSave()
-        modelCatalogTask?.cancel()
+        let pendingModels = modelCatalogTask
+        cancelPendingModelCatalog()
         await request?.value
         await catalog?.value
         await credentialTask?.value
+        await pendingModels?.value
     }
 
     func reloadAfterCutover(allowsGatewayStartup: Bool, clearLocalProxyRestoreError: Bool = false) {
@@ -159,7 +162,7 @@ final class GatewayViewModel: NSObject, ObservableObject {
         if clearLocalProxyRestoreError {
             localProxyRestoreError = nil
         }
-        if let loaded = try? settings.load() { configuration = loaded }
+        configuration = (try? settings.load()) ?? EmbeddedGatewaySettings()
     }
 
     func prepareForQuit() -> GatewaySupervisor {
@@ -169,12 +172,13 @@ final class GatewayViewModel: NSObject, ObservableObject {
         signInTask?.cancel()
         credentialTask?.cancel()
         routingSaveTask?.cancel()
-        modelCatalogTask?.cancel()
+        cancelPendingModelCatalog()
         return supervisor
     }
 
     private func save(_ draft: EmbeddedGatewaySettings) {
         guard canChangeGatewayEndpoint else { return }
+        cancelPendingRoutingSave()
         do {
             try settings.save(draft)
             configuration = draft

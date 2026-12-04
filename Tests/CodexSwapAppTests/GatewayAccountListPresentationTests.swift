@@ -128,6 +128,53 @@ final class GatewayAccountListPresentationTests: XCTestCase {
             account("i", provider: "codex", email: "user@example.test")), "user@example.test")
     }
 
+    func testGivenAccountWithErrorOrMissingEmailWhenBuildingRowAccessibilityLabelThenStatusMessageAndIdentityAreAnnounced() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let errored = GatewayAccount(
+            id: "acc-err",
+            provider: "codex",
+            email: "user@example.test",
+            disabled: false,
+            success: 2,
+            failed: 3,
+            recentRequests: [],
+            quota: GatewayQuota(
+                observedAt: now.addingTimeInterval(-120),
+                usedPercentByWindow: ["5h": 42]
+            ),
+            modelQuotas: [:],
+            priority: 5,
+            weight: 10,
+            status: "error",
+            statusMessage: "Token expired",
+            credentialName: "acc-err.json",
+            authIndex: nil
+        )
+        let erroredLabel = GatewayAccountListPresentation.rowAccessibilityLabel(account: errored, now: now)
+        XCTAssertTrue(erroredLabel.contains("Codex · user@example.test"), erroredLabel)
+        XCTAssertTrue(erroredLabel.contains("Needs attention"), erroredLabel)
+        XCTAssertTrue(erroredLabel.contains("Token expired"), erroredLabel)
+        XCTAssertTrue(erroredLabel.contains("priority 5"), erroredLabel)
+        XCTAssertTrue(erroredLabel.contains("weight 10"), erroredLabel)
+        XCTAssertTrue(erroredLabel.contains("2 succeeded, 3 failed"), erroredLabel)
+        XCTAssertTrue(erroredLabel.contains("Updated 2m ago"), erroredLabel)
+        XCTAssertTrue(erroredLabel.contains("42 percent observed usage"), erroredLabel)
+
+        let emailLess = account(
+            "opaque-account-42",
+            provider: "claude",
+            email: nil,
+            disabled: true,
+            statusMessage: "   "
+        )
+        let emailLessLabel = GatewayAccountListPresentation.rowAccessibilityLabel(account: emailLess, now: now)
+        XCTAssertTrue(emailLessLabel.contains("Claude · opaque-account-42"), emailLessLabel)
+        XCTAssertTrue(emailLessLabel.contains("Disabled"), emailLessLabel)
+        XCTAssertFalse(emailLessLabel.contains("priority "), emailLessLabel)
+        XCTAssertFalse(emailLessLabel.contains("weight "), emailLessLabel)
+        XCTAssertFalse(emailLessLabel.contains(", ,"), emailLessLabel)
+    }
+
     func testGivenMenuActionsWhenSettingsAddsRowsThenMenuDefaultsStayUnchanged() {
         XCTAssertEqual(GatewayMenuAccountAction.available(for: account("a", provider: "claude")),
                        [.setDisabled(true), .refresh, .remove])

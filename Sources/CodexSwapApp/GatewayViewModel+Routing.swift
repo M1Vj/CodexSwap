@@ -2,9 +2,12 @@ import Foundation
 import SwapKit
 
 extension GatewayViewModel {
-    /// Routing policy stays editable after cutover; only a running engine switch pauses it.
+    /// Routing policy stays editable after cutover; active, interrupted, or failed engine switches lock it.
     var canEditRouting: Bool {
-        GatewayRoutingPresentation.canEditRouting(cutoverOperationRunning: cutoverOperation != nil)
+        GatewayRoutingPresentation.canEditRouting(
+            settingsLocked: cutoverSettingsLocked,
+            cutoverOperation: cutoverOperation
+        )
     }
 
     func updateRouting(_ change: (inout GatewayRoutingOptions) -> Void) {
@@ -35,7 +38,7 @@ extension GatewayViewModel {
     func saveRouting() {
         routingSaveTask = nil
         guard canEditRouting else {
-            updateRoutingSaveStatus(.failed(CutoverPresentation.switchingLockReason))
+            updateRoutingSaveStatus(.failed(cutoverLockReason ?? CutoverPresentation.switchingLockReason))
             return
         }
         let routing = configuration.routing

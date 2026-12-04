@@ -21,7 +21,7 @@ CLIProxyAPI provides the standard routes on the SDK listener. CodexSwap adds `GE
 | --- | --- |
 | Set priority | Signed `PATCH /v8/management/credentials/fields`. Providers offers **Set Priority…** and `swapd priority <alias> <integer>` uses the same operation. |
 | Enable or disable | Signed `PATCH /v8/management/credentials/status`. Available from Providers, account settings and `swapd agent account routing`. |
-| Sticky lock, manual active account, drag-and-drop rank | CLIProxyAPI has no equivalent hard account pin or atomic ordered-roster update. Its round-robin strategy applies within the available priority tier. |
+| Sticky lock, manual active account, drag-and-drop rank | CLIProxyAPI has no equivalent hard account pin or atomic ordered-roster update. Its configured routing strategy (`round-robin`, `fill-first`, or `weighted-round-robin`) applies within the available priority tier. |
 | Local usage caps, Smart Switch, task-scoped account reservations | These apply to Swift account selection. Gateway mode suspends account-scoped Task Board admission. |
 | Local archive and credential-owner actions | Use the gateway's Providers controls for gateway credentials. |
 

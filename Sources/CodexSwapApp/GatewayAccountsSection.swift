@@ -11,6 +11,11 @@ struct GatewayAccountsSection: View {
     private var locked: Bool { gateway.cutoverSettingsLocked }
     private var reachable: Bool { gateway.snapshot.status == .reachable }
     private var accounts: [GatewayAccount] { reachable ? gateway.snapshot.accounts : [] }
+    private var availableProviders: [String] { GatewayAccountListPresentation.providers(in: accounts) }
+    private var effectiveProviderFilter: String? {
+        guard let providerFilter, availableProviders.contains(providerFilter) else { return nil }
+        return providerFilter
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -27,6 +32,12 @@ struct GatewayAccountsSection: View {
             } else {
                 content
             }
+        }
+        .onAppear {
+            if let filter = providerFilter, !availableProviders.contains(filter) { providerFilter = nil }
+        }
+        .onChange(of: availableProviders) { _, providers in
+            if let filter = providerFilter, !providers.contains(filter) { providerFilter = nil }
         }
     }
 
@@ -50,9 +61,12 @@ struct GatewayAccountsSection: View {
             .disabled(locked || !reachable || gateway.signIn != nil)
             .help(locked ? (gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
                   : "Sign in to a provider through the embedded gateway.")
-            Picker("Provider", selection: $providerFilter) {
+            Picker("Provider", selection: Binding(
+                get: { effectiveProviderFilter },
+                set: { providerFilter = $0 }
+            )) {
                 Text(GatewayAccountListPresentation.allProvidersTitle).tag(String?.none)
-                ForEach(GatewayAccountListPresentation.providers(in: accounts), id: \.self) { provider in
+                ForEach(availableProviders, id: \.self) { provider in
                     Text(GatewayMenuPresentation.providerName(provider)).tag(Optional(provider))
                 }
             }
@@ -98,7 +112,7 @@ struct GatewayAccountsSection: View {
                 emphasized: true
             )
         } else {
-            let groups = GatewayAccountListPresentation.groups(accounts, provider: providerFilter, search: search)
+            let groups = GatewayAccountListPresentation.groups(accounts, provider: effectiveProviderFilter, search: search)
             if groups.isEmpty {
                 if accounts.isEmpty {
                     ContentUnavailableView(
@@ -106,6 +120,8 @@ struct GatewayAccountsSection: View {
                         systemImage: "person.crop.circle.badge.plus",
                         description: Text("Use Add Account to sign in to a provider.")
                     )
+                } else if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView.search
                 } else {
                     ContentUnavailableView.search(text: search)
                 }
@@ -191,9 +207,7 @@ struct GatewayAccountSettingsRow: View {
                 .lineLimit(1)
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(GatewayMenuPresentation.accountAccessibilityLabel(
-                provider: GatewayMenuPresentation.providerName(account.provider), account: account, now: now
-            ))
+            .accessibilityLabel(GatewayAccountListPresentation.rowAccessibilityLabel(account: account, now: now))
             .help(GatewayMenuPresentation.accountHelp(account, now: now))
             Spacer(minLength: 8)
             if account.disabled != nil {
@@ -291,6 +305,7 @@ private struct GatewayPriorityWeightEditor: View {
     private var priority: GatewayAccountFieldValidation { GatewayAccountListPresentation.parsePriority(priorityText) }
     private var weight: GatewayAccountFieldValidation { GatewayAccountListPresentation.parseWeight(weightText) }
     private var weightActive: Bool { GatewayRoutingPresentation.weightIsActive(gateway.configuration.routing.strategy) }
+    private var fieldsDisabled: Bool { saving || gateway.cutoverSettingsLocked }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -299,6 +314,7 @@ private struct GatewayPriorityWeightEditor: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             field("Priority", text: $priorityText, placeholder: "0")
+                .disabled(fieldsDisabled)
             Text(GatewayRoutingPresentation.priorityHelp)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -306,7 +322,7 @@ private struct GatewayPriorityWeightEditor: View {
                 TintedStatusLabel(message, systemImage: "exclamationmark.triangle.fill", tint: .red, emphasized: true)
             }
             field("Weight", text: $weightText, placeholder: "1")
-                .opacity(weightActive ? 1 : 0.55)
+                .disabled(fieldsDisabled)
             if !weightActive {
                 Text(GatewayRoutingPresentation.weightInactiveCaption)
                     .font(.caption)
@@ -314,6 +330,10 @@ private struct GatewayPriorityWeightEditor: View {
             }
             if let message = weight.message {
                 TintedStatusLabel(message, systemImage: "exclamationmark.triangle.fill", tint: .red, emphasized: true)
+            }
+            if gateway.cutoverSettingsLocked {
+                TintedStatusLabel(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason,
+                                  systemImage: "lock.fill", tint: .secondary)
             }
             if let errorMessage {
                 TintedStatusLabel(errorMessage, systemImage: "exclamationmark.triangle.fill", tint: .red, emphasized: true)
@@ -324,7 +344,7 @@ private struct GatewayPriorityWeightEditor: View {
                     .keyboardShortcut(.cancelAction)
                 Button(saving ? "Saving…" : "Save", action: save)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(priority.value == nil || weight.value == nil || saving)
+                    .disabled(priority.value == nil || weight.value == nil || fieldsDisabled)
             }
         }
         .padding(16)

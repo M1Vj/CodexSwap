@@ -9,6 +9,12 @@ struct ModelCatalogSection: View {
     @State private var search = ""
     @State private var ownerFilter: String?
     @State private var copiedID: String?
+    @State private var copyFeedbackTask: Task<Void, Never>?
+
+    private struct CatalogLoadKey: Equatable {
+        let serving: Bool
+        let locked: Bool
+    }
 
     var body: some View {
         Group {
@@ -23,8 +29,16 @@ struct ModelCatalogSection: View {
             } else {
                 switch gateway.modelCatalog {
                 case .idle, .loading:
-                    ProgressView("Loading models…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if gateway.cutoverSettingsLocked {
+                        ContentUnavailableView {
+                            Label("Models Unavailable", systemImage: "lock.fill")
+                        } description: {
+                            Text(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+                        }
+                    } else {
+                        ProgressView("Loading models…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 case let .failed(message):
                     ContentUnavailableView {
                         Label("Couldn't Load Models", systemImage: "exclamationmark.triangle")
@@ -32,6 +46,7 @@ struct ModelCatalogSection: View {
                         Text(message)
                     } actions: {
                         Button("Retry", action: gateway.refreshModelCatalog)
+                            .disabled(gateway.cutoverSettingsLocked)
                     }
                 case let .loaded(models, updatedAt):
                     catalog(models, updatedAt: updatedAt)
@@ -39,15 +54,21 @@ struct ModelCatalogSection: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: gateway.gatewayIsServing) {
-            if gateway.gatewayIsServing, gateway.modelCatalog == .idle {
+        .task(id: CatalogLoadKey(serving: gateway.gatewayIsServing, locked: gateway.cutoverSettingsLocked)) {
+            if gateway.gatewayIsServing, !gateway.cutoverSettingsLocked, gateway.modelCatalog == .idle {
                 gateway.refreshModelCatalog()
             }
+        }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
         }
     }
 
     private func catalog(_ models: [GatewayModelDescriptor], updatedAt: Date) -> some View {
-        let groups = ModelCatalogPresentation.groups(models, owner: ownerFilter, search: search)
+        let availableOwners = ModelCatalogPresentation.owners(in: models)
+        let effectiveOwnerFilter = ownerFilter.flatMap { availableOwners.contains($0) ? $0 : nil }
+        let groups = ModelCatalogPresentation.groups(models, owner: effectiveOwnerFilter, search: search)
         let total = ModelCatalogPresentation.groups(models).reduce(0) { $0 + $1.models.count }
         let visible = groups.reduce(0) { $0 + $1.models.count }
         return VStack(alignment: .leading, spacing: 10) {
@@ -65,13 +86,20 @@ struct ModelCatalogSection: View {
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .disabled(gateway.cutoverSettingsLocked)
+                .help(gateway.cutoverSettingsLocked
+                      ? (gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+                      : "Refresh model catalog")
                 .accessibilityLabel("Refresh model catalog")
             }
             HStack(spacing: 10) {
                 SearchField(text: $search, prompt: "Search models")
-                Picker("Provider", selection: $ownerFilter) {
+                Picker("Provider", selection: Binding(
+                    get: { effectiveOwnerFilter },
+                    set: { ownerFilter = $0 }
+                )) {
                     Text(ModelCatalogPresentation.allProvidersTitle).tag(String?.none)
-                    ForEach(ModelCatalogPresentation.owners(in: models), id: \.self) { owner in
+                    ForEach(availableOwners, id: \.self) { owner in
                         Text(ModelCatalogPresentation.ownerTitle(owner)).tag(Optional(owner))
                     }
                 }
@@ -79,12 +107,14 @@ struct ModelCatalogSection: View {
                 .fixedSize()
             }
             if groups.isEmpty {
-                if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if total == 0 {
                     ContentUnavailableView(
                         "No Models",
                         systemImage: "square.stack.3d.up.slash",
                         description: Text("Sign in to a provider in Accounts to add models.")
                     )
+                } else if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    ContentUnavailableView.search
                 } else {
                     ContentUnavailableView.search(text: search)
                 }
@@ -100,6 +130,12 @@ struct ModelCatalogSection: View {
                 }
                 .listStyle(.inset(alternatesRowBackgrounds: true))
             }
+        }
+        .onAppear {
+            if let current = ownerFilter, !availableOwners.contains(current) { ownerFilter = nil }
+        }
+        .onChange(of: availableOwners) { _, owners in
+            if let current = ownerFilter, !owners.contains(current) { ownerFilter = nil }
         }
     }
 
@@ -130,8 +166,10 @@ struct ModelCatalogSection: View {
         pasteboard.setString(id, forType: .string)
         copiedID = id
         AccessibilityNotification.Announcement(ModelCatalogPresentation.copyAnnouncement(id)).post()
-        Task {
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = Task {
             try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
             if copiedID == id { copiedID = nil }
         }
     }

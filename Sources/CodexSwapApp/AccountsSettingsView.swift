@@ -21,7 +21,7 @@ struct AccountsSettingsView: View {
                     ContentUnavailableView(
                         "No Accounts",
                         systemImage: "person.crop.circle.badge.plus",
-                        description: Text(usesGateway ? "Add a Codex account under Providers."
+                        description: Text(usesGateway ? "Add a Codex account in Gateway Accounts below."
                             : "Add an account through CodexBar or use the standalone fallback.")
                     )
                     .padding(.top, 40)
@@ -101,12 +101,13 @@ struct AccountsSettingsView: View {
         }
     }
 
-    /// The gateway credential backing a Codex card, matched by email.
+    /// The gateway credential backing a Codex card, matched unambiguously by email.
     private func gatewayAccount(for row: AccountSettingsRow) -> GatewayAccount? {
         guard !row.email.isEmpty, gateway.snapshot.status == .reachable else { return nil }
-        return gateway.snapshot.accounts.first {
+        let matches = gateway.snapshot.accounts.filter {
             $0.provider == "codex" && $0.email?.caseInsensitiveCompare(row.email) == .orderedSame
         }
+        return matches.count == 1 ? matches[0] : nil
     }
 }
 

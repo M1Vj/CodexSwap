@@ -158,18 +158,45 @@ extension GatewayViewModel {
         let work = Task { [supervisor] () -> String? in
             var failure: String?
             do {
+                try Task.checkCancellation()
                 let management = try await supervisor.accountManagement()
-                if priority != (account.priority ?? 0) { try await management.setPriority(priority, for: account) }
-                if weight != (account.weight ?? 1) { try await management.setWeight(weight, for: account) }
+                if priority != (account.priority ?? 0) {
+                    try Task.checkCancellation()
+                    try await management.setPriority(priority, for: account)
+                }
+                if weight != (account.weight ?? 1) {
+                    try Task.checkCancellation()
+                    try await management.setWeight(weight, for: account)
+                }
+            } catch is CancellationError {
+                failure = CutoverPresentation.switchingLockReason
             } catch {
                 failure = (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
             }
-            await supervisor.refreshAccounts()
+            if !Task.isCancelled {
+                await supervisor.refreshAccounts()
+            }
             return failure
         }
-        credentialTask = Task { _ = await work.value }
-        let result = await work.value
-        credentialTask = nil
+        let tracked = Task {
+            await withTaskCancellationHandler {
+                _ = await work.value
+            } onCancel: {
+                work.cancel()
+            }
+        }
+        credentialTask = tracked
+        defer {
+            if credentialTask == tracked { credentialTask = nil }
+        }
+        let result = await withTaskCancellationHandler {
+            await work.value
+        } onCancel: {
+            work.cancel()
+        }
+        if work.isCancelled, cutoverSettingsLocked {
+            return cutoverLockReason ?? CutoverPresentation.switchingLockReason
+        }
         return result
     }
 

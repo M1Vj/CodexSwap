@@ -129,6 +129,28 @@ enum GatewayAccountListPresentation {
         return account.id
     }
 
+    static func rowAccessibilityLabel(account: GatewayAccount, now: Date = Date()) -> String {
+        let provider = GatewayMenuPresentation.providerName(account.provider)
+        let name = "\(provider) · \(identity(account))"
+        let status = rowStatus(account, now: now).text
+        let message = account.statusMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyMessage = message.flatMap { $0.isEmpty ? nil : $0 }
+        let priority = account.priority.map { "priority \($0)" }
+        let weight = account.weight.map { "weight \($0)" }
+        let counts = GatewayMenuPresentation.requestCountsDescription(account)
+        let quota = GatewayMenuPresentation.quotaSummary(account, now: now)
+        return [
+            name,
+            status,
+            nonEmptyMessage,
+            priority,
+            weight,
+            counts,
+            quota.freshness,
+            quota.percent.map { "\(Int($0.rounded())) percent observed usage" },
+        ].compactMap { $0 }.joined(separator: ", ")
+    }
+
     static func priorityWeightChip(_ account: GatewayAccount) -> String {
         "P\(account.priority ?? 0) · W\(account.weight ?? 1)"
     }

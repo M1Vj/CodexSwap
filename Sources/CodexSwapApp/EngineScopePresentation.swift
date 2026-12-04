@@ -76,7 +76,7 @@ enum EngineScopePresentation {
         case .taskBoardAllowedAccounts:
             return EngineScopeBannerCopy(
                 title: legacyOnlyTitle,
-                message: "The embedded gateway chooses credentials for Task Board runs. Allowed Accounts apply again after a rollback.",
+                message: "Gateway mode suspends account-scoped Task Board runs. Allowed Accounts applies again after rollback.",
                 systemImage: "info.circle",
                 action: .openGateway
             )
