@@ -53,8 +53,13 @@ struct GatewaySignInPresentation {
 
 extension GatewayViewModel {
     @objc func addGatewayAccount(_ sender: NSMenuItem) {
+        guard let provider = sender.representedObject as? GatewayOAuthProvider else { return }
+        beginSignIn(provider: provider)
+    }
+
+    func beginSignIn(provider: GatewayOAuthProvider) {
         guard !cutoverSettingsLocked else { return }
-        guard signInTask == nil, let provider = sender.representedObject as? GatewayOAuthProvider else { return }
+        guard signInTask == nil else { return }
         updateSignIn(GatewaySignInPresentation(provider: provider.name))
         showGatewaySignIn()
         signInTask = Task { [weak self, supervisor] in
@@ -114,13 +119,19 @@ extension GatewayViewModel {
     }
 
     @objc func manageGatewayAccount(_ sender: NSMenuItem) {
+        guard let command = sender.representedObject as? GatewayMenuAccountCommand else { return }
+        perform(command)
+    }
+
+    /// Runs one account command; `confirmRemoval` defaults to the modal alert used by the menu.
+    func perform(_ command: GatewayMenuAccountCommand, confirmRemoval: ((String) -> Bool)? = nil) {
         guard !cutoverSettingsLocked else { return }
-        guard credentialTask == nil, let command = sender.representedObject as? GatewayMenuAccountCommand else { return }
+        guard credentialTask == nil else { return }
         credentialTask = Task { [weak self, supervisor] in
             guard let self else { return }
             defer { credentialTask = nil }
             do {
-                try await command.run(confirmRemoval: confirmGatewayRemoval) { action, account in
+                try await command.run(confirmRemoval: confirmRemoval ?? confirmGatewayRemoval) { action, account in
                     let management = try await supervisor.accountManagement()
                     switch action {
                     case .setDisabled(let disabled): try await management.setDisabled(disabled, for: account)
@@ -137,6 +148,33 @@ extension GatewayViewModel {
                 showGatewayError(error, title: "Couldn’t manage gateway account")
             }
         }
+    }
+
+    /// Applies priority and weight edits from Settings; returns a user-facing error or nil on success.
+    func updateGatewayAccountRouting(_ account: GatewayAccount, priority: Int, weight: Int) async -> String? {
+        guard !cutoverSettingsLocked else { return cutoverLockReason ?? CutoverPresentation.switchingLockReason }
+        guard account.canManage else { return GatewayAccountListPresentation.unmanagedHelp }
+        guard credentialTask == nil else { return "Another account change is still running." }
+        let work = Task { [supervisor] () -> String? in
+            var failure: String?
+            do {
+                let management = try await supervisor.accountManagement()
+                if priority != (account.priority ?? 0) { try await management.setPriority(priority, for: account) }
+                if weight != (account.weight ?? 1) { try await management.setWeight(weight, for: account) }
+            } catch {
+                failure = (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+            }
+            await supervisor.refreshAccounts()
+            return failure
+        }
+        credentialTask = Task { _ = await work.value }
+        let result = await work.value
+        credentialTask = nil
+        return result
+    }
+
+    func refreshGatewayAccounts() {
+        Task { [supervisor] in await supervisor.refreshAccounts() }
     }
 
     private func requestGatewayPriority() -> Int? {
