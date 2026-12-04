@@ -1185,7 +1185,7 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(phase2Fixture.runtime.gatewaySettings.engine, .gateway)
     }
 
-    func testGivenLocalProxyAdoptionConfirmationWhenItsPortChangesThenApplyRefusesSameScopeDrift() async throws {
+    func testGivenLocalProxyAdoptionConfirmationWhenRoutingPortChangesThenApplyRefusesSameScopeDrift() async throws {
         let fixture = try await fixture(includeLocalServices: false, localProxyPort: nil)
         let journalDir = fixture.journalURL.deletingLastPathComponent()
         let phase1 = await fixture.makeOrchestrator().run(.apply)
@@ -1199,7 +1199,7 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         let originalConfirmation = try XCTUnwrap(original.confirmation)
         let priorJournal = try Data(contentsOf: fixture.journalURL)
 
-        fixture.runtime.setLocalProxyPort(49_156)
+        fixture.runtime.setProxyPort(49_252)
         fixture.runtime.clearEvents()
         let refused = await fixture.makeOrchestrator().run(
             .apply, expectedApplyLocalProxyAdoption: true,
@@ -1217,7 +1217,7 @@ final class CutoverTests: XCTestCase, @unchecked Sendable {
         )
         XCTAssertEqual(applied.status, .applied)
         XCTAssertNil(applied.failureCode)
-        XCTAssertEqual(try CutoverJournal.read(in: journalDir)?.localProxyPort, 49_156)
+        XCTAssertEqual(try CutoverJournal.read(in: journalDir)?.proxyPort, 49_252)
     }
 
     func testGivenStaleLocalProxyAdoptionConfirmationWhenPhase1RolledBackThenApplyRefusesFullCutover() async throws {
