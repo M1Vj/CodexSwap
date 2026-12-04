@@ -365,6 +365,15 @@ enum CutoverPresentation {
     static func outcome(for result: CutoverPlan) -> Outcome {
         let details = technicalDetails(result)
         let failure = result.failureCode.map(failureCopy)
+        if result.status == .planned, result.failureCode == CutoverError.configChanged.rawValue {
+            // This result can describe a rejected confirmation or a paused switch with a pending journal.
+            // Do not infer from .planned that the runtime made no changes.
+            return Outcome(
+                title: "The switch plan changed",
+                message: "Refresh the plan in Settings › Gateway before trying again. If a switch is already in progress, use the recovery options there.",
+                details: details, succeeded: false
+            )
+        }
         if result.failureCode == CutoverError.busy.rawValue {
             let busy = failureCopy(for: .busy)
             return Outcome(title: "Another engine switch is running", message: "\(busy.headline) \(busy.recovery)",
