@@ -32,7 +32,7 @@
 ![CodexSwap Task Board running an evergreen task](Assets/screenshots/task-board.png)
 
 > [!NOTE]
-> CodexSwap is in early access. The app works from source today; signed and notarized release downloads and the Homebrew cask will become available with the first public release.
+> CodexSwap is in early access. The app works from source today; signed and notarized downloads will be available with the first public release. The Homebrew cask will be available after its release update merges.
 
 ## Why CodexSwap?
 
@@ -97,7 +97,7 @@ That is the only required setup. **Launch CodexSwap at Login** is a separate opt
 
 ### Signed releases and Homebrew
 
-Once the first Developer ID-signed and Apple-notarized release is published:
+For a direct download, wait for a Developer ID-signed and Apple-notarized ZIP on [GitHub Releases](https://github.com/M1Vj/CodexSwap/releases). The Homebrew commands below require one more step: the generated cask update for that release must also pass CI and merge into `main`. If the ZIP is available but the cask update is still pending, use the direct download or wait for the tap update.
 
 ```bash
 brew tap M1Vj/CodexSwap https://github.com/M1Vj/CodexSwap
