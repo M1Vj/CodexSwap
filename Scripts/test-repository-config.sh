@@ -46,6 +46,11 @@ if grep -Fq 'APPLE_APP_PASSWORD' .github/workflows/release.yml; then
 fi
 
 grep -Fq 'brew install --cask codexswap' README.md || fail "README has no Homebrew install command"
+grep -Eq '^[[:space:]]*brew uninstall --cask codexswap[[:space:]]*$' README.md \
+  || fail "README must provide a state-preserving Homebrew uninstall command"
+if grep -Eq '^[[:space:]]*brew[[:space:]]+uninstall([[:space:]]+[^[:space:]]+)*[[:space:]]+--zap([[:space:]]|$)' README.md; then
+  fail "README uninstall commands must not include --zap; describe it as optional cleanup in prose"
+fi
 grep -Fq 'Route Codex through CodexSwap' README.md || fail "README has no terminal-free setup path"
 grep -Fq 'REQUIRE_NOTARIZATION' docs/RELEASING.md || fail "release guide does not document fail-closed verification"
 
