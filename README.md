@@ -267,12 +267,17 @@ Yes. Both `build-universal.sh` and the public release pipeline build a universal
 
 First disable **Route Codex through CodexSwap** so the prior Codex provider configuration is restored.
 
-For Homebrew installations:
+For Homebrew installations, remove the app while keeping its local state:
 
 ```bash
-brew uninstall --cask --zap codexswap
-brew untap M1Vj/CodexSwap
+brew uninstall --cask codexswap
 ```
+
+You can optionally remove the tap with `brew untap M1Vj/CodexSwap`. Use Homebrew’s
+[`--zap` option](https://docs.brew.sh/Manpage)
+only if you also intend to remove CodexSwap's local application support, preferences,
+and `~/.local/bin/codexswap` helper. To keep those files for a reinstall, leave
+`--zap` off.
 
 For manual installations, quit CodexSwap and move the app from `/Applications` to Trash. Removing `~/Library/Application Support/CodexSwap/` deletes CodexSwap's imported state and settings; it does not delete `~/.codex`, CodexBar-managed homes, Codex history, or OpenAI sessions.
 
