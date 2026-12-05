@@ -60,9 +60,11 @@ struct MenuAccountRow: View {
                     }
                 }
                 if windows.isEmpty {
-                    Text("Quota unavailable · refresh usage")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    Text(emptyUsageCaption)
+                        .font(.system(size: 11, weight: needsLogin ? .medium : .regular))
+                        .foregroundStyle(needsLogin ? Color.primary : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     HStack(alignment: .top, spacing: 12) {
                         ForEach(windows, id: \.label) { window in
@@ -78,6 +80,15 @@ struct MenuAccountRow: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilitySummary)
+    }
+
+    var emptyUsageCaption: String {
+        if needsLogin {
+            return allowsSingleClick
+                ? "Sign-in required · re-authenticate account"
+                : "Sign-in required · re-authenticate in Providers"
+        }
+        return "Quota unavailable · refresh usage"
     }
 
     var accessibilitySummary: String {
@@ -98,7 +109,13 @@ struct MenuAccountRow: View {
         } else if isEnabled && !allowsSingleClick && !isUsageLimitReached {
             parts.append("double-click to pin")
         }
-        parts += windows.map { "\($0.label) \($0.usedPercent)% used, \(MenuAccountPresentation.resetHelp(for: $0, context: resetContext))" }
+        if windows.isEmpty {
+            if !needsLogin {
+                parts.append("Quota unavailable, refresh usage")
+            }
+        } else {
+            parts += windows.map { "\($0.label) \($0.usedPercent)% used, \(MenuAccountPresentation.resetHelp(for: $0, context: resetContext))" }
+        }
         if usageLimitSettings.enabled {
             parts.append("usage caps \(usageLimitSettings.fiveHourPercent)% 5-hour and \(usageLimitSettings.weeklyPercent)% weekly")
             if isUsageLimitReached {
@@ -116,7 +133,13 @@ struct MenuAccountRow: View {
                 }
             }
         }
-        if needsLogin { parts.append("needs sign-in") }
+        if needsLogin {
+            parts.append(
+                allowsSingleClick
+                    ? "Sign-in required, re-authenticate account"
+                    : "Sign-in required, re-authenticate in Providers"
+            )
+        }
         if cooldownUntil != nil { parts.append("Cooling down until limit reset") }
         if isDraining { parts.append("draining from other users") }
         if let cost = MenuAccountPresentation.costText(costEstimate) {

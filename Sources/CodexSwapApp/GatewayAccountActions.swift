@@ -161,8 +161,13 @@ struct GatewaySignInPresentation {
     let provider: String
     var session: GatewayOAuthSession?
     var cancelling = false
+    var finalizing = false
 
-    var title: String { cancelling ? "Cancelling \(provider) sign-in…" : "Signing in to \(provider)…" }
+    var title: String {
+        if cancelling { return "Cancelling \(provider) sign-in…" }
+        if finalizing { return "Finishing \(provider) sign-in…" }
+        return "Signing in to \(provider)…"
+    }
 }
 
 extension GatewayViewModel {
@@ -171,39 +176,56 @@ extension GatewayViewModel {
         beginSignIn(provider: provider)
     }
 
-    func beginSignIn(provider: GatewayOAuthProvider) {
+    func beginSignIn(provider: GatewayOAuthProvider, presentUI: Bool = true) {
         guard canEditRouting else { return }
         guard signInTask == nil else { return }
         updateSignIn(GatewaySignInPresentation(provider: provider.name))
-        showGatewaySignIn()
-        signInTask = Task { [weak self, supervisor, actions] in
+        if presentUI { showGatewaySignIn() }
+        signInTask = Task { [weak self, actions] in
             guard let self else { return }
             defer {
                 self.signInWindow?.orderOut(nil)
                 self.signInWindow = nil
                 self.updateSignIn(nil)
                 self.signInTask = nil
-                Task { await actions.refreshAccounts() }
             }
+            var shouldRefreshAccounts = true
             do {
-                let management = try await supervisor.accountManagement()
+                let management = try await actions.accountManagement()
                 try Task.checkCancellation()
+                let isCodex = provider.id.lowercased() == "codex"
+                let previousCodexNames: Set<String>
+                if isCodex {
+                    previousCodexNames = await self.onCodexSignInWillStart?() ?? []
+                    try Task.checkCancellation()
+                } else {
+                    previousCodexNames = []
+                }
                 // Keep the POST alive long enough to get its state if Cancel is pressed during startup.
                 let session = try await Task.detached { try await management.startOAuth(provider) }.value
                 if Task.isCancelled {
                     _ = await Task.detached { try? await management.cancelOAuth(session) }.value
+                    shouldRefreshAccounts = false
                     return
                 }
                 updateSignIn(GatewaySignInPresentation(provider: provider.name, session: session))
-                if session.presentation == .browser { NSWorkspace.shared.open(session.url) }
+                if session.presentation == .browser { await actions.openURL(session.url) }
                 try await management.waitForOAuth(session)
+                try Task.checkCancellation()
+                updateSignIn(GatewaySignInPresentation(provider: provider.name, session: session, finalizing: true))
+                if isCodex {
+                    await self.onCodexSignInCompleted?(previousCodexNames)
+                }
             } catch is CancellationError {
-                return
+                shouldRefreshAccounts = false
             } catch {
-                if !Task.isCancelled {
+                if !Task.isCancelled && presentUI {
                     signInWindow?.orderOut(nil)
                     showGatewayError(error, title: "Couldn’t sign in to \(provider.name)")
                 }
+            }
+            if shouldRefreshAccounts && !Task.isCancelled && self.canEditRouting {
+                await actions.refreshAccounts()
             }
         }
     }
@@ -226,9 +248,17 @@ extension GatewayViewModel {
     }
 
     @objc func cancelGatewaySignIn() {
-        guard var signIn, !signIn.cancelling else { return }
+        guard var signIn, !signIn.cancelling, !signIn.finalizing else { return }
         signIn.cancelling = true
         updateSignIn(signIn)
+        signInTask?.cancel()
+    }
+
+    func cancelSignInForLifecycle() {
+        if var signIn, !signIn.cancelling {
+            signIn.cancelling = true
+            updateSignIn(signIn)
+        }
         signInTask?.cancel()
     }
 
@@ -435,7 +465,9 @@ private struct GatewaySignInView: View {
                     ProgressView().controlSize(.small).accessibilityHidden(true)
                     Text(signIn.title).font(.headline)
                 }
-                if let session = signIn.session, !signIn.cancelling {
+                if signIn.finalizing && !signIn.cancelling {
+                    Text("Finishing sign-in and syncing accounts…")
+                } else if let session = signIn.session, !signIn.cancelling {
                     if case .device(let code) = session.presentation {
                         Text("Open the verification page and follow the provider’s instructions.")
                         if let code {
@@ -454,7 +486,7 @@ private struct GatewaySignInView: View {
                     Spacer()
                     Button("Cancel", action: model.cancelGatewaySignIn)
                         .keyboardShortcut(.cancelAction)
-                        .disabled(signIn.cancelling)
+                        .disabled(signIn.cancelling || signIn.finalizing)
                 }
             }
             .padding(20)

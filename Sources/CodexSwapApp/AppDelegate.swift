@@ -68,8 +68,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cutoverCommands: Task<Void, Never>?
     private var cutoverActive = false
     private var pinToggleTask: Task<Void, Never>?
-    private var gatewaySnapshotRefreshTask: Task<Void, Never>?
-    private var gatewaySnapshotRefreshPending = false
+    private var snapshotRefreshTask: Task<Void, Never>?
+    private var snapshotRefreshCoalescer = SnapshotRefreshCoalescer()
+    private var gatewayUsageAutoRefreshTracker = GatewayUsageAutoRefreshTracker()
+    private var gatewayUsageAutoRefreshTask: Task<Void, Never>?
+    private var manualUsageRefreshCount = 0
     private var cutoverPromptActive = false
     private var cutoverProgress: Task<Void, Never>?
     private var quitBlockedAlertVisible = false
@@ -118,6 +121,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if self.latest.routingEngine == .gateway && !self.cutoverActive {
                 self.scheduleGatewaySnapshotRefresh()
             }
+        }
+        gateway.onSignInChange = { [weak self] in
+            guard let self, !self.preparingToTerminate else { return }
+            self.rebuildMenu()
+        }
+        gateway.onCodexSignInWillStart = { [weak self] in
+            guard let self else { return [] }
+            return await self.engine.gatewayCodexCredentialNames()
+        }
+        gateway.onCodexSignInCompleted = { [weak self] previousNames in
+            guard let self, !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+            await self.engine.reconcileGatewayCodexSignIn(previousCredentialNames: previousNames)
+            guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+            await self.refreshSnapshot()
         }
         gateway.cutoverControls = GatewayViewModel.CutoverControls(
             refresh: { [weak self] in self?.refreshCutoverPlan() },
@@ -215,8 +232,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startupTask?.cancel()
         cutoverCommands?.cancel()
         pinToggleTask?.cancel()
-        gatewaySnapshotRefreshTask?.cancel()
-        gatewaySnapshotRefreshPending = false
+        gateway.cancelSignInForLifecycle()
+        snapshotRefreshTask?.cancel()
+        snapshotRefreshTask = nil
+        snapshotRefreshCoalescer.reset()
+        cancelGatewayUsageAutoRefresh(clearAttempts: false)
         Task { @MainActor [weak self] in
             guard let self else {
                 sender.reply(toApplicationShouldTerminate: true)
@@ -234,8 +254,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cutoverCommands?.cancel()
         cutoverProgress?.cancel()
         pinToggleTask?.cancel()
-        gatewaySnapshotRefreshTask?.cancel()
-        gatewaySnapshotRefreshPending = false
+        snapshotRefreshTask?.cancel()
+        snapshotRefreshTask = nil
+        snapshotRefreshCoalescer.reset()
+        cancelGatewayUsageAutoRefresh(clearAttempts: false)
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
         // The engine, gateway and bundled local proxy stop concurrently within one bounded wait.
@@ -264,10 +286,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Snapshot / events
 
+    private func scheduleSnapshotRefresh() {
+        guard !preparingToTerminate else { return }
+        guard let generation = snapshotRefreshCoalescer.requestRefresh() else { return }
+        snapshotRefreshTask = Task { @MainActor [weak self] in
+            await self?.drainSnapshotRefreshes(generation: generation)
+        }
+    }
+
     private func refreshSnapshot() async {
-        settings = await SettingsStoreBridge.current()
-        latest = await engine.snapshot()
-        publishSnapshot()
+        guard !preparingToTerminate else { return }
+        scheduleSnapshotRefresh()
+        while let task = snapshotRefreshTask {
+            await task.value
+            if !snapshotRefreshCoalescer.pending || preparingToTerminate || Task.isCancelled {
+                break
+            }
+        }
+    }
+
+    private func drainSnapshotRefreshes(generation: UInt64) async {
+        defer {
+            if snapshotRefreshCoalescer.generation == generation {
+                snapshotRefreshTask = nil
+                snapshotRefreshCoalescer.finishDrain(generation: generation)
+            }
+        }
+        while !Task.isCancelled, !preparingToTerminate, snapshotRefreshCoalescer.beginPass(generation: generation) {
+            let currentSettings = await SettingsStoreBridge.current()
+            guard !Task.isCancelled, !preparingToTerminate, snapshotRefreshCoalescer.generation == generation else { return }
+            let currentSnapshot = await engine.snapshot()
+            guard !Task.isCancelled, !preparingToTerminate, snapshotRefreshCoalescer.generation == generation else { return }
+            settings = currentSettings
+            latest = currentSnapshot
+            publishSnapshot()
+            if !snapshotRefreshCoalescer.finishPass(generation: generation) {
+                break
+            }
+        }
     }
 
     private func refreshSettingsSnapshot() async {
@@ -277,18 +333,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func scheduleGatewaySnapshotRefresh() {
-        gatewaySnapshotRefreshPending = true
-        guard gatewaySnapshotRefreshTask == nil else { return }
-        gatewaySnapshotRefreshTask = Task { @MainActor [weak self] in
-            defer { self?.gatewaySnapshotRefreshTask = nil }
-            while let self, !Task.isCancelled, self.gatewaySnapshotRefreshPending {
-                self.gatewaySnapshotRefreshPending = false
-                guard self.latest.routingEngine == .gateway, !self.cutoverActive, !self.preparingToTerminate else {
-                    return
-                }
-                await self.refreshSnapshot()
-            }
-        }
+        guard latest.routingEngine == .gateway, !cutoverActive, !preparingToTerminate else { return }
+        scheduleSnapshotRefresh()
     }
 
     private func startCutoverCommands() {
@@ -329,10 +375,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             rebuildMenu()
             return .busy(operation)
         }
-        gatewaySnapshotRefreshTask?.cancel()
-        gatewaySnapshotRefreshPending = false
+        let pendingSnapshot = snapshotRefreshTask
+        pendingSnapshot?.cancel()
+        snapshotRefreshTask = nil
+        snapshotRefreshCoalescer.reset()
+        let pendingAutoRefresh = gatewayUsageAutoRefreshTask
+        cancelGatewayUsageAutoRefresh(clearAttempts: true)
         pinToggleTask?.cancel()
         await gateway.pauseForCutover()
+        await pendingSnapshot?.value
+        await pendingAutoRefresh?.value
         await pinToggleTask?.value
         cutoverProgress = startCutoverProgressUpdates()
         let result = await cutover.run(
@@ -859,6 +911,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsViewModel?.update(snapshot: latest, settings: settings)
         taskBoardViewModel?.update(snapshot: latest, settings: settings)
         rebuildMenu()
+        scheduleGatewayUsageAutoRefreshIfNeeded()
+    }
+
+    @discardableResult
+    private func cancelGatewayUsageAutoRefresh(clearAttempts: Bool) -> UInt64 {
+        if clearAttempts {
+            gatewayUsageAutoRefreshTracker.reset()
+        } else {
+            _ = gatewayUsageAutoRefreshTracker.beginManualRefresh()
+        }
+        gatewayUsageAutoRefreshTask?.cancel()
+        gatewayUsageAutoRefreshTask = nil
+        return gatewayUsageAutoRefreshTracker.generation
+    }
+
+    private func scheduleGatewayUsageAutoRefreshIfNeeded() {
+        guard !preparingToTerminate else { return }
+        guard let batch = gatewayUsageAutoRefreshTracker.nextBatch(
+            accounts: latest.accounts,
+            isGatewayMode: latest.routingEngine == .gateway,
+            isCutoverActive: cutoverActive,
+            isGatewayReachable: gateway.snapshot.status == .reachable,
+            isTaskInFlight: gatewayUsageAutoRefreshTask != nil || manualUsageRefreshCount > 0
+        ) else {
+            if latest.routingEngine != .gateway || cutoverActive {
+                gatewayUsageAutoRefreshTask?.cancel()
+                gatewayUsageAutoRefreshTask = nil
+            }
+            return
+        }
+        gatewayUsageAutoRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.engine.refreshUsage(aliases: batch.aliases)
+            let isCurrent = self.gatewayUsageAutoRefreshTracker.generation == batch.generation
+            if isCurrent {
+                self.gatewayUsageAutoRefreshTask = nil
+            }
+            if Task.isCancelled {
+                self.gatewayUsageAutoRefreshTracker.revertCancelled(
+                    accountIDs: batch.accountIDs,
+                    generation: batch.generation
+                )
+                return
+            }
+            guard isCurrent, !self.cutoverActive, !self.preparingToTerminate else { return }
+            await self.refreshSnapshot()
+        }
     }
 
     private func handle(event: AppEvent) {
@@ -930,7 +1029,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .refreshed, .snapshotChanged:
             break
         }
-        Task { @MainActor in await self.refreshSnapshot() }
+        scheduleSnapshotRefresh()
     }
 
     // MARK: - Alpha review delegation
@@ -1757,7 +1856,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await engine.setStrategy(strategy); await refreshSnapshot() }
     }
 
-    @objc private func refreshUsage() { Task { await engine.refreshAllUsage(); await refreshSnapshot() } }
+    @objc private func refreshUsage() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let startedInGatewayMode = self.latest.routingEngine == .gateway
+            self.manualUsageRefreshCount += 1
+            let manualGeneration = self.cancelGatewayUsageAutoRefresh(clearAttempts: false)
+            defer {
+                self.manualUsageRefreshCount -= 1
+                if self.manualUsageRefreshCount == 0 {
+                    self.scheduleGatewayUsageAutoRefreshIfNeeded()
+                }
+            }
+            await self.engine.refreshAllUsage()
+            guard !self.preparingToTerminate else { return }
+            await self.refreshSnapshot()
+            if startedInGatewayMode,
+               !self.cutoverActive,
+               self.latest.routingEngine == .gateway,
+               self.gateway.snapshot.status == .reachable {
+                self.gatewayUsageAutoRefreshTracker.recordManualRefreshResult(
+                    accounts: self.latest.accounts,
+                    generation: manualGeneration
+                )
+            }
+        }
+    }
 
     private func rescanAccounts() {
         Task { await engine.importAccounts(); await refreshSnapshot() }

@@ -29,6 +29,8 @@ public actor GatewayCodexAccounts {
     private let legacyStore: AccountStore
     private let managementProvider: ManagementProvider
     private var windows: [UUID: [UsageWindow]] = [:]
+    private var unauthorizedTokens: [UUID: String] = [:]
+    private var refreshAttemptedTokens: [UUID: String] = [:]
     private static let pinFileName = "gateway-pin.json"
 
     private var mutationInFlight = false
@@ -36,6 +38,11 @@ public actor GatewayCodexAccounts {
     private var pendingWaiterIDs: Set<UUID> = []
     private var cancelledWaiterIDs: Set<UUID> = []
     private var mutationWaiters: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)] = []
+
+    private var inFlightRefreshIDs: Set<UUID> = []
+    private var pendingRefreshWaiterIDs: Set<UUID> = []
+    private var cancelledRefreshWaiterIDs: Set<UUID> = []
+    private var refreshWaiters: [UUID: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)]] = [:]
 
     public init(supportDirectory: URL, legacyStore: AccountStore) {
         let settingsStore = GatewaySettingsStore(url: supportDirectory.appendingPathComponent("gateway-settings.json"))
@@ -71,6 +78,248 @@ public actor GatewayCodexAccounts {
 
     public func account(_ alias: String) async -> Account? {
         await entries().first { $0.account.alias == alias }?.account
+    }
+
+    public func credentialFileNames() async -> Set<String> {
+        Set(await entries().map(\.name))
+    }
+
+    public func reconcileDuplicateCredentialsAfterSignIn(
+        previousCredentialNames: Set<String>
+    ) async throws -> Int {
+        try await beginMutation()
+        defer { endMutation() }
+
+        let currentEntries = await entries()
+        let initialFreshEntries = currentEntries.filter {
+            !previousCredentialNames.contains($0.name)
+                && $0.account.routingEnabled
+                && !JWT.isStale($0.account.accessToken)
+                && !$0.account.needsLogin
+        }
+        guard !initialFreshEntries.isEmpty else { return 0 }
+
+        let (snapshot, management) = try await managementProvider()
+        try Task.checkCancellation()
+
+        let liveEntries = await entries()
+        let liveFreshEntries = liveEntries.filter {
+            !previousCredentialNames.contains($0.name)
+                && $0.account.routingEnabled
+                && !JWT.isStale($0.account.accessToken)
+                && !$0.account.needsLogin
+        }
+        guard !liveFreshEntries.isEmpty else { return 0 }
+
+        var removedCount = 0
+        var removedNames = Set<String>()
+        let livePriorityByName: [String: Int] = Dictionary(
+            snapshot.accounts
+                .filter { $0.provider.lowercased() == "codex" }
+                .compactMap { account in
+                    guard let name = account.credentialName else { return nil }
+                    return (name, max(0, account.priority ?? 0))
+                },
+            uniquingKeysWith: max
+        )
+
+        for fresh in liveFreshEntries {
+            try Task.checkCancellation()
+            guard let freshCredential = snapshot.accounts.first(where: {
+                $0.provider.lowercased() == "codex"
+                    && $0.credentialName == fresh.name
+                    && $0.disabled != true
+                    && $0.canManage
+            }) else { continue }
+
+            var freshCurrentPriority = max(fresh.account.priority, max(0, freshCredential.priority ?? 0))
+            let freshOwnerID = fresh.account.credentialAccountID ?? fresh.account.accountID
+            let matchingStale = liveEntries
+                .filter { stale in
+                    guard previousCredentialNames.contains(stale.name),
+                          !removedNames.contains(stale.name),
+                          stale.name != fresh.name else { return false }
+                    let staleOwnerID = stale.account.credentialAccountID ?? stale.account.accountID
+                    guard stale.account.accountID == fresh.account.accountID,
+                          staleOwnerID == freshOwnerID else { return false }
+                    if !stale.account.userID.isEmpty && !fresh.account.userID.isEmpty {
+                        return stale.account.userID == fresh.account.userID
+                    }
+                    return !stale.account.email.isEmpty
+                        && stale.account.email.lowercased() == fresh.account.email.lowercased()
+                }
+                .sorted { lhs, rhs in
+                    let lhsPriority = max(lhs.account.priority, livePriorityByName[lhs.name] ?? 0)
+                    let rhsPriority = max(rhs.account.priority, livePriorityByName[rhs.name] ?? 0)
+                    if lhsPriority != rhsPriority {
+                        return lhsPriority > rhsPriority
+                    }
+                    return lhs.name < rhs.name
+                }
+
+            for stale in matchingStale {
+                try Task.checkCancellation()
+                guard readCurrentCredential(name: fresh.name, expectedID: fresh.account.telemetryID) != nil else {
+                    break
+                }
+                guard let staleCredential = snapshot.accounts.first(where: {
+                    $0.provider.lowercased() == "codex"
+                        && $0.credentialName == stale.name
+                        && $0.canManage
+                }) else { continue }
+
+                let previousFreshPriority = freshCurrentPriority
+                let staleEnabled = stale.account.routingEnabled && staleCredential.disabled != true
+                let stalePriority = max(stale.account.priority, max(0, staleCredential.priority ?? 0))
+                let targetPriority = staleEnabled ? max(stalePriority, previousFreshPriority) : previousFreshPriority
+                let existingPin = readPinRecord()
+                let migratedPinSource: GatewayPinRecord?
+                if staleEnabled,
+                   let pin = existingPin,
+                   pin.credentialName == stale.name,
+                   Self.verifiedPinnedAlias(for: pin, in: liveEntries, snapshotAccounts: snapshot.accounts) != nil {
+                    migratedPinSource = pin
+                } else {
+                    migratedPinSource = nil
+                }
+
+                var raisedFreshPriority = false
+                if staleEnabled && targetPriority > freshCurrentPriority {
+                    try await management.setPriority(targetPriority, for: freshCredential)
+                    raisedFreshPriority = true
+                    freshCurrentPriority = targetPriority
+                }
+
+                var migratedPin = false
+                if let pin = migratedPinSource {
+                    let migratedRecord = GatewayPinRecord(
+                        credentialName: fresh.name,
+                        previousPriority: pin.previousPriority,
+                        pinnedPriority: pin.pinnedPriority
+                    )
+                    do {
+                        try writePinRecord(migratedRecord)
+                        migratedPin = true
+                    } catch {
+                        if raisedFreshPriority {
+                            let freshRolledBack = await Task.detached {
+                                do {
+                                    try await management.setPriority(previousFreshPriority, for: freshCredential)
+                                    return true
+                                } catch {
+                                    return false
+                                }
+                            }.value
+                            if freshRolledBack {
+                                freshCurrentPriority = previousFreshPriority
+                            } else {
+                                deletePinRecord()
+                            }
+                        }
+                        throw GatewayError.settingsUnavailable
+                    }
+                }
+
+                if staleCredential.canManage || staleCredential.hasAuthIndex {
+                    _ = await Task.detached {
+                        try? await management.clearSessionAffinity(for: staleCredential)
+                    }.value
+                }
+
+                guard readCurrentCredential(name: fresh.name, expectedID: fresh.account.telemetryID) != nil else {
+                    let rolledBack = await rollbackFreshMigration(
+                        freshCredential: freshCredential,
+                        previousFreshPriority: previousFreshPriority,
+                        raisedFreshPriority: raisedFreshPriority,
+                        migratedPin: migratedPin,
+                        originalPin: migratedPinSource,
+                        management: management
+                    )
+                    if rolledBack {
+                        freshCurrentPriority = previousFreshPriority
+                    }
+                    break
+                }
+
+                do {
+                    try await management.remove(staleCredential)
+                } catch {
+                    let rolledBack = await rollbackFreshMigration(
+                        freshCredential: freshCredential,
+                        previousFreshPriority: previousFreshPriority,
+                        raisedFreshPriority: raisedFreshPriority,
+                        migratedPin: migratedPin,
+                        originalPin: migratedPinSource,
+                        management: management
+                    )
+                    if rolledBack {
+                        freshCurrentPriority = previousFreshPriority
+                    }
+                    throw error
+                }
+
+                if migratedPin {
+                    let peersToClear = snapshot.accounts.filter { other in
+                        other.provider.lowercased() == "codex"
+                            && other.credentialName != fresh.name
+                            && other.credentialName != stale.name
+                            && !removedNames.contains(other.credentialName ?? "")
+                            && (other.canManage || other.hasAuthIndex)
+                    }
+                    if !peersToClear.isEmpty {
+                        await Task.detached {
+                            for other in peersToClear {
+                                _ = try? await management.clearSessionAffinity(for: other)
+                            }
+                        }.value
+                    }
+                } else if readPinRecord()?.credentialName == stale.name {
+                    deletePinRecord()
+                }
+
+                pruneCaches(for: stale.account.telemetryID)
+                removedNames.insert(stale.name)
+                removedCount += 1
+            }
+        }
+
+        return removedCount
+    }
+
+    private func rollbackFreshMigration(
+        freshCredential: GatewayAccount,
+        previousFreshPriority: Int,
+        raisedFreshPriority: Bool,
+        migratedPin: Bool,
+        originalPin: GatewayPinRecord?,
+        management: GatewayAccountManagement
+    ) async -> Bool {
+        let freshRolledBack: Bool
+        if raisedFreshPriority {
+            freshRolledBack = await Task.detached {
+                do {
+                    try await management.setPriority(previousFreshPriority, for: freshCredential)
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+        } else {
+            freshRolledBack = true
+        }
+
+        if migratedPin {
+            if let originalPin, !raisedFreshPriority || freshRolledBack {
+                do {
+                    try writePinRecord(originalPin)
+                } catch {
+                    deletePinRecord()
+                }
+            } else {
+                deletePinRecord()
+            }
+        }
+        return freshRolledBack
     }
 
     public func pinnedAlias() async -> String? {
@@ -147,7 +396,9 @@ public actor GatewayCodexAccounts {
                     try? await management.clearSessionAffinity(for: targetCredential)
                 }.value
             }
-            return .unpinned(alias: targetEntry.account.alias, restoredPriority: existingRecord.previousPriority)
+            let resolvedAlias = (await entries()).first(where: { $0.name == targetEntry.name })?.account.alias
+                ?? targetEntry.account.alias
+            return .unpinned(alias: resolvedAlias, restoredPriority: existingRecord.previousPriority)
         }
 
         let oldCredential: GatewayAccount?
@@ -267,26 +518,496 @@ public actor GatewayCodexAccounts {
             }.value
         }
 
-        return .pinned(alias: targetEntry.account.alias, priority: pinnedPriority)
+        let resolvedAlias = (await entries()).first(where: { $0.name == targetEntry.name })?.account.alias
+            ?? targetEntry.account.alias
+        return .pinned(alias: resolvedAlias, priority: pinnedPriority)
     }
 
     func refreshUsage(using usage: any UsageFetching, aliases: Set<String>? = nil) async -> [Account] {
+        let allEntries = await entries()
+        if !allEntries.isEmpty {
+            let liveIDs = Set(allEntries.map(\.account.telemetryID))
+            windows = windows.filter { liveIDs.contains($0.key) }
+            unauthorizedTokens = unauthorizedTokens.filter { liveIDs.contains($0.key) }
+            refreshAttemptedTokens = refreshAttemptedTokens.filter { liveIDs.contains($0.key) }
+        }
+
         var accounts: [Account] = []
-        for var account in await all() where aliases?.contains(account.alias) ?? true {
+        for entry in allEntries where aliases?.contains(entry.account.alias) ?? true {
             if Task.isCancelled { break }
-            if !account.needsLogin {
-                account.usage = (try? await usage.fetch(accessToken: account.accessToken, accountID: account.accountID)) ?? []
-            } else {
-                account.usage = []
+            let id = entry.account.telemetryID
+            guard let initialDisk = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                continue
             }
-            windows[account.telemetryID] = account.usage
-            accounts.append(account)
+            let initialToken = initialDisk.accessToken
+            var account = Self.account(from: initialDisk, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken)
+
+            if !inFlightRefreshIDs.contains(id) && account.needsLogin && refreshAttemptedTokens[id] == initialToken {
+                windows[id] = []
+                account.usage = []
+                account.needsLogin = true
+                accounts.append(account)
+                continue
+            }
+
+            if JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken {
+                if let refreshedAccount = await attemptGatewayRefreshAndUsageFetch(
+                    entry: entry,
+                    initialToken: initialToken,
+                    using: usage
+                ) {
+                    if Task.isCancelled { break }
+                    accounts.append(refreshedAccount)
+                }
+                continue
+            }
+
+            do {
+                let fetched = try await usage.fetch(accessToken: initialToken, accountID: initialDisk.accountID)
+                guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                    pruneCaches(for: id)
+                    continue
+                }
+                clearUnauthorized(for: id, matching: initialToken)
+                clearRefreshAttempted(for: id, matching: initialToken)
+                if current.accessToken == initialToken {
+                    windows[id] = fetched
+                    account = Self.account(from: current, alias: entry.account.alias, windows: fetched, needsLogin: false)
+                } else {
+                    account = Self.account(
+                        from: current,
+                        alias: entry.account.alias,
+                        windows: windows[id] ?? [],
+                        needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
+                    )
+                }
+                accounts.append(account)
+            } catch UsageClient.UsageError.unauthorized {
+                if let refreshedAccount = await attemptGatewayRefreshAndUsageFetch(
+                    entry: entry,
+                    initialToken: initialToken,
+                    using: usage
+                ) {
+                    if Task.isCancelled { break }
+                    accounts.append(refreshedAccount)
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                    pruneCaches(for: id)
+                    continue
+                }
+                account = Self.account(
+                    from: current,
+                    alias: entry.account.alias,
+                    windows: windows[id] ?? [],
+                    needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
+                )
+                accounts.append(account)
+            }
         }
         return accounts
     }
 
+    private func attemptGatewayRefreshAndUsageFetch(
+        entry: Entry,
+        initialToken: String,
+        using usage: any UsageFetching
+    ) async -> Account? {
+        let id = entry.account.telemetryID
+        do {
+            try await beginRefresh(for: id)
+        } catch {
+            return nil
+        }
+        defer { endRefresh(for: id) }
+
+        guard let beforeRefresh = readCurrentCredential(name: entry.name, expectedID: id) else {
+            pruneCaches(for: id)
+            return nil
+        }
+
+        // If another concurrent refresh or external rotation already replaced the token with a fresh one,
+        // skip management.refresh and either honor existing suppression or retry usage.fetch directly.
+        if beforeRefresh.accessToken != initialToken && !JWT.isStale(beforeRefresh.accessToken) {
+            if unauthorizedTokens[id] == beforeRefresh.accessToken && refreshAttemptedTokens[id] == beforeRefresh.accessToken {
+                windows[id] = []
+                return Self.account(from: beforeRefresh, alias: entry.account.alias, windows: [], needsLogin: true)
+            }
+            return await fetchUsageForRotatedCredential(
+                beforeRefresh,
+                alias: entry.account.alias,
+                previousToken: initialToken,
+                using: usage
+            )
+        }
+
+        let tokenToRefresh = beforeRefresh.accessToken
+        if refreshAttemptedTokens[id] == tokenToRefresh
+            && (JWT.isStale(tokenToRefresh) || unauthorizedTokens[id] == tokenToRefresh) {
+            windows[id] = []
+            return Self.account(from: beforeRefresh, alias: entry.account.alias, windows: [], needsLogin: true)
+        }
+
+        let snapshot: GatewaySnapshot
+        let management: GatewayAccountManagement
+        do {
+            (snapshot, management) = try await managementProvider()
+        } catch is CancellationError {
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            return Self.account(
+                from: current,
+                alias: entry.account.alias,
+                windows: windows[id] ?? [],
+                needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
+            )
+        } catch {
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            if current.accessToken == tokenToRefresh {
+                unauthorizedTokens[id] = tokenToRefresh
+                windows[id] = []
+                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+            }
+            if !JWT.isStale(current.accessToken) {
+                return await fetchUsageForRotatedCredential(
+                    current,
+                    alias: entry.account.alias,
+                    previousToken: tokenToRefresh,
+                    using: usage
+                )
+            }
+            return Self.account(
+                from: current,
+                alias: entry.account.alias,
+                windows: windows[id] ?? [],
+                needsLogin: true
+            )
+        }
+
+        guard snapshot.status == .reachable else {
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            if current.accessToken == tokenToRefresh {
+                unauthorizedTokens[id] = tokenToRefresh
+                windows[id] = []
+                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+            }
+            if !JWT.isStale(current.accessToken) {
+                return await fetchUsageForRotatedCredential(
+                    current,
+                    alias: entry.account.alias,
+                    previousToken: tokenToRefresh,
+                    using: usage
+                )
+            }
+            return Self.account(
+                from: current,
+                alias: entry.account.alias,
+                windows: windows[id] ?? [],
+                needsLogin: true
+            )
+        }
+
+        let matchingCredential = snapshot.accounts.first {
+            $0.provider.lowercased() == "codex" && $0.credentialName == entry.name
+        }
+
+        guard let credential = matchingCredential else {
+            // Reachable snapshot does not yet list this credential: if deleted on disk, prune;
+            // if still on disk (unindexed race), mark unauthorized without setting refreshAttemptedTokens
+            // so the next poll retries once indexed.
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            if current.accessToken == tokenToRefresh {
+                unauthorizedTokens[id] = tokenToRefresh
+                windows[id] = []
+                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+            }
+            if !JWT.isStale(current.accessToken) {
+                return await fetchUsageForRotatedCredential(
+                    current,
+                    alias: entry.account.alias,
+                    previousToken: tokenToRefresh,
+                    using: usage
+                )
+            }
+            return Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true)
+        }
+
+        guard credential.canManage else {
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            if current.accessToken == tokenToRefresh {
+                unauthorizedTokens[id] = tokenToRefresh
+                refreshAttemptedTokens[id] = tokenToRefresh
+                windows[id] = []
+                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+            }
+            if !JWT.isStale(current.accessToken) {
+                return await fetchUsageForRotatedCredential(
+                    current,
+                    alias: entry.account.alias,
+                    previousToken: tokenToRefresh,
+                    using: usage
+                )
+            }
+            return Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true)
+        }
+
+        // Re-verify immediately before invoking management.refresh(credential).
+        guard let preCall = readCurrentCredential(name: entry.name, expectedID: id) else {
+            pruneCaches(for: id)
+            return nil
+        }
+        if preCall.accessToken != tokenToRefresh && !JWT.isStale(preCall.accessToken) {
+            if unauthorizedTokens[id] == preCall.accessToken && refreshAttemptedTokens[id] == preCall.accessToken {
+                windows[id] = []
+                return Self.account(from: preCall, alias: entry.account.alias, windows: [], needsLogin: true)
+            }
+            return await fetchUsageForRotatedCredential(
+                preCall,
+                alias: entry.account.alias,
+                previousToken: tokenToRefresh,
+                using: usage
+            )
+        }
+
+        let refreshedTokenSource = preCall.accessToken
+        do {
+            try await management.refresh(credential)
+        } catch is CancellationError {
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            clearRefreshAttempted(for: id, matching: refreshedTokenSource)
+            return Self.account(
+                from: current,
+                alias: entry.account.alias,
+                windows: windows[id] ?? [],
+                needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
+            )
+        } catch {
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            if current.accessToken == refreshedTokenSource {
+                unauthorizedTokens[id] = refreshedTokenSource
+                refreshAttemptedTokens[id] = refreshedTokenSource
+                windows[id] = []
+                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+            }
+            clearUnauthorized(for: id, matching: refreshedTokenSource)
+            clearRefreshAttempted(for: id, matching: refreshedTokenSource)
+            if !JWT.isStale(current.accessToken) {
+                return await fetchUsageForRotatedCredential(
+                    current,
+                    alias: entry.account.alias,
+                    previousToken: refreshedTokenSource,
+                    using: usage
+                )
+            }
+            return Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true)
+        }
+
+        guard let refreshed = readCurrentCredential(name: entry.name, expectedID: id) else {
+            pruneCaches(for: id)
+            return nil
+        }
+
+        guard refreshed.accessToken != refreshedTokenSource,
+              !JWT.isStale(refreshed.accessToken) else {
+            let finalToken = refreshed.accessToken
+            unauthorizedTokens[id] = finalToken
+            refreshAttemptedTokens[id] = finalToken
+            windows[id] = []
+            return Self.account(from: refreshed, alias: entry.account.alias, windows: [], needsLogin: true)
+        }
+
+        return await fetchUsageForRotatedCredential(
+            refreshed,
+            alias: entry.account.alias,
+            previousToken: refreshedTokenSource,
+            using: usage
+        )
+    }
+
+    private func fetchUsageForRotatedCredential(
+        _ refreshed: DiskCredentialState,
+        alias: String,
+        previousToken: String,
+        using usage: any UsageFetching
+    ) async -> Account? {
+        let id = refreshed.telemetryID
+        let rotatedToken = refreshed.accessToken
+        clearUnauthorized(for: id, matching: previousToken)
+        clearRefreshAttempted(for: id, matching: previousToken)
+        do {
+            let fetched = try await usage.fetch(
+                accessToken: rotatedToken,
+                accountID: refreshed.accountID
+            )
+            guard let current = readCurrentCredential(name: refreshed.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            clearUnauthorized(for: id, matching: rotatedToken)
+            clearRefreshAttempted(for: id, matching: rotatedToken)
+            if current.accessToken == rotatedToken {
+                windows[id] = fetched
+                return Self.account(from: current, alias: alias, windows: fetched, needsLogin: false)
+            }
+            return Self.account(
+                from: current,
+                alias: alias,
+                windows: windows[id] ?? [],
+                needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
+            )
+        } catch UsageClient.UsageError.unauthorized {
+            guard let current = readCurrentCredential(name: refreshed.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            if current.accessToken == rotatedToken {
+                unauthorizedTokens[id] = rotatedToken
+                refreshAttemptedTokens[id] = rotatedToken
+                windows[id] = []
+                return Self.account(from: current, alias: alias, windows: [], needsLogin: true)
+            }
+            return Self.account(
+                from: current,
+                alias: alias,
+                windows: windows[id] ?? [],
+                needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
+            )
+        } catch is CancellationError {
+            guard let current = readCurrentCredential(name: refreshed.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            clearRefreshAttempted(for: id, matching: rotatedToken)
+            return Self.account(
+                from: current,
+                alias: alias,
+                windows: windows[id] ?? [],
+                needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
+            )
+        } catch {
+            guard let current = readCurrentCredential(name: refreshed.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return nil
+            }
+            clearRefreshAttempted(for: id, matching: rotatedToken)
+            return Self.account(
+                from: current,
+                alias: alias,
+                windows: windows[id] ?? [],
+                needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
+            )
+        }
+    }
+
+    private func pruneCaches(for id: UUID) {
+        windows.removeValue(forKey: id)
+        unauthorizedTokens.removeValue(forKey: id)
+        refreshAttemptedTokens.removeValue(forKey: id)
+    }
+
+    private func clearUnauthorized(for id: UUID, matching token: String) {
+        if unauthorizedTokens[id] == token {
+            unauthorizedTokens.removeValue(forKey: id)
+        }
+    }
+
+    private func clearRefreshAttempted(for id: UUID, matching token: String) {
+        if refreshAttemptedTokens[id] == token {
+            refreshAttemptedTokens.removeValue(forKey: id)
+        }
+    }
+
+    private func beginRefresh(for id: UUID) async throws {
+        try Task.checkCancellation()
+        if inFlightRefreshIDs.contains(id) {
+            let waiterID = UUID()
+            pendingRefreshWaiterIDs.insert(waiterID)
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    pendingRefreshWaiterIDs.remove(waiterID)
+                    if cancelledRefreshWaiterIDs.remove(waiterID) != nil || Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if !inFlightRefreshIDs.contains(id) {
+                        inFlightRefreshIDs.insert(id)
+                        continuation.resume()
+                        return
+                    }
+                    refreshWaiters[id, default: []].append((id: waiterID, continuation: continuation))
+                }
+            } onCancel: {
+                Task { await self.cancelRefreshWaiter(waiterID, for: id) }
+            }
+            if Task.isCancelled {
+                endRefresh(for: id)
+                throw CancellationError()
+            }
+        } else {
+            inFlightRefreshIDs.insert(id)
+        }
+    }
+
+    private func cancelRefreshWaiter(_ waiterID: UUID, for id: UUID) {
+        if var waiters = refreshWaiters[id],
+           let index = waiters.firstIndex(where: { $0.id == waiterID }) {
+            let waiter = waiters.remove(at: index)
+            if waiters.isEmpty {
+                refreshWaiters.removeValue(forKey: id)
+            } else {
+                refreshWaiters[id] = waiters
+            }
+            waiter.continuation.resume(throwing: CancellationError())
+            return
+        }
+        if pendingRefreshWaiterIDs.contains(waiterID) {
+            cancelledRefreshWaiterIDs.insert(waiterID)
+        }
+    }
+
+    private func endRefresh(for id: UUID) {
+        if var waiters = refreshWaiters[id], !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            if waiters.isEmpty {
+                refreshWaiters.removeValue(forKey: id)
+            } else {
+                refreshWaiters[id] = waiters
+            }
+            next.continuation.resume()
+        } else {
+            inFlightRefreshIDs.remove(id)
+        }
+    }
+
     func observe(_ account: Account, windows: [UsageWindow]) {
-        self.windows[account.telemetryID] = windows
+        let id = account.telemetryID
+        self.windows[id] = windows
+        guard !windows.isEmpty else { return }
+        clearUnauthorized(for: id, matching: account.accessToken)
+        clearRefreshAttempted(for: id, matching: account.accessToken)
     }
 
     func setDisabled(_ disabled: Bool, alias: String) async throws {
@@ -581,6 +1302,60 @@ public actor GatewayCodexAccounts {
         let account: Account
     }
 
+    private struct DiskCredentialState {
+        let name: String
+        let telemetryID: UUID
+        let accountID: String
+        let credentialOwnerID: String
+        let userID: String
+        let email: String
+        let planType: String?
+        let accessToken: String
+        let priority: Int
+        let routingEnabled: Bool
+    }
+
+    private struct WorkspaceDuplicateKey: Hashable {
+        let accountID: String
+        let credentialOwnerID: String
+        let identityKey: String
+    }
+
+    private struct ParsedCredential {
+        let name: String
+        let credential: Credential
+        let accountID: String
+        let credentialOwnerID: String
+        let userID: String
+        let email: String
+        let planType: String?
+        let previousAccount: Account?
+        let telemetryID: UUID
+        let shortID: String
+        let priority: Int
+        let routingEnabled: Bool
+        let needsLogin: Bool
+        let lastRefreshDate: Date
+
+        var workspaceDuplicateKey: WorkspaceDuplicateKey {
+            let trimmedUserID = userID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let identityKey: String
+            if !trimmedUserID.isEmpty {
+                identityKey = "user:\(trimmedUserID)"
+            } else if !trimmedEmail.isEmpty {
+                identityKey = "email:\(trimmedEmail)"
+            } else {
+                identityKey = "file:\(name)"
+            }
+            return WorkspaceDuplicateKey(
+                accountID: accountID,
+                credentialOwnerID: credentialOwnerID,
+                identityKey: identityKey
+            )
+        }
+    }
+
     private struct Credential: Decodable {
         let type: String
         let access_token: String
@@ -589,9 +1364,10 @@ public actor GatewayCodexAccounts {
         let plan_type: String?
         let disabled: Bool?
         let priority: Int?
+        let last_refresh: String?
 
         private enum CodingKeys: String, CodingKey {
-            case type, access_token, account_id, email, plan_type, disabled, priority
+            case type, access_token, account_id, email, plan_type, disabled, priority, last_refresh
         }
 
         init(from decoder: Decoder) throws {
@@ -603,6 +1379,7 @@ public actor GatewayCodexAccounts {
             plan_type = try container.decodeIfPresent(String.self, forKey: .plan_type)
             disabled = try container.decodeIfPresent(Bool.self, forKey: .disabled)
             priority = Self.decodePriority(from: container)
+            last_refresh = try container.decodeIfPresent(String.self, forKey: .last_refresh)
         }
 
         private static func decodePriority(from container: KeyedDecodingContainer<CodingKeys>) -> Int? {
@@ -640,9 +1417,8 @@ public actor GatewayCodexAccounts {
               directoryInfo.st_mode & 0o077 == 0,
               let names = try? FileManager.default.contentsOfDirectory(atPath: auth.path) else { return [] }
 
-        var usedAliases = Set<String>()
-        return names.sorted().compactMap { name in
-            guard let name = GatewayAccountManagement.safeCredentialName(name),
+        let parsed: [ParsedCredential] = names.compactMap { rawName in
+            guard let name = GatewayAccountManagement.safeCredentialName(rawName),
                   let credential = Self.readCredential(name, in: directory),
                   credential.type.lowercased() == "codex",
                   Self.safeHeaderValue(credential.access_token) else { return nil }
@@ -667,23 +1443,381 @@ public actor GatewayCodexAccounts {
             let id = UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
                                  digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
             let shortID = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-            let matchesNonArchived = previousAccount?.isArchived == false
-            let preferredAlias = matchesNonArchived ? previousAccount?.alias : nil
-            let alias = preferredAlias.flatMap { usedAliases.insert($0.lowercased()).inserted ? $0 : nil }
-                ?? "Gateway \(shortID)"
-            usedAliases.insert(alias.lowercased())
-            var account = Account(alias: alias, email: identity.email ?? credential.email ?? "", accountID: accountID,
-                                  userID: identity.userID ?? "", credentialAccountID: credentialOwnerID,
-                                  planType: identity.planType ?? credential.plan_type,
-                                  accessToken: credential.access_token, needsLogin: JWT.isStale(credential.access_token),
-                                  usage: windows[id] ?? [], routingEnabled: credential.disabled != true,
-                                  telemetryID: id)
-            account.priority = max(0, credential.priority ?? 0)
-            return Entry(name: name, account: account)
+            let isUnauthorized = unauthorizedTokens[id] == credential.access_token
+            return ParsedCredential(
+                name: name,
+                credential: credential,
+                accountID: accountID,
+                credentialOwnerID: credentialOwnerID,
+                userID: identity.userID ?? "",
+                email: identity.email ?? credential.email ?? "",
+                planType: identity.planType ?? credential.plan_type,
+                previousAccount: previousAccount,
+                telemetryID: id,
+                shortID: shortID,
+                priority: max(0, credential.priority ?? 0),
+                routingEnabled: credential.disabled != true,
+                needsLogin: JWT.isStale(credential.access_token) || isUnauthorized,
+                lastRefreshDate: Self.parseLastRefresh(credential.last_refresh)
+            )
+        }
+
+        let sensitiveIDs = Set(
+            parsed.flatMap { [$0.accountID, $0.credentialOwnerID] }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+
+        struct DuplicateGroup {
+            let key: WorkspaceDuplicateKey
+            let members: [ParsedCredential]
+            let legacyAlias: String?
+            let canonicalName: String
+
+            var leader: ParsedCredential { members[0] }
+            var followers: ArraySlice<ParsedCredential> { members.dropFirst() }
+        }
+
+        let groupedByWorkspace = Dictionary(grouping: parsed, by: \.workspaceDuplicateKey)
+        let groups: [DuplicateGroup] = groupedByWorkspace.map { key, rawMembers in
+            let orderedMembers = rawMembers.sorted(by: Self.isPreferredDuplicate)
+            let leader = orderedMembers[0]
+            let legacyAlias = Self.preferredLegacyAlias(for: leader, sensitiveIDs: sensitiveIDs)
+            let canonicalName = orderedMembers.map(\.name).min() ?? leader.name
+            return DuplicateGroup(
+                key: key,
+                members: orderedMembers,
+                legacyAlias: legacyAlias,
+                canonicalName: canonicalName
+            )
+        }
+
+        let legacyGroups = groups
+            .filter { $0.legacyAlias != nil }
+            .sorted { lhs, rhs in
+                let lhsAlias = lhs.legacyAlias!.lowercased()
+                let rhsAlias = rhs.legacyAlias!.lowercased()
+                if lhsAlias != rhsAlias { return lhsAlias < rhsAlias }
+                if lhs.key.accountID != rhs.key.accountID { return lhs.key.accountID < rhs.key.accountID }
+                if lhs.key.credentialOwnerID != rhs.key.credentialOwnerID {
+                    return lhs.key.credentialOwnerID < rhs.key.credentialOwnerID
+                }
+                return lhs.canonicalName < rhs.canonicalName
+            }
+
+        let nonLegacyGroups = groups
+            .filter { $0.legacyAlias == nil }
+            .sorted { lhs, rhs in
+                if lhs.key.accountID != rhs.key.accountID { return lhs.key.accountID < rhs.key.accountID }
+                if lhs.key.credentialOwnerID != rhs.key.credentialOwnerID {
+                    return lhs.key.credentialOwnerID < rhs.key.credentialOwnerID
+                }
+                if lhs.key.identityKey != rhs.key.identityKey { return lhs.key.identityKey < rhs.key.identityKey }
+                return lhs.canonicalName < rhs.canonicalName
+            }
+
+        let orderedForAliasing: [(item: ParsedCredential, legacyAlias: String?)] =
+            legacyGroups.map { ($0.leader, $0.legacyAlias) }
+            + nonLegacyGroups.map { ($0.leader, nil) }
+            + legacyGroups.flatMap { group in group.followers.map { ($0, group.legacyAlias) } }
+            + nonLegacyGroups.flatMap { group in group.followers.map { ($0, nil) } }
+
+        var usedAliases = Set<String>()
+        return orderedForAliasing.map { entryItem in
+            let item = entryItem.item
+            let baseAlias: String
+            if let legacyAlias = entryItem.legacyAlias {
+                baseAlias = legacyAlias
+            } else if let emailAlias = Self.sanitizedEmailAlias(item.email, sensitiveIDs: sensitiveIDs) {
+                baseAlias = emailAlias
+            } else {
+                baseAlias = "Gateway \(item.shortID)"
+            }
+
+            let alias = Self.assignUniqueAlias(
+                baseAlias: baseAlias,
+                planType: item.planType,
+                shortID: item.shortID,
+                sensitiveIDs: sensitiveIDs,
+                usedAliases: &usedAliases
+            )
+
+            var account = Account(
+                alias: alias,
+                email: item.email,
+                accountID: item.accountID,
+                userID: item.userID,
+                credentialAccountID: item.credentialOwnerID,
+                planType: item.planType,
+                accessToken: item.credential.access_token,
+                needsLogin: item.needsLogin,
+                usage: windows[item.telemetryID] ?? [],
+                routingEnabled: item.routingEnabled,
+                telemetryID: item.telemetryID
+            )
+            account.priority = item.priority
+            return Entry(name: item.name, account: account)
         }.sorted {
             if $0.account.priority != $1.account.priority { return $0.account.priority > $1.account.priority }
             return $0.account.alias < $1.account.alias
         }
+    }
+
+    private func readCurrentCredential(name: String, expectedID: UUID) -> DiskCredentialState? {
+        guard let live = try? settingsStore.load(), live.engine == .gateway, live.embeddedGatewayEnabled else { return nil }
+        guard let safeName = GatewayAccountManagement.safeCredentialName(name) else { return nil }
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let gatewayDirectory = open(dataDirectory.path, flags)
+        guard gatewayDirectory >= 0 else { return nil }
+        defer { close(gatewayDirectory) }
+        let directory = openat(gatewayDirectory, "auth", flags)
+        guard directory >= 0 else { return nil }
+        defer { close(directory) }
+        var directoryInfo = stat()
+        guard fstat(directory, &directoryInfo) == 0, directoryInfo.st_uid == geteuid(),
+              directoryInfo.st_mode & 0o077 == 0,
+              let credential = Self.readCredential(safeName, in: directory),
+              credential.type.lowercased() == "codex",
+              Self.safeHeaderValue(credential.access_token) else { return nil }
+        let identity = JWT.identity(fromAccessToken: credential.access_token)
+        let configuredAccountID = credential.account_id.flatMap { $0.isEmpty ? nil : $0 }
+        let jwtAccountID = identity.accountID.flatMap { $0.isEmpty ? nil : $0 }
+        guard let accountID = configuredAccountID ?? jwtAccountID,
+              Self.safeHeaderValue(accountID) else { return nil }
+        let credentialOwnerID = jwtAccountID ?? accountID
+        guard Self.safeHeaderValue(credentialOwnerID) else { return nil }
+        let digest = Array(SHA256.hash(data: Data("CodexSwap gateway credential v1\n\(safeName)\n\(accountID)\n\(identity.userID ?? "")".utf8)))
+        let id = UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+                             digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
+        guard id == expectedID else { return nil }
+        return DiskCredentialState(
+            name: safeName,
+            telemetryID: id,
+            accountID: accountID,
+            credentialOwnerID: credentialOwnerID,
+            userID: identity.userID ?? "",
+            email: identity.email ?? credential.email ?? "",
+            planType: identity.planType ?? credential.plan_type,
+            accessToken: credential.access_token,
+            priority: max(0, credential.priority ?? 0),
+            routingEnabled: credential.disabled != true
+        )
+    }
+
+    private static func account(
+        from state: DiskCredentialState,
+        alias: String,
+        windows: [UsageWindow],
+        needsLogin: Bool
+    ) -> Account {
+        var account = Account(
+            alias: alias,
+            email: state.email,
+            accountID: state.accountID,
+            userID: state.userID,
+            credentialAccountID: state.credentialOwnerID,
+            planType: state.planType,
+            accessToken: state.accessToken,
+            needsLogin: needsLogin,
+            usage: windows,
+            routingEnabled: state.routingEnabled,
+            telemetryID: state.telemetryID
+        )
+        account.priority = state.priority
+        return account
+    }
+
+    private static func isPreferredDuplicate(_ lhs: ParsedCredential, over rhs: ParsedCredential) -> Bool {
+        if lhs.routingEnabled != rhs.routingEnabled { return lhs.routingEnabled }
+        if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+        if lhs.needsLogin != rhs.needsLogin { return !lhs.needsLogin }
+        if lhs.lastRefreshDate != rhs.lastRefreshDate { return lhs.lastRefreshDate > rhs.lastRefreshDate }
+        return lhs.name < rhs.name
+    }
+
+    private static let forbiddenAliasKeywords = [
+        "email", "token", "accountid", "account id", "account-id", "account_id",
+        "creditid", "credit id", "credit-id", "credit_id", "authorization", "bearer",
+    ]
+
+    private static func looksLikeReference(_ normalizedValue: String) -> Bool {
+        let parts = normalizedValue.split(separator: " ", omittingEmptySubsequences: true)
+        return parts.count == 2 && parts[0] == "account" && Int(parts[1]) != nil
+    }
+
+    private static func matchesSensitiveID(_ normalizedValue: String, sensitiveIDs: Set<String>) -> Bool {
+        guard !normalizedValue.isEmpty else { return false }
+        for id in sensitiveIDs {
+            if normalizedValue == id { return true }
+            if normalizedValue.unicodeScalars.count >= 6 {
+                if normalizedValue.contains(id) { return true }
+                if id.hasPrefix(normalizedValue) { return true }
+                let prefix8 = String(id.prefix(8))
+                if prefix8.unicodeScalars.count >= 6 && normalizedValue.contains(prefix8) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isSafeAliasCandidate(_ value: String, sensitiveIDs: Set<String>) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...64).contains(trimmed.unicodeScalars.count),
+              trimmed.unicodeScalars.allSatisfy(Self.isSafeAliasScalar) else {
+            return false
+        }
+        let normalized = trimmed.lowercased()
+        guard !looksLikeReference(normalized),
+              !forbiddenAliasKeywords.contains(where: { normalized.contains($0) }),
+              !matchesSensitiveID(normalized, sensitiveIDs: sensitiveIDs) else {
+            return false
+        }
+        return true
+    }
+
+    private static func preferredLegacyAlias(
+        for item: ParsedCredential,
+        sensitiveIDs: Set<String>
+    ) -> String? {
+        guard item.previousAccount?.isArchived == false,
+              let legacy = item.previousAccount?.alias else {
+            return nil
+        }
+        guard !legacy.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+        }) else { return nil }
+        let trimmed = legacy.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let capped = truncateScalars(trimmed, limit: 64)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSafeAliasCandidate(capped, sensitiveIDs: sensitiveIDs) else { return nil }
+        return capped
+    }
+
+    private static func assignUniqueAlias(
+        baseAlias: String,
+        planType: String?,
+        shortID: String,
+        sensitiveIDs: Set<String>,
+        usedAliases: inout Set<String>
+    ) -> String {
+        let plan = normalizedPlan(planType, sensitiveIDs: sensitiveIDs)
+        var candidates: [String] = [baseAlias]
+        if let plan {
+            candidates.append(composedAlias(base: baseAlias, suffix: " - \(plan)"))
+        }
+        let shortSuffix = plan.map { " - \($0) - \(shortID.prefix(4))" } ?? " - \(shortID.prefix(4))"
+        candidates.append(composedAlias(base: baseAlias, suffix: shortSuffix))
+        candidates.append(composedAlias(base: baseAlias, suffix: " - \(shortID)"))
+        let opaquePrefixes = ["Gateway \(shortID)", "Codex \(shortID)", "Profile \(shortID)"]
+        candidates.append(contentsOf: opaquePrefixes)
+
+        if let chosen = candidates.first(where: {
+            isSafeAliasCandidate($0, sensitiveIDs: sensitiveIDs) && usedAliases.insert($0.lowercased()).inserted
+        }) {
+            return chosen
+        }
+        for prefix in opaquePrefixes where isSafeAliasCandidate(prefix, sensitiveIDs: sensitiveIDs) {
+            let maxAttempts = usedAliases.count + 16
+            for counter in 2...(maxAttempts + 1) {
+                for suffix in [" - \(counter)", " \(counter)"] {
+                    let numbered = composedAlias(base: prefix, suffix: suffix)
+                    if isSafeAliasCandidate(numbered, sensitiveIDs: sensitiveIDs)
+                        && usedAliases.insert(numbered.lowercased()).inserted {
+                        return numbered
+                    }
+                }
+            }
+        }
+        let baseFallback = "Gateway \(shortID)"
+        if usedAliases.insert(baseFallback.lowercased()).inserted {
+            return baseFallback
+        }
+        var counter = 2
+        var fallback = composedAlias(base: baseFallback, suffix: " - \(counter)")
+        while !usedAliases.insert(fallback.lowercased()).inserted {
+            counter += 1
+            fallback = composedAlias(base: baseFallback, suffix: " - \(counter)")
+        }
+        return fallback
+    }
+
+    private static func sanitizedEmailAlias(_ email: String, sensitiveIDs: Set<String>) -> String? {
+        guard !email.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+        }) else { return nil }
+        let trimmed = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let atIndex = trimmed.firstIndex(of: "@") else { return nil }
+        let domain = trimmed[trimmed.index(after: atIndex)...]
+        guard !domain.isEmpty,
+              !domain.contains("@"),
+              !domain.unicodeScalars.contains(where: CharacterSet.whitespacesAndNewlines.contains) else {
+            return nil
+        }
+        let localPart = trimmed[..<atIndex]
+        let filteredScalars = localPart.unicodeScalars.filter(Self.isSafeAliasScalar)
+        let cleaned = String(String.UnicodeScalarView(filteredScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        let truncated = truncateScalars(cleaned, limit: 64)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSafeAliasCandidate(truncated, sensitiveIDs: sensitiveIDs) else { return nil }
+        return truncated
+    }
+
+    private static func normalizedPlan(_ planType: String?, sensitiveIDs: Set<String>) -> String? {
+        guard let raw = planType else { return nil }
+        guard !raw.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0)
+        }) else { return nil }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized.range(of: #"^[a-z0-9][a-z0-9 _-]{0,23}$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+        guard !forbiddenAliasKeywords.contains(where: { normalized.contains($0) }),
+              !matchesSensitiveID(normalized, sensitiveIDs: sensitiveIDs) else {
+            return nil
+        }
+        return normalized
+    }
+
+    private static func composedAlias(base: String, suffix: String) -> String {
+        let maxBaseScalars = max(0, 64 - suffix.unicodeScalars.count)
+        let truncatedBase = truncateScalars(base, limit: maxBaseScalars)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !truncatedBase.isEmpty else {
+            return truncateScalars(suffix, limit: 64)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return "\(truncatedBase)\(suffix)"
+    }
+
+    private static func truncateScalars(_ value: String, limit: Int) -> String {
+        guard limit > 0 else { return "" }
+        guard value.unicodeScalars.count > limit else { return value }
+        return String(String.UnicodeScalarView(value.unicodeScalars.prefix(limit)))
+    }
+
+    private static func isSafeAliasScalar(_ scalar: Unicode.Scalar) -> Bool {
+        guard !CharacterSet.controlCharacters.contains(scalar),
+              !CharacterSet.newlines.contains(scalar) else { return false }
+        if CharacterSet.alphanumerics.contains(scalar) { return true }
+        switch scalar.value {
+        case 0x20, 0x2E, 0x5F, 0x2B, 0x2D: return true
+        default: return false
+        }
+    }
+
+    private static func parseLastRefresh(_ raw: String?) -> Date {
+        guard let raw else { return .distantPast }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .distantPast }
+        let parser = ISO8601DateFormatter()
+        parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = parser.date(from: trimmed) { return date }
+        parser.formatOptions = [.withInternetDateTime]
+        return parser.date(from: trimmed) ?? .distantPast
     }
 
     private static func readCredential(_ name: String, in directory: Int32) -> Credential? {

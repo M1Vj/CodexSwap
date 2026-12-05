@@ -1087,6 +1087,1923 @@ final class GatewayCodexAccountsTests: XCTestCase {
         await supervisor.stop()
     }
 
+    func testEmailBasedAliasesPlanDisambiguationSanitizerSafetyAndFallback() async throws {
+        let (root, auth, store) = try fixture()
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("a-alice.json"),
+            accountID: "acct-alice",
+            userID: "user-alice",
+            email: "alice@example.test",
+            planType: "plus",
+            priority: 1
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("b-multi-1.json"),
+            accountID: "acct-alex-plus-1",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "plus",
+            priority: 5
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("c-multi-team.json"),
+            accountID: "acct-alex-team",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "team",
+            priority: 4
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("d-multi-plus-2.json"),
+            accountID: "acct-alex-plus-2",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "plus",
+            priority: 3
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("e-multi-plus-3.json"),
+            accountID: "acct-alex-plus-3",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "plus",
+            priority: 2
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("f-quoted.json"),
+            accountID: "acct-quoted",
+            userID: "user-quoted",
+            email: "\"quoted.user\"@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("g-no-email.json"),
+            accountID: "acct-no-email",
+            userID: "user-no-email",
+            email: "",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("h-bad-email.json"),
+            accountID: "acct-bad-email",
+            userID: "user-bad-email",
+            email: "not-an-email",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("i-long-1.json"),
+            accountID: "acct-long-1",
+            userID: "user-long",
+            email: "\(String(repeating: "x", count: 72))@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("j-long-2.json"),
+            accountID: "acct-long-2",
+            userID: "user-long",
+            email: "\(String(repeating: "x", count: 72))@example.test",
+            planType: "team",
+            priority: 0
+        )
+
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let accounts = await source.all()
+        let byAccountID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.accountID, $0) })
+
+        XCTAssertEqual(byAccountID["acct-alice"]?.alias, "alice")
+        XCTAssertEqual(byAccountID["acct-alex-plus-1"]?.alias, "alex.dev")
+        XCTAssertEqual(byAccountID["acct-alex-team"]?.alias, "alex.dev - team")
+        XCTAssertEqual(byAccountID["acct-alex-plus-2"]?.alias, "alex.dev - plus")
+        let thirdPlusAlias = try XCTUnwrap(byAccountID["acct-alex-plus-3"]?.alias)
+        XCTAssertTrue(
+            thirdPlusAlias.hasPrefix("alex.dev - plus - "),
+            "expected short-ID collision suffix, got \(thirdPlusAlias)"
+        )
+        XCTAssertEqual(thirdPlusAlias.count, "alex.dev - plus - ".count + 4)
+
+        XCTAssertEqual(byAccountID["acct-quoted"]?.alias, "quoted.user")
+
+        let noEmailAlias = try XCTUnwrap(byAccountID["acct-no-email"]?.alias)
+        XCTAssertTrue(noEmailAlias.hasPrefix("Gateway "))
+        XCTAssertEqual(noEmailAlias.count, "Gateway ".count + 16)
+
+        let badEmailAlias = try XCTUnwrap(byAccountID["acct-bad-email"]?.alias)
+        XCTAssertTrue(badEmailAlias.hasPrefix("Gateway "))
+        XCTAssertEqual(badEmailAlias.count, "Gateway ".count + 16)
+
+        let longTeamAlias = try XCTUnwrap(byAccountID["acct-long-2"]?.alias)
+        XCTAssertLessThanOrEqual(longTeamAlias.unicodeScalars.count, 64)
+        XCTAssertTrue(longTeamAlias.hasSuffix(" - team"))
+
+        let privateValues = Set(accounts.flatMap { [$0.email, $0.accountID, $0.accessToken] })
+        for account in accounts {
+            XCTAssertEqual(
+                AgentSanitizer.safeAlias(account.alias, privateValues: privateValues),
+                account.alias,
+                "gateway alias \(account.alias) must remain compatible with AgentSanitizer.safeAlias"
+            )
+        }
+    }
+
+    func testPriorityAndHealthOrderPreventAlphabeticalAliasTheft() async throws {
+        let (root, auth, store) = try fixture()
+        await store.upsert(Account(
+            alias: "alex.dev",
+            email: "alex.dev@example.test",
+            accountID: "acct-shared-plus",
+            userID: "user-alex",
+            credentialAccountID: "acct-shared-plus",
+            accessToken: "legacy-access"
+        ))
+
+        // Lower-priority OAuth file sorts alphabetically BEFORE the pinned 32-hex imported file ("-" < "5").
+        let oauthFile = "codex-11223344-alex.dev@example.test-plus.json"
+        let importedFile = "codex-11223344556677889900aabbccddeeff.json"
+        XCTAssertLessThan(oauthFile, importedFile)
+
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(oauthFile),
+            accountID: "acct-shared-plus",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "plus",
+            priority: 0,
+            lastRefresh: "2026-12-05T10:00:00Z"
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(importedFile),
+            accountID: "acct-shared-plus",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "plus",
+            priority: 10,
+            lastRefresh: "2026-12-01T10:00:00Z"
+        )
+
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let accounts = await source.all()
+        XCTAssertEqual(accounts.count, 2)
+        XCTAssertEqual(accounts[0].priority, 10)
+        XCTAssertEqual(accounts[0].alias, "alex.dev")
+        XCTAssertEqual(accounts[1].priority, 0)
+        XCTAssertEqual(accounts[1].alias, "alex.dev - plus")
+
+        // Equal priority tie-breakers: enabled beats disabled (even with higher priority),
+        // healthy beats stale, newer last_refresh beats older last_refresh.
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("0-disabled-high.json"),
+            accountID: "acct-tie",
+            userID: "user-tie",
+            email: "tie@example.test",
+            planType: "plus",
+            priority: 99,
+            disabled: true,
+            lastRefresh: "2026-12-06T12:00:00Z",
+            revision: "disabled-high"
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("a-stale-older.json"),
+            accountID: "acct-tie",
+            userID: "user-tie",
+            email: "tie@example.test",
+            planType: "plus",
+            priority: 0,
+            exp: 1,
+            lastRefresh: "2026-12-05T12:00:00Z",
+            revision: "stale"
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("b-healthy-older.json"),
+            accountID: "acct-tie",
+            userID: "user-tie",
+            email: "tie@example.test",
+            planType: "plus",
+            priority: 0,
+            lastRefresh: "2026-12-04T12:00:00Z",
+            revision: "older"
+        )
+        let newerToken = try writeCodexCredentialFile(
+            auth.appendingPathComponent("c-healthy-newer.json"),
+            accountID: "acct-tie",
+            userID: "user-tie",
+            email: "tie@example.test",
+            planType: "plus",
+            priority: 0,
+            lastRefresh: "2026-12-05T11:30:00.500Z",
+            revision: "newer"
+        )
+
+        let tieAccounts = (await source.all()).filter { $0.accountID == "acct-tie" }
+        let winner = try XCTUnwrap(tieAccounts.first(where: { $0.alias == "tie" }))
+        XCTAssertTrue(winner.routingEnabled)
+        XCTAssertFalse(winner.needsLogin)
+        XCTAssertEqual(winner.accessToken, newerToken)
+        let staleEntry = try XCTUnwrap(tieAccounts.first(where: { $0.needsLogin }))
+        XCTAssertNotEqual(staleEntry.alias, "tie")
+        let disabledEntry = try XCTUnwrap(tieAccounts.first(where: { !$0.routingEnabled }))
+        XCTAssertNotEqual(disabledEntry.alias, "tie")
+    }
+
+    func testReconcileDuplicateCredentialsMigratesPinPriorityClearsAffinityAndPreservesDistinctWorkspaces() async throws {
+        let (root, auth, store) = try fixture()
+        await store.upsert(Account(
+            alias: "alex.dev",
+            email: "alex.dev@example.test",
+            accountID: "acct-plus",
+            userID: "user-alex",
+            credentialAccountID: "acct-plus",
+            accessToken: "legacy-access"
+        ))
+
+        let importedFile = "codex-11223344556677889900aabbccddeeff.json"
+        let oauthFile = "codex-11223344-alex.dev@example.test-plus.json"
+        let teamFile = "codex-99aa11bb-alex.dev@example.test-team.json"
+
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(importedFile),
+            accountID: "acct-plus",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "plus",
+            priority: 10
+        )
+        let importedGateway = GatewayAccount(
+            id: "gw-imported", provider: "codex", email: "alex.dev@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 10, credentialName: importedFile, authIndex: "idx-imported"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [importedGateway])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        // Pin the imported file at priority 10.
+        let pinResult = try await source.togglePin(alias: "alex.dev")
+        XCTAssertEqual(pinResult, .pinned(alias: "alex.dev", priority: 10))
+        await mock.resetLogs()
+
+        // Snapshot filenames before OAuth re-login.
+        let beforeReLogin = await source.credentialFileNames()
+        XCTAssertEqual(beforeReLogin, [importedFile])
+
+        // OAuth saves the new duplicate file for the exact same workspace & user.
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(oauthFile),
+            accountID: "acct-plus",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-oauth", provider: "codex", email: "alex.dev@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: oauthFile, authIndex: "idx-oauth"
+        ))
+
+        let removed = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeReLogin)
+        XCTAssertEqual(removed, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: auth.appendingPathComponent(importedFile).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(oauthFile).path))
+
+        let removedNames = await mock.removedNames
+        XCTAssertEqual(removedNames, [importedFile])
+        let clearedAffinity = await mock.clearAffinityNames
+        XCTAssertEqual(clearedAffinity, [importedFile])
+        let priorityCalls = await mock.setPriorityCalls
+        XCTAssertEqual(priorityCalls, [.init(name: oauthFile, priority: 10)])
+
+        let pinRecord = try JSONDecoder().decode(
+            GatewayPinRecord.self,
+            from: Data(contentsOf: root.appendingPathComponent("gateway-pin.json"))
+        )
+        XCTAssertEqual(pinRecord, GatewayPinRecord(credentialName: oauthFile, previousPriority: 10, pinnedPriority: 10))
+        let pinnedAfter = await source.pinnedAlias()
+        XCTAssertEqual(pinnedAfter, "alex.dev")
+        let remainingAfterReLogin = await source.all()
+        XCTAssertEqual(remainingAfterReLogin.count, 1)
+        XCTAssertEqual(remainingAfterReLogin.first?.alias, "alex.dev")
+        XCTAssertEqual(remainingAfterReLogin.first?.priority, 10)
+
+        // Now add a DIFFERENT workspace (team) under the SAME email -> must NOT delete either account!
+        await mock.resetLogs()
+        let beforeTeamSignIn = await source.credentialFileNames()
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(teamFile),
+            accountID: "acct-team",
+            userID: "user-alex",
+            email: "alex.dev@example.test",
+            planType: "team",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-team", provider: "codex", email: "alex.dev@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: teamFile, authIndex: "idx-team"
+        ))
+
+        let teamRemoved = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeTeamSignIn)
+        XCTAssertEqual(teamRemoved, 0)
+        let removedAfterTeam = await mock.removedNames
+        XCTAssertTrue(removedAfterTeam.isEmpty)
+        let accountsAfterTeam = await source.all()
+        XCTAssertEqual(Set(accountsAfterTeam.map(\.alias)), ["alex.dev", "alex.dev - team"])
+    }
+
+    func testReconcileDuplicateCredentialsNeverDeletesStaleFileWhenPriorityPinOrRemoveFails() async throws {
+        let (root, auth, store) = try fixture()
+        let staleFile = "codex-stale.json"
+        let freshFile = "codex-fresh.json"
+
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(staleFile),
+            accountID: "acct-same",
+            userID: "user-same",
+            email: "owner@example.test",
+            planType: "plus",
+            priority: 8
+        )
+        let staleGateway = GatewayAccount(
+            id: "gw-stale", provider: "codex", email: "owner@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 8, credentialName: staleFile, authIndex: "idx-stale"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [staleGateway])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        _ = try await source.togglePin(alias: "owner")
+        let previousNames = await source.credentialFileNames()
+
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(freshFile),
+            accountID: "acct-same",
+            userID: "user-same",
+            email: "owner@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-fresh", provider: "codex", email: "owner@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: freshFile, authIndex: "idx-fresh"
+        ))
+
+        let pinURL = root.appendingPathComponent("gateway-pin.json")
+
+        // 1. Priority migration failure -> stale file stays, pin stays on staleFile.
+        await mock.setPriorityHook { name, priority in
+            if name == freshFile && priority == 8 { throw GatewayError.unavailable }
+        }
+        do {
+            _ = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: previousNames)
+            XCTFail("expected setPriority failure")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .unavailable)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(staleFile).path))
+        let pinAfterPriorityFail = try JSONDecoder().decode(GatewayPinRecord.self, from: Data(contentsOf: pinURL))
+        XCTAssertEqual(pinAfterPriorityFail.credentialName, staleFile)
+
+        // 2. Pin write failure -> fresh priority rolled back to 0, stale file stays!
+        let pinBackup = root.appendingPathComponent("pin-backup.json")
+        await mock.setPriorityHook { name, priority in
+            if name == freshFile && priority == 8 {
+                try FileManager.default.moveItem(at: pinURL, to: pinBackup)
+                try FileManager.default.createDirectory(at: pinURL, withIntermediateDirectories: false)
+            }
+        }
+        do {
+            _ = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: previousNames)
+            XCTFail("expected settingsUnavailable on pin write")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .settingsUnavailable)
+        }
+        try FileManager.default.removeItem(at: pinURL)
+        try FileManager.default.moveItem(at: pinBackup, to: pinURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(staleFile).path))
+        let freshAfterPinFail = (await source.all()).first(where: { $0.priority == 0 })
+        XCTAssertNotNil(freshAfterPinFail)
+
+        // 3. Remove failure -> pin restored to staleFile AND fresh priority rolled back to 0!
+        await mock.setPriorityHook(nil)
+        await mock.setRemoveHook { _ in throw GatewayError.unavailable }
+        do {
+            _ = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: previousNames)
+            XCTFail("expected remove failure")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .unavailable)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(staleFile).path))
+        let pinAfterRemoveFail = try JSONDecoder().decode(GatewayPinRecord.self, from: Data(contentsOf: pinURL))
+        XCTAssertEqual(pinAfterRemoveFail.credentialName, staleFile)
+        let prioritiesAfterRemoveFail = (await source.all()).map(\.priority).sorted()
+        XCTAssertEqual(prioritiesAfterRemoveFail, [0, 8])
+    }
+
+    func testRefreshUsageHandles401GatewayRefreshRevokedDedupeUnreachableRetryAndTransientCachePreservation() async throws {
+        let (root, auth, store) = try fixture()
+        let fileURL = auth.appendingPathComponent("alice.json")
+        let token1 = try writeCodexCredentialFile(
+            fileURL,
+            accountID: "acct-alice",
+            userID: "user-alice",
+            email: "alice@example.test",
+            planType: "plus",
+            priority: 1,
+            revision: "rev-1"
+        )
+        let gatewayAccount = GatewayAccount(
+            id: "gw-alice", provider: "codex", email: "alice@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 1, credentialName: "alice.json", authIndex: "idx-alice"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [gatewayAccount])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+        let usage = ConfigurableUsageProbe()
+
+        // 1. Initial successful usage fetch populates cache.
+        let initialWindows = [
+            UsageWindow(label: "5h", usedPercent: 12, windowSeconds: 18_000, resetAt: nil),
+            UsageWindow(label: "Weekly", usedPercent: 34, windowSeconds: 604_800, resetAt: nil),
+        ]
+        await usage.setHandler { _, _ in initialWindows }
+        let firstPass = await source.refreshUsage(using: usage)
+        XCTAssertEqual(firstPass.first?.usage, initialWindows)
+        XCTAssertEqual(firstPass.first?.needsLogin, false)
+
+        // 2. Transient HTTP 500 error preserves cached windows and keeps needsLogin == false.
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.http(500) }
+        let transientPass = await source.refreshUsage(using: usage)
+        XCTAssertEqual(transientPass.first?.usage, initialWindows)
+        XCTAssertEqual(transientPass.first?.needsLogin, false)
+        let cachedAfterTransient = await source.account("alice")
+        XCTAssertEqual(cachedAfterTransient?.usage, initialWindows)
+        XCTAssertEqual(cachedAfterTransient?.needsLogin, false)
+
+        // 3. HTTP 401 triggers gateway POST credentials/refresh -> token rotates on disk -> retry succeeds!
+        let recoveredWindows = [
+            UsageWindow(label: "5h", usedPercent: 18, windowSeconds: 18_000, resetAt: nil),
+            UsageWindow(label: "Weekly", usedPercent: 40, windowSeconds: 604_800, resetAt: nil),
+        ]
+        let token2 = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "rev-2")
+        await mock.setRefreshHook { [fileURL] _ in
+            try Self.rewriteToken(fileURL, token: token2)
+        }
+        await usage.setHandler { token, _ in
+            if token == token1 { throw UsageClient.UsageError.unauthorized }
+            return recoveredWindows
+        }
+        let recoveredPass = await source.refreshUsage(using: usage)
+        XCTAssertEqual(recoveredPass.first?.usage, recoveredWindows)
+        XCTAssertEqual(recoveredPass.first?.needsLogin, false)
+        XCTAssertEqual(recoveredPass.first?.accessToken, token2)
+        let refreshCallsAfterRecovery = await mock.refreshCalls
+        XCTAssertEqual(refreshCallsAfterRecovery, ["alice.json"])
+
+        // 4. HTTP 401 when gateway is temporarily unreachable -> needsLogin == true, windows cleared,
+        //    and does NOT suppress retry once gateway recovers!
+        await mock.resetLogs()
+        await usage.resetCalls()
+        await mock.setProviderError(GatewayError.unavailable)
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.unauthorized }
+        let unreachablePass = await source.refreshUsage(using: usage)
+        XCTAssertEqual(unreachablePass.first?.needsLogin, true)
+        XCTAssertEqual(unreachablePass.first?.usage, [])
+
+        // Gateway recovers -> next refreshUsage retries management.refresh and recovers quota bars!
+        let token3 = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "rev-3")
+        await mock.setProviderError(nil)
+        await mock.setRefreshHook { [fileURL] _ in
+            try Self.rewriteToken(fileURL, token: token3)
+        }
+        await usage.setHandler { token, _ in
+            if token == token3 { return recoveredWindows }
+            throw UsageClient.UsageError.unauthorized
+        }
+        let afterRecoveryPass = await source.refreshUsage(using: usage)
+        XCTAssertEqual(afterRecoveryPass.first?.needsLogin, false)
+        XCTAssertEqual(afterRecoveryPass.first?.usage, recoveredWindows)
+        let refreshCallsAfterGatewayBack = await mock.refreshCalls
+        XCTAssertEqual(refreshCallsAfterGatewayBack, ["alice.json"])
+
+        // 5. HTTP 401 when refresh fails (revoked) -> needsLogin == true, clears windows,
+        //    and skips redundant refresh/usage fetches on subsequent ticks until access_token changes!
+        await mock.resetLogs()
+        await usage.resetCalls()
+        await mock.setRefreshHook { _ in throw GatewayError.unavailable }
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.unauthorized }
+        let revokedPass1 = await source.refreshUsage(using: usage)
+        XCTAssertEqual(revokedPass1.first?.needsLogin, true)
+        XCTAssertEqual(revokedPass1.first?.usage, [])
+        let refreshCountPass1 = await mock.refreshCalls.count
+        let usageCountPass1 = await usage.callCount
+        XCTAssertEqual(refreshCountPass1, 1)
+        XCTAssertEqual(usageCountPass1, 1)
+
+        // Second tick with same revoked token: zero additional usage or refresh calls!
+        let revokedPass2 = await source.refreshUsage(using: usage)
+        XCTAssertEqual(revokedPass2.first?.needsLogin, true)
+        XCTAssertEqual(revokedPass2.first?.usage, [])
+        let refreshCountPass2 = await mock.refreshCalls.count
+        let usageCountPass2 = await usage.callCount
+        XCTAssertEqual(refreshCountPass2, 1)
+        XCTAssertEqual(usageCountPass2, 1)
+
+        // Replacing access_token on disk auto-clears needsLogin immediately and allows fresh fetch!
+        let token4 = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "rev-4")
+        try Self.rewriteToken(fileURL, token: token4)
+        let accountAfterDiskRotation = await source.account("alice")
+        XCTAssertEqual(accountAfterDiskRotation?.needsLogin, false)
+        await usage.setHandler { _, _ in initialWindows }
+        let postRotationPass = await source.refreshUsage(using: usage)
+        XCTAssertEqual(postRotationPass.first?.needsLogin, false)
+        XCTAssertEqual(postRotationPass.first?.usage, initialWindows)
+
+        // 6. HTTP 401 -> refresh rotates to token5 -> retry throws transient 503 -> preserves cached windows and clears needsLogin!
+        await mock.resetLogs()
+        await usage.resetCalls()
+        let token5 = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "rev-5")
+        await mock.setRefreshHook { [fileURL] _ in
+            try Self.rewriteToken(fileURL, token: token5)
+        }
+        await usage.setHandler { token, _ in
+            if token == token4 { throw UsageClient.UsageError.unauthorized }
+            throw UsageClient.UsageError.http(503)
+        }
+        let retryTransientPass = await source.refreshUsage(using: usage)
+        XCTAssertEqual(retryTransientPass.first?.needsLogin, false)
+        XCTAssertEqual(retryTransientPass.first?.usage, initialWindows)
+        XCTAssertEqual(retryTransientPass.first?.accessToken, token5)
+
+        // 7. HTTP 401 -> refresh rotates to token6 -> retry STILL returns 401 -> marks needsLogin and suppresses repeat refreshes!
+        await mock.resetLogs()
+        await usage.resetCalls()
+        let token6 = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "rev-6")
+        await mock.setRefreshHook { [fileURL] _ in
+            try Self.rewriteToken(fileURL, token: token6)
+        }
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.unauthorized }
+        let double401Pass1 = await source.refreshUsage(using: usage)
+        XCTAssertEqual(double401Pass1.first?.needsLogin, true)
+        XCTAssertEqual(double401Pass1.first?.usage, [])
+        let double401RefreshCount1 = await mock.refreshCalls.count
+        let double401UsageCount1 = await usage.callCount
+        XCTAssertEqual(double401RefreshCount1, 1)
+        XCTAssertEqual(double401UsageCount1, 2)
+
+        let double401Pass2 = await source.refreshUsage(using: usage)
+        XCTAssertEqual(double401Pass2.first?.needsLogin, true)
+        XCTAssertEqual(double401Pass2.first?.usage, [])
+        let double401RefreshCount2 = await mock.refreshCalls.count
+        let double401UsageCount2 = await usage.callCount
+        XCTAssertEqual(double401RefreshCount2, 1)
+        XCTAssertEqual(double401UsageCount2, 2)
+    }
+
+    func testAppEngineReconcileGatewayCodexSignInDeduplicatesAndRefreshesUsage() async throws {
+        let (root, auth, store) = try fixture()
+        let oldFile = "codex-old.json"
+        let newFile = "codex-new.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(oldFile),
+            accountID: "acct-bj",
+            userID: "user-bj",
+            email: "bj@example.test",
+            planType: "plus",
+            priority: 6
+        )
+        let oldGateway = GatewayAccount(
+            id: "gw-old", provider: "codex", email: "bj@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 6, credentialName: oldFile, authIndex: "idx-old"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [oldGateway])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+        let probe = GatewayQuotaProbe()
+        let engine = AppEngine(
+            store: store,
+            settingsStore: SettingsStore(url: root.appendingPathComponent("settings.json")),
+            usage: probe,
+            configManager: CodexConfigManager(codexHome: root, supportDir: root),
+            supportDir: root,
+            gatewayAccounts: source
+        )
+
+        let beforeNames = await engine.gatewayCodexCredentialNames()
+        XCTAssertEqual(beforeNames, [oldFile])
+
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(newFile),
+            accountID: "acct-bj",
+            userID: "user-bj",
+            email: "bj@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-new", provider: "codex", email: "bj@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: newFile, authIndex: "idx-new"
+        ))
+
+        await engine.reconcileGatewayCodexSignIn(previousCredentialNames: beforeNames)
+        let snap = await engine.snapshot()
+        XCTAssertEqual(snap.accounts.count, 1)
+        XCTAssertEqual(snap.accounts.first?.alias, "bj")
+        XCTAssertEqual(snap.accounts.first?.priority, 6)
+        XCTAssertEqual(snap.accounts.first?.usage.map(\.windowSeconds), [18_000, 604_800])
+    }
+
+    func testAliasSanitizerRulesCrossServiceCompatibilityLegacyPrecedenceAndFollowerOrdering() async throws {
+        let (root, auth, store) = try fixture()
+        // Legacy account with surrounding whitespace -> trimmed cleanly & cannot be stolen by unmatched workspace.
+        await store.upsert(Account(
+            alias: "  work-main  ",
+            email: "work-main@example.test",
+            accountID: "acct-z-legacy",
+            userID: "user-legacy",
+            credentialAccountID: "acct-z-legacy",
+            accessToken: "legacy-work"
+        ))
+        // Legacy account whose alias looks like a generic reference -> rejected, falls back safely.
+        await store.upsert(Account(
+            alias: "Account 2",
+            email: "reflegacy@example.test",
+            accountID: "acct-ref-legacy",
+            userID: "user-ref-legacy",
+            credentialAccountID: "acct-ref-legacy",
+            accessToken: "legacy-ref"
+        ))
+
+        // Unmatched workspace has smaller accountID & higher priority, same base name -> must NOT steal legacy alias!
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("a-unmatched.json"),
+            accountID: "acct-a-unmatched",
+            userID: "user-unmatched",
+            email: "work-main@example.test",
+            planType: "team",
+            priority: 99
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("z-legacy.json"),
+            accountID: "acct-z-legacy",
+            userID: "user-legacy",
+            email: "work-main@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        // Plus sign preserved.
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("plus-tag.json"),
+            accountID: "acct-plus-tag",
+            userID: "user-plus-tag",
+            email: "dev+codex@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        // Case-insensitive collision: UPPER vs lower.
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("case-upper.json"),
+            accountID: "acct-case-1",
+            userID: "user-case-1",
+            email: "ALICE@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("case-lower.json"),
+            accountID: "acct-case-2",
+            userID: "user-case-2",
+            email: "alice@example.test",
+            planType: "team",
+            priority: 0
+        )
+        // Forbidden keywords in email & plan_type, looksLikeReference, and accountID prefix fallback.
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("kw-email.json"),
+            accountID: "acct-kw-email",
+            userID: "user-kw-email",
+            email: "my-email@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("kw-token.json"),
+            accountID: "acct-kw-token",
+            userID: "user-kw-token",
+            email: "my-token@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("kw-bearer.json"),
+            accountID: "acct-kw-bearer",
+            userID: "user-kw-bearer",
+            email: "bearer-user@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("looks-ref.json"),
+            accountID: "acct-looks-ref",
+            userID: "user-looks-ref",
+            email: "account 1@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("ref-legacy.json"),
+            accountID: "acct-ref-legacy",
+            userID: "user-ref-legacy",
+            email: "reflegacy@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("acct-prefix.json"),
+            accountID: "synthetic-account",
+            userID: "user-synth",
+            email: "synthetic@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        // Forbidden plan keyword is stripped on collision, falling back to shortID suffix.
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("bad-plan-1.json"),
+            accountID: "acct-badplan-1",
+            userID: "user-badplan-1",
+            email: "plancheck@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("bad-plan-2.json"),
+            accountID: "acct-badplan-2",
+            userID: "user-badplan-2",
+            email: "plancheck@example.test",
+            planType: "token",
+            priority: 0
+        )
+        // Duplicate follower on workspace 1 must NOT steal distinct workspace 2's plan label ("dupe - plus").
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("dupe-ws1-primary.json"),
+            accountID: "acct-dupe-1",
+            userID: "user-dupe",
+            email: "dupe@example.test",
+            planType: "plus",
+            priority: 5
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("dupe-ws1-follower.json"),
+            accountID: "acct-dupe-1",
+            userID: "user-dupe",
+            email: "dupe@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("dupe-ws2.json"),
+            accountID: "acct-dupe-2",
+            userID: "user-dupe",
+            email: "dupe@example.test",
+            planType: "plus",
+            priority: 0
+        )
+
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let accounts = await source.all()
+        let byAccountID = Dictionary(grouping: accounts, by: \.accountID)
+
+        XCTAssertEqual(byAccountID["acct-z-legacy"]?.first?.alias, "work-main")
+        XCTAssertEqual(byAccountID["acct-a-unmatched"]?.first?.alias, "work-main - team")
+        XCTAssertEqual(byAccountID["acct-plus-tag"]?.first?.alias, "dev+codex")
+        XCTAssertEqual(byAccountID["acct-case-1"]?.first?.alias, "ALICE")
+        XCTAssertEqual(byAccountID["acct-case-2"]?.first?.alias, "alice - team")
+
+        for fallbackID in ["acct-kw-email", "acct-kw-token", "acct-kw-bearer", "acct-looks-ref", "synthetic-account"] {
+            let alias = try XCTUnwrap(byAccountID[fallbackID]?.first?.alias, "missing \(fallbackID)")
+            XCTAssertTrue(alias.hasPrefix("Gateway "), "expected Gateway fallback for \(fallbackID), got \(alias)")
+        }
+        // Rejected legacy alias "Account 2" falls back to sanitized email alias "reflegacy".
+        XCTAssertEqual(byAccountID["acct-ref-legacy"]?.first?.alias, "reflegacy")
+
+        let badPlan2Alias = try XCTUnwrap(byAccountID["acct-badplan-2"]?.first?.alias)
+        XCTAssertFalse(badPlan2Alias.lowercased().contains("token"))
+        XCTAssertTrue(badPlan2Alias.hasPrefix("plancheck - "))
+
+        let ws1Accounts = try XCTUnwrap(byAccountID["acct-dupe-1"])
+        XCTAssertEqual(ws1Accounts.first(where: { $0.priority == 5 })?.alias, "dupe")
+        let ws1FollowerAlias = try XCTUnwrap(ws1Accounts.first(where: { $0.priority == 0 })?.alias)
+        XCTAssertTrue(ws1FollowerAlias.hasPrefix("dupe - plus - "), "follower should get shortID suffix, got \(ws1FollowerAlias)")
+        XCTAssertEqual(byAccountID["acct-dupe-2"]?.first?.alias, "dupe - plus")
+
+        // Verify 100% compatibility with AgentSanitizer, QuotaReportService, and HeadlessWarmup!
+        let privateValues = Set(accounts.flatMap { [$0.email, $0.accountID, $0.accessToken] })
+        for account in accounts {
+            XCTAssertEqual(
+                AgentSanitizer.safeAlias(account.alias, privateValues: privateValues),
+                account.alias,
+                "AgentSanitizer rejected \(account.alias)"
+            )
+        }
+
+        let probe = GatewayQuotaProbe()
+        let reportService = QuotaReportService(usageService: probe, resetService: probe)
+        let quotaReport = try await reportService.fetch(accounts: accounts, activeAlias: nil)
+        XCTAssertEqual(quotaReport.accounts.count, accounts.count)
+        XCTAssertEqual(Set(quotaReport.accounts.map(\.alias)), Set(accounts.map(\.alias)))
+
+        let warmupService = QuotaWarmupService(
+            ledger: WarmupLedgerStore(url: root.appendingPathComponent("warmup-ledger.json"))
+        )
+        let warmupReport = await HeadlessWarmup.run(
+            proxyURL: nil,
+            store: store,
+            settings: .default,
+            warmupService: warmupService,
+            gatewayAccounts: source
+        )
+        XCTAssertEqual(warmupReport.accounts.map(\.alias), accounts.map(\.alias))
+    }
+
+    func testAssignUniqueAliasTerminatesAndHandlesAdversarialSensitiveIDsAndArchivedLegacy() async throws {
+        let (root, auth, store) = try fixture()
+        var archivedLegacy = Account(
+            alias: "archived-primary",
+            email: "archived-user@example.test",
+            accountID: "acct-archived-ws",
+            userID: "user-archived",
+            credentialAccountID: "acct-archived-ws",
+            accessToken: "legacy-archived"
+        )
+        archivedLegacy.archivedAt = Date()
+        await store.upsert(archivedLegacy)
+
+        // Archived legacy alias must be ignored so email alias is used instead.
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("archived.json"),
+            accountID: "acct-archived-ws",
+            userID: "user-archived",
+            email: "archived-user@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        // credentialOwnerID (jwtAccountID) 8-char prefix containment rejects email local part.
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("owner-prefix.json"),
+            accountID: "acct-outer-normal",
+            jwtAccountID: "secretow999999",
+            userID: "user-owner-prefix",
+            email: "mysecretow@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        // Account ID equal to "gateway" forces safe alternate opaque prefix ("Codex <shortID>").
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("gateway-id.json"),
+            accountID: "gateway",
+            userID: "user-gateway-id",
+            email: "",
+            planType: nil,
+            priority: 0
+        )
+        let sourceGateway = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let gatewayAccounts = await sourceGateway.all()
+        let byID = Dictionary(uniqueKeysWithValues: gatewayAccounts.map { ($0.accountID, $0) })
+        XCTAssertEqual(byID["acct-archived-ws"]?.alias, "archived-user")
+        let ownerPrefixAlias = try XCTUnwrap(byID["acct-outer-normal"]?.alias)
+        XCTAssertFalse(ownerPrefixAlias.lowercased().contains("secretow"))
+        let gatewayIDAlias = try XCTUnwrap(byID["gateway"]?.alias)
+        XCTAssertTrue(gatewayIDAlias.hasPrefix("Codex "), "expected alternate safe prefix for account_id=gateway, got \(gatewayIDAlias)")
+        let safePrivateValues = Set(gatewayAccounts.flatMap { [$0.email, $0.accountID, $0.credentialAccountID ?? "", $0.accessToken] }.filter { !$0.isEmpty })
+        for account in gatewayAccounts {
+            XCTAssertEqual(
+                AgentSanitizer.safeAlias(account.alias, privateValues: safePrivateValues),
+                account.alias,
+                "AgentSanitizer rejected \(account.alias)"
+            )
+        }
+
+        // Degenerate 1-char sensitive ID ("a" and "-") must NEVER infinite-loop even with collisions.
+        let (rootAdv, authAdv, storeAdv) = try fixture()
+        try writeCodexCredentialFile(
+            authAdv.appendingPathComponent("adv-1.json"),
+            accountID: "a",
+            userID: "u1",
+            email: "",
+            planType: nil,
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            authAdv.appendingPathComponent("adv-2.json"),
+            accountID: "-",
+            userID: "u2",
+            email: "a-b@example.test",
+            planType: nil,
+            priority: 0
+        )
+        let sourceAdv = GatewayCodexAccounts(supportDirectory: rootAdv, legacyStore: storeAdv)
+        let advAccounts = await sourceAdv.all()
+        XCTAssertEqual(advAccounts.count, 2)
+        XCTAssertEqual(Set(advAccounts.map { $0.alias.lowercased() }).count, 2)
+    }
+
+    func testTogglePinOnDuplicateFollowerReturnsUpdatedAlias() async throws {
+        let (root, auth, store) = try fixture()
+        let fileA = "dup-a.json"
+        let fileB = "dup-b.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(fileA),
+            accountID: "acct-dup-pin",
+            userID: "user-dup-pin",
+            email: "dupuser@example.test",
+            planType: "plus",
+            priority: 0,
+            lastRefresh: "2026-12-02T10:00:00Z",
+            revision: "a"
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(fileB),
+            accountID: "acct-dup-pin",
+            userID: "user-dup-pin",
+            email: "dupuser@example.test",
+            planType: "plus",
+            priority: 0,
+            lastRefresh: "2026-12-01T10:00:00Z",
+            revision: "b"
+        )
+        let gwA = GatewayAccount(
+            id: "gw-dup-a", provider: "codex", email: "dupuser@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, weight: nil, status: nil, statusMessage: nil,
+            credentialName: fileA, authIndex: "idx-dup-a"
+        )
+        let gwB = GatewayAccount(
+            id: "gw-dup-b", provider: "codex", email: "dupuser@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, weight: nil, status: nil, statusMessage: nil,
+            credentialName: fileB, authIndex: "idx-dup-b"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [gwA, gwB])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        let before = await source.all()
+        let followerAlias = try XCTUnwrap(before.first(where: { $0.alias != "dupuser" })?.alias)
+        XCTAssertTrue(followerAlias.hasPrefix("dupuser - plus"))
+
+        // Pinning the duplicate follower promotes it to leader ("dupuser") and returns the updated alias!
+        let pinned = try await source.togglePin(alias: followerAlias)
+        XCTAssertEqual(pinned, .pinned(alias: "dupuser", priority: 1))
+        let pinnedName = await source.pinnedAlias()
+        XCTAssertEqual(pinnedName, "dupuser")
+
+        // Unpinning demotes it back to follower and returns the updated follower alias!
+        let unpinned = try await source.togglePin(alias: "dupuser")
+        XCTAssertEqual(unpinned, .unpinned(alias: followerAlias, restoredPriority: 0))
+    }
+
+    func testConcurrentStaleJWTRefreshCoalescesWithoutPrematureNeedsLogin() async throws {
+        let (root, auth, store) = try fixture()
+        let fileURL = auth.appendingPathComponent("stale.json")
+        let expiredToken = try writeCodexCredentialFile(
+            fileURL,
+            accountID: "acct-stale-coalesce",
+            userID: "user-stale-coalesce",
+            email: "stale@example.test",
+            planType: "plus",
+            priority: 0,
+            exp: 100,
+            revision: "expired-v1"
+        )
+        let gw = GatewayAccount(
+            id: "gw-stale", provider: "codex", email: "stale@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, weight: nil, status: nil, statusMessage: nil,
+            credentialName: "stale.json", authIndex: "idx-stale"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [gw])
+        let usage = ConfigurableUsageProbe()
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        // Seed cached windows on the account before concurrent stale-JWT refreshes begin.
+        let cachedWindows = [UsageWindow(label: "5h", usedPercent: 11, windowSeconds: 18_000, resetAt: nil)]
+        let freshWindows = [UsageWindow(label: "5h", usedPercent: 22, windowSeconds: 18_000, resetAt: nil)]
+        let initialAccountRaw = await source.account("stale")
+        let initialAccount = try XCTUnwrap(initialAccountRaw)
+        await source.observe(initialAccount, windows: cachedWindows)
+
+        let rotatedToken = makeSyntheticToken(
+            accountID: "acct-stale-coalesce",
+            userID: "user-stale-coalesce",
+            exp: 4_102_444_800,
+            revision: "fresh-v2"
+        )
+        let refreshGate = AsyncPauseGate()
+        await mock.setRefreshHook { [fileURL] _ in
+            await refreshGate.pauseOnce()
+            try Self.rewriteToken(fileURL, token: rotatedToken)
+        }
+        await usage.setHandler { token, _ in
+            if token == rotatedToken { return freshWindows }
+            XCTAssertNotEqual(token, expiredToken, "expired JWT should refresh before usage.fetch")
+            throw UsageClient.UsageError.unauthorized
+        }
+
+        let taskA = Task { await source.refreshUsage(using: usage, aliases: ["stale"]) }
+        await refreshGate.waitUntilPaused()
+
+        // Overlapping Task B arrives while Task A is suspended inside management.refresh.
+        // It MUST coalesce behind beginRefresh(for:) instead of returning premature needsLogin=true or wiping windows.
+        let taskB = Task { await source.refreshUsage(using: usage, aliases: ["stale"]) }
+        try await Task.sleep(for: .milliseconds(25))
+        let midFlightAccount = await source.account("stale")
+        XCTAssertEqual(midFlightAccount?.usage, cachedWindows, "concurrent stale-JWT refresh must not prematurely wipe cached windows")
+
+        await refreshGate.resume()
+        let resA = await taskA.value
+        let resB = await taskB.value
+        XCTAssertEqual(resA.first?.needsLogin, false)
+        XCTAssertEqual(resB.first?.needsLogin, false)
+        XCTAssertEqual(resA.first?.usage, freshWindows)
+        XCTAssertEqual(resB.first?.usage, freshWindows)
+        let refreshCount = await mock.refreshCalls.count
+        let maxConcurrent = await mock.maxConcurrentRefreshCalls
+        XCTAssertEqual(refreshCount, 1)
+        XCTAssertEqual(maxConcurrent, 1)
+    }
+
+    func testAliasesRemainStableAcrossTogglePinSetDisabledRefreshUsageAndLastRefreshUpdates() async throws {
+        let (root, auth, store) = try fixture()
+        let ws1File = "ws-one.json"
+        let ws2File = "ws-two.json"
+        let ws1URL = auth.appendingPathComponent(ws1File)
+        let ws2URL = auth.appendingPathComponent(ws2File)
+
+        try writeCodexCredentialFile(
+            ws1URL,
+            accountID: "acct-shared-1",
+            userID: "user-shared",
+            email: "shared@example.test",
+            planType: "plus",
+            priority: 0,
+            lastRefresh: "2026-12-01T10:00:00Z",
+            revision: "ws1-v1"
+        )
+        try writeCodexCredentialFile(
+            ws2URL,
+            accountID: "acct-shared-2",
+            userID: "user-shared",
+            email: "shared@example.test",
+            planType: "plus",
+            priority: 0,
+            lastRefresh: "2026-12-01T09:00:00Z",
+            revision: "ws2-v1"
+        )
+        let gw1 = GatewayAccount(
+            id: "gw-1", provider: "codex", email: "shared@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: ws1File, authIndex: "idx-1"
+        )
+        let gw2 = GatewayAccount(
+            id: "gw-2", provider: "codex", email: "shared@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: ws2File, authIndex: "idx-2"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [gw1, gw2])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        let initial = await source.all()
+        let alias1 = try XCTUnwrap(initial.first(where: { $0.accountID == "acct-shared-1" })?.alias)
+        let alias2 = try XCTUnwrap(initial.first(where: { $0.accountID == "acct-shared-2" })?.alias)
+        XCTAssertEqual(alias1, "shared")
+        XCTAssertEqual(alias2, "shared - plus")
+
+        // 1. Pin workspace 2 -> aliases must NOT swap!
+        let pinResult = try await source.togglePin(alias: alias2)
+        XCTAssertEqual(pinResult, .pinned(alias: alias2, priority: 1))
+        let afterPin = await source.all()
+        XCTAssertEqual(afterPin.first(where: { $0.accountID == "acct-shared-1" })?.alias, alias1)
+        XCTAssertEqual(afterPin.first(where: { $0.accountID == "acct-shared-2" })?.alias, alias2)
+
+        // 2. Unpin workspace 2 -> aliases must NOT swap!
+        let unpinResult = try await source.togglePin(alias: alias2)
+        XCTAssertEqual(unpinResult, .unpinned(alias: alias2, restoredPriority: 0))
+        let afterUnpin = await source.all()
+        XCTAssertEqual(afterUnpin.first(where: { $0.accountID == "acct-shared-1" })?.alias, alias1)
+        XCTAssertEqual(afterUnpin.first(where: { $0.accountID == "acct-shared-2" })?.alias, alias2)
+
+        // 3. Disable workspace 1 -> aliases must NOT swap!
+        try await source.setDisabled(true, alias: alias1)
+        let afterDisable = await source.all()
+        XCTAssertEqual(afterDisable.first(where: { $0.accountID == "acct-shared-1" })?.alias, alias1)
+        XCTAssertEqual(afterDisable.first(where: { $0.accountID == "acct-shared-2" })?.alias, alias2)
+        try await source.setDisabled(false, alias: alias1)
+
+        // 4. Update last_refresh on workspace 2 to be much newer -> aliases must NOT swap!
+        try writeCodexCredentialFile(
+            ws2URL,
+            accountID: "acct-shared-2",
+            userID: "user-shared",
+            email: "shared@example.test",
+            planType: "plus",
+            priority: 0,
+            lastRefresh: "2026-12-06T12:00:00Z",
+            revision: "ws2-v2"
+        )
+        let afterLastRefresh = await source.all()
+        XCTAssertEqual(afterLastRefresh.first(where: { $0.accountID == "acct-shared-1" })?.alias, alias1)
+        XCTAssertEqual(afterLastRefresh.first(where: { $0.accountID == "acct-shared-2" })?.alias, alias2)
+
+        // 5. Mark workspace 1 needsLogin via refreshUsage -> aliases must NOT swap!
+        let usage = ConfigurableUsageProbe()
+        await mock.setRefreshHook { _ in throw GatewayError.unavailable }
+        await usage.setHandler { _, accountID in
+            if accountID == "acct-shared-1" { throw UsageClient.UsageError.unauthorized }
+            return [UsageWindow(label: "5h", usedPercent: 10, windowSeconds: 18_000, resetAt: nil)]
+        }
+        _ = await source.refreshUsage(using: usage)
+        let afterNeedsLogin = await source.all()
+        let ws1After = try XCTUnwrap(afterNeedsLogin.first(where: { $0.accountID == "acct-shared-1" }))
+        let ws2After = try XCTUnwrap(afterNeedsLogin.first(where: { $0.accountID == "acct-shared-2" }))
+        XCTAssertTrue(ws1After.needsLogin)
+        XCTAssertEqual(ws1After.alias, alias1)
+        XCTAssertEqual(ws2After.alias, alias2)
+    }
+
+    func testReconcileDuplicateCredentialsPinPreviousPriorityPeerAffinityAndEdgeCases() async throws {
+        let (root, auth, store) = try fixture()
+        let staleFile = "codex-stale.json"
+        let freshFile = "codex-fresh.json"
+        let gammaFile = "codex-gamma.json"
+
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(staleFile),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(gammaFile),
+            accountID: "acct-gamma",
+            userID: "user-gamma",
+            email: "gamma@example.test",
+            planType: "plus",
+            priority: 9
+        )
+        let staleGW = GatewayAccount(
+            id: "gw-stale", provider: "codex", email: "main@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: staleFile, authIndex: "idx-stale"
+        )
+        let gammaGW = GatewayAccount(
+            id: "gw-gamma", provider: "codex", email: "gamma@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 9, credentialName: gammaFile, authIndex: "idx-gamma"
+        )
+        let nonFileCodex = GatewayAccount(
+            id: "gw-mem", provider: "codex", email: "mem@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: nil, authIndex: "idx-mem"
+        )
+        let claude = GatewayAccount(
+            id: "gw-claude", provider: "claude", email: "claude@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 100, credentialName: "claude.json", authIndex: "idx-claude"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [staleGW, gammaGW, nonFileCodex, claude])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        // 1. Pin stale (previousPriority: 0, pinnedPriority: 10), then reconcile with fresh; best-effort affinity failure succeeds!
+        let pinned = try await source.togglePin(alias: "main")
+        XCTAssertEqual(pinned, .pinned(alias: "main", priority: 10))
+        let beforeNames = await source.credentialFileNames()
+        await mock.resetLogs()
+        await mock.setFailClearAffinity(true)
+
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(freshFile),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-fresh", provider: "codex", email: "main@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: freshFile, authIndex: "idx-fresh"
+        ))
+
+        let removed1 = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeNames)
+        XCTAssertEqual(removed1, 1)
+        let pinRecord1 = try JSONDecoder().decode(
+            GatewayPinRecord.self,
+            from: Data(contentsOf: root.appendingPathComponent("gateway-pin.json"))
+        )
+        XCTAssertEqual(pinRecord1, GatewayPinRecord(credentialName: freshFile, previousPriority: 0, pinnedPriority: 10))
+
+        // Peer affinity cleared on stale, gamma, and non-file Codex peer, NEVER on claude or fresh!
+        let affinityCalls = await mock.clearAffinityCalls
+        XCTAssertTrue(affinityCalls.contains(where: { $0.name == staleFile }))
+        XCTAssertTrue(affinityCalls.contains(where: { $0.name == gammaFile && $0.authIndex == "idx-gamma" }))
+        XCTAssertTrue(affinityCalls.contains(where: { $0.name == nil && $0.authIndex == "idx-mem" }))
+        XCTAssertFalse(affinityCalls.contains(where: { $0.name == "claude.json" }))
+        XCTAssertFalse(affinityCalls.contains(where: { $0.name == freshFile }))
+
+        // Unpinning fresh restores previousPriority == 0!
+        await mock.setFailClearAffinity(false)
+        let unpinned = try await source.togglePin(alias: "main")
+        XCTAssertEqual(unpinned, .unpinned(alias: "main", restoredPriority: 0))
+        let mainAfterUnpin = await source.account("main")
+        XCTAssertEqual(mainAfterUnpin?.priority, 0)
+
+        // 2. Pin gamma at 10; re-login unpinned main (priority 8) alongside pinned gamma -> fresh gets 8, gamma stays pinned!
+        try updateCredentialPriority(auth.appendingPathComponent(freshFile), priority: 8)
+        await mock.setAccountPriority(name: freshFile, priority: 8)
+        let pinnedGamma = try await source.togglePin(alias: "gamma")
+        XCTAssertEqual(pinnedGamma, .pinned(alias: "gamma", priority: 9))
+        let beforeSecondLogin = await source.credentialFileNames()
+        let freshFile2 = "codex-fresh-2.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(freshFile2),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-fresh-2", provider: "codex", email: "main@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: freshFile2, authIndex: "idx-fresh-2"
+        ))
+        let removed2 = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeSecondLogin)
+        XCTAssertEqual(removed2, 1)
+        let mainAfter2 = await source.account("main")
+        XCTAssertEqual(mainAfter2?.priority, 8)
+        let pinnedStillGamma = await source.pinnedAlias()
+        XCTAssertEqual(pinnedStillGamma, "gamma")
+
+        // 3. Two stale duplicates (one with higher LIVE snapshot priority 9 than disk 2) -> both removed, fresh inherits 9!
+        let staleDupB = "codex-dup-b.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(staleDupB),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 2
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-dup-b", provider: "codex", email: "main@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 9, credentialName: staleDupB, authIndex: "idx-dup-b"
+        ))
+        let beforeTwoStale = await source.credentialFileNames()
+        let freshFile3 = "codex-fresh-3.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(freshFile3),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-fresh-3", provider: "codex", email: "main@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: freshFile3, authIndex: "idx-fresh-3"
+        ))
+        let removed3 = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeTwoStale)
+        XCTAssertEqual(removed3, 2)
+        let mainAfter3 = await source.account("main")
+        XCTAssertEqual(mainAfter3?.priority, 9)
+
+        // 4. In-place filename overwrite (no new filename) -> no-op (0 removed).
+        let beforeOverwrite = await source.credentialFileNames()
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(freshFile3),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 9,
+            revision: "overwritten"
+        )
+        let removedOverwrite = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeOverwrite)
+        XCTAssertEqual(removedOverwrite, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(freshFile3).path))
+
+        // 5. Stale/disabled/unmanageable fresh does NOT delete existing credential.
+        let beforeBadFresh = await source.credentialFileNames()
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("codex-fresh-stale.json"),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 0,
+            exp: 1
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("codex-fresh-disabled.json"),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 0,
+            disabled: true
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("codex-fresh-unmanaged.json"),
+            accountID: "acct-main",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        // Unmanaged: present in snapshot without credentialName/canManage (or absent from snapshot).
+        let removedBadFresh = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeBadFresh)
+        XCTAssertEqual(removedBadFresh, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(freshFile3).path))
+        try FileManager.default.removeItem(at: auth.appendingPathComponent("codex-fresh-stale.json"))
+        try FileManager.default.removeItem(at: auth.appendingPathComponent("codex-fresh-disabled.json"))
+        try FileManager.default.removeItem(at: auth.appendingPathComponent("codex-fresh-unmanaged.json"))
+
+        // 6. Distinct credentialAccountID AND different userID in same org -> BOTH preserved!
+        let beforeDistinct = await source.credentialFileNames()
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("codex-diff-owner.json"),
+            accountID: "acct-main",
+            jwtAccountID: "acct-owner-other",
+            userID: "user-main",
+            email: "main@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("codex-diff-user.json"),
+            accountID: "acct-main",
+            userID: "user-colleague",
+            email: "colleague@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-diff-owner", provider: "codex", email: "main@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: "codex-diff-owner.json", authIndex: "idx-diff-owner"
+        ))
+        await mock.addAccount(GatewayAccount(
+            id: "gw-diff-user", provider: "codex", email: "colleague@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: "codex-diff-user.json", authIndex: "idx-diff-user"
+        ))
+        let removedDistinct = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeDistinct)
+        XCTAssertEqual(removedDistinct, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(freshFile3).path))
+
+        // 7. Disabled high-priority stale duplicate -> stale removed, fresh keeps priority 0!
+        let disabledStale = "codex-disabled-high.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(disabledStale),
+            accountID: "acct-dis",
+            userID: "user-dis",
+            email: "dis@example.test",
+            planType: "plus",
+            priority: 99,
+            disabled: true
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-dis-stale", provider: "codex", email: "dis@example.test", disabled: true,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 99, credentialName: disabledStale, authIndex: "idx-dis-stale"
+        ))
+        let beforeDisabledFresh = await source.credentialFileNames()
+        let disabledFresh = "codex-disabled-fresh.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(disabledFresh),
+            accountID: "acct-dis",
+            userID: "user-dis",
+            email: "dis@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-dis-fresh", provider: "codex", email: "dis@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: disabledFresh, authIndex: "idx-dis-fresh"
+        ))
+        let removedDisabled = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeDisabledFresh)
+        XCTAssertEqual(removedDisabled, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: auth.appendingPathComponent(disabledStale).path))
+        let disFreshAccount = await source.account("dis")
+        XCTAssertEqual(disFreshAccount?.priority, 0)
+    }
+
+    func testReconcileDuplicateCredentialsInvalidatedPinDoubleFailureVanishedFreshAndCancellation() async throws {
+        let (root, auth, store) = try fixture()
+        let pinURL = root.appendingPathComponent("gateway-pin.json")
+
+        // 1. Invalidated stale pin (peer raised above pinnedPriority) -> NOT resurrected, and gateway-pin.json pruned!
+        let staleInv = "codex-inv-stale.json"
+        let freshInv = "codex-inv-fresh.json"
+        let peerHigher = "codex-peer-higher.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(staleInv),
+            accountID: "acct-inv",
+            userID: "user-inv",
+            email: "inv@example.test",
+            planType: "plus",
+            priority: 5
+        )
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(peerHigher),
+            accountID: "acct-peer",
+            userID: "user-peer",
+            email: "peer@example.test",
+            planType: "plus",
+            priority: 2
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [
+            GatewayAccount(
+                id: "gw-inv-stale", provider: "codex", email: "inv@example.test", disabled: false,
+                success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+                priority: 5, credentialName: staleInv, authIndex: "idx-inv-stale"
+            ),
+            GatewayAccount(
+                id: "gw-peer", provider: "codex", email: "peer@example.test", disabled: false,
+                success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+                priority: 2, credentialName: peerHigher, authIndex: "idx-peer"
+            ),
+        ])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+        _ = try await source.togglePin(alias: "inv")
+        // Externally raise peer above staleInv -> pin is now invalid on disk & live!
+        try updateCredentialPriority(auth.appendingPathComponent(peerHigher), priority: 12)
+        await mock.setAccountPriority(name: peerHigher, priority: 12)
+
+        let beforeInv = await source.credentialFileNames()
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(freshInv),
+            accountID: "acct-inv",
+            userID: "user-inv",
+            email: "inv@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-inv-fresh", provider: "codex", email: "inv@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: freshInv, authIndex: "idx-inv-fresh"
+        ))
+        let removedInv = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeInv)
+        XCTAssertEqual(removedInv, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pinURL.path), "invalidated stale pin must be pruned, not resurrected")
+        let pinnedAfterInv = await source.pinnedAlias()
+        XCTAssertNil(pinnedAfterInv)
+
+        // 2. Double-failure rollback (remove fails AND fresh priority rollback fails) -> gateway-pin.json DELETED!
+        let staleDF = "codex-df-stale.json"
+        let freshDF = "codex-df-fresh.json"
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(staleDF),
+            accountID: "acct-df",
+            userID: "user-df",
+            email: "df@example.test",
+            planType: "plus",
+            priority: 20
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-df-stale", provider: "codex", email: "df@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 20, credentialName: staleDF, authIndex: "idx-df-stale"
+        ))
+        _ = try await source.togglePin(alias: "df")
+        let beforeDF = await source.credentialFileNames()
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent(freshDF),
+            accountID: "acct-df",
+            userID: "user-df",
+            email: "df@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.addAccount(GatewayAccount(
+            id: "gw-df-fresh", provider: "codex", email: "df@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: freshDF, authIndex: "idx-df-fresh"
+        ))
+        await mock.setRemoveHook { _ in throw GatewayError.unavailable }
+        await mock.setPriorityHook { name, priority in
+            if name == freshDF && priority == 0 {
+                throw GatewayError.unavailable
+            }
+        }
+        do {
+            _ = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeDF)
+            XCTFail("expected remove failure")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .unavailable)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(staleDF).path))
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: pinURL.path),
+            "double-failure rollback must delete gateway-pin.json instead of restoring a dual-elevated pin"
+        )
+
+        // 3. Fresh vanishes right before management.remove -> aborts safely, stale is NOT deleted!
+        await mock.setRemoveHook(nil)
+        await mock.setPriorityHook(nil)
+        await mock.resetLogs()
+        try updateCredentialPriority(auth.appendingPathComponent(freshDF), priority: 0)
+        await mock.setAccountPriority(name: freshDF, priority: 0)
+        _ = try await source.togglePin(alias: "df")
+        await mock.resetLogs()
+        let freshDFURL = auth.appendingPathComponent(freshDF)
+        await mock.setClearAffinityHook { _ in
+            try? FileManager.default.removeItem(at: freshDFURL)
+        }
+        let removedVanished = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeDF)
+        XCTAssertEqual(removedVanished, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(staleDF).path))
+        let removedNamesAfterVanish = await mock.removedNames
+        XCTAssertTrue(removedNamesAfterVanish.isEmpty)
+
+        // 4. Task cancellation mid-migration during remove -> detached rollback restores fresh priority & pin!
+        await mock.setClearAffinityHook(nil)
+        try writeCodexCredentialFile(
+            freshDFURL,
+            accountID: "acct-df",
+            userID: "user-df",
+            email: "df@example.test",
+            planType: "plus",
+            priority: 0
+        )
+        await mock.setAccountPriority(name: freshDF, priority: 0)
+        _ = try await source.togglePin(alias: "df")
+        await mock.resetLogs()
+
+        let removeGate = AsyncPauseGate()
+        await mock.setRejectWhenTaskCancelled(true)
+        await mock.setRemoveHook { _ in
+            await removeGate.pauseOnce()
+            try Task.checkCancellation()
+        }
+        let cancelledMigration = Task {
+            try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: beforeDF)
+        }
+        await removeGate.waitUntilPaused()
+        cancelledMigration.cancel()
+        await removeGate.resume()
+        do {
+            _ = try await cancelledMigration.value
+            XCTFail("expected CancellationError during remove")
+        } catch is CancellationError {
+            // Expected.
+        }
+        let priorityCancelFlags = await mock.priorityCallWasCancelled
+        XCTAssertEqual(priorityCancelFlags.last, false, "rollback setPriority must run detached (uncancelled)")
+        let restoredPin = try JSONDecoder().decode(GatewayPinRecord.self, from: Data(contentsOf: pinURL))
+        XCTAssertEqual(restoredPin.credentialName, staleDF)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: auth.appendingPathComponent(staleDF).path))
+    }
+
+    func testRefreshUsageStaleJWTNoRotationUnindexedTargetedConcurrentDeletionCancelAndObserve() async throws {
+        let (root, auth, store) = try fixture()
+        let aliceURL = auth.appendingPathComponent("alice.json")
+        let bobURL = auth.appendingPathComponent("bob.json")
+
+        // 1. Stale JWT triggers gateway refresh on FIRST poll without hitting usage.fetch on the expired token!
+        _ = try writeCodexCredentialFile(
+            aliceURL,
+            accountID: "acct-alice",
+            userID: "user-alice",
+            email: "alice@example.test",
+            planType: "plus",
+            priority: 1,
+            exp: 1,
+            revision: "stale-1"
+        )
+        _ = try writeCodexCredentialFile(
+            bobURL,
+            accountID: "acct-bob",
+            userID: "user-bob",
+            email: "bob@example.test",
+            planType: "plus",
+            priority: 0,
+            revision: "bob-1"
+        )
+        let aliceGW = GatewayAccount(
+            id: "gw-alice", provider: "codex", email: "alice@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 1, credentialName: "alice.json", authIndex: "idx-alice"
+        )
+        let bobGW = GatewayAccount(
+            id: "gw-bob", provider: "codex", email: "bob@example.test", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 0, credentialName: "bob.json", authIndex: "idx-bob"
+        )
+        let mock = GatewayPinManagementMock(authDirectory: auth, accounts: [aliceGW, bobGW])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+        let usage = ConfigurableUsageProbe()
+        let freshWindows = [UsageWindow(label: "5h", usedPercent: 15, windowSeconds: 18_000, resetAt: nil)]
+        let bobWindows = [UsageWindow(label: "5h", usedPercent: 45, windowSeconds: 18_000, resetAt: nil)]
+
+        let freshAliceToken = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "fresh-1")
+        await mock.setRefreshHook { [aliceURL] _ in
+            try Self.rewriteToken(aliceURL, token: freshAliceToken)
+        }
+        await usage.setHandler { token, accountID in
+            if accountID == "acct-bob" { return bobWindows }
+            XCTAssertEqual(token, freshAliceToken, "must not call usage.fetch with expired JWT before refresh")
+            return freshWindows
+        }
+        let firstPass = await source.refreshUsage(using: usage)
+        let alice1 = try XCTUnwrap(firstPass.first(where: { $0.alias == "alice" }))
+        let bob1 = try XCTUnwrap(firstPass.first(where: { $0.alias == "bob" }))
+        XCTAssertEqual(alice1.needsLogin, false)
+        XCTAssertEqual(alice1.usage, freshWindows)
+        XCTAssertEqual(bob1.usage, bobWindows)
+        let staleRefreshCalls = await mock.refreshCalls
+        XCTAssertEqual(staleRefreshCalls, ["alice.json"])
+
+        // 2. Targeted refreshUsage(using:aliases:) preserves bob's cached windows untouched!
+        await usage.resetCalls()
+        await usage.setHandler { _, accountID in
+            XCTAssertEqual(accountID, "acct-alice")
+            return [UsageWindow(label: "5h", usedPercent: 22, windowSeconds: 18_000, resetAt: nil)]
+        }
+        let targeted = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(targeted.map(\.alias), ["alice"])
+        let bobPreserved = await source.account("bob")
+        XCTAssertEqual(bobPreserved?.usage, bobWindows)
+
+        // 3. management.refresh succeeding WITHOUT rotating disk token -> needsLogin = true & suppresses repeat ticks!
+        await mock.resetLogs()
+        await usage.resetCalls()
+        await mock.setRefreshHook(nil)
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.unauthorized }
+        let noRotate1 = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(noRotate1.first?.needsLogin, true)
+        XCTAssertEqual(noRotate1.first?.usage, [])
+        let noRotate2 = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(noRotate2.first?.needsLogin, true)
+        let noRotateRefreshCount = await mock.refreshCalls.count
+        XCTAssertEqual(noRotateRefreshCount, 1)
+
+        // 4. observe(_:windows:) clears unauthorizedTokens and refreshAttemptedTokens independently when token matches,
+        //    and does NOT clear either when token mismatches!
+        let aliceNeedsLoginRaw = await source.account("alice")
+        let aliceNeedsLogin = try XCTUnwrap(aliceNeedsLoginRaw)
+        var mismatched = aliceNeedsLogin
+        mismatched.accessToken = "other-token"
+        await source.observe(mismatched, windows: freshWindows)
+        let aliceAfterMismatch = await source.account("alice")
+        XCTAssertEqual(aliceAfterMismatch?.needsLogin, true, "mismatched observe token must not clear unauthorizedTokens")
+        await mock.resetLogs()
+        let stillSuppressedAfterMismatch = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(stillSuppressedAfterMismatch.first?.needsLogin, true)
+        let refreshCountAfterMismatch = await mock.refreshCalls.count
+        XCTAssertEqual(refreshCountAfterMismatch, 0, "mismatched observe token must not clear refreshAttemptedTokens")
+
+        let aliceBeforeGoodObserveRaw = await source.account("alice")
+        let aliceBeforeGoodObserve = try XCTUnwrap(aliceBeforeGoodObserveRaw)
+        await source.observe(aliceBeforeGoodObserve, windows: freshWindows)
+        let aliceCleared = await source.account("alice")
+        XCTAssertEqual(aliceCleared?.needsLogin, false)
+        XCTAssertEqual(aliceCleared?.usage, freshWindows)
+        // Prove refreshAttemptedTokens was actually cleared too: a subsequent 401 on the SAME token invokes refresh!
+        await mock.resetLogs()
+        let retryAfterObserve = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(retryAfterObserve.first?.needsLogin, true)
+        let refreshCountAfterObserve = await mock.refreshCalls.count
+        XCTAssertEqual(refreshCountAfterObserve, 1, "matching observe token must clear refreshAttemptedTokens independently")
+
+        // 5. Unindexed-in-snapshot (reachable, missing from snapshot.accounts, still on disk) does NOT suppress retry!
+        let unindexedToken = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "unindexed-1")
+        try Self.rewriteToken(aliceURL, token: unindexedToken)
+        await mock.removeAccountFromSnapshot(name: "alice.json")
+        await mock.resetLogs()
+        await usage.resetCalls()
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.unauthorized }
+        let unindexedPass = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(unindexedPass.first?.needsLogin, true)
+        let refreshWhileUnindexed = await mock.refreshCalls.count
+        XCTAssertEqual(refreshWhileUnindexed, 0)
+
+        // Once indexed in snapshot, next poll retries management.refresh and recovers!
+        let indexedToken = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "indexed-2")
+        await mock.addAccount(aliceGW)
+        await mock.setRefreshHook { [aliceURL] _ in
+            try Self.rewriteToken(aliceURL, token: indexedToken)
+        }
+        await usage.setHandler { token, _ in
+            if token == indexedToken { return freshWindows }
+            throw UsageClient.UsageError.unauthorized
+        }
+        let recoveredFromUnindexed = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(recoveredFromUnindexed.first?.needsLogin, false)
+        XCTAssertEqual(recoveredFromUnindexed.first?.usage, freshWindows)
+        let refreshAfterIndexed = await mock.refreshCalls.count
+        XCTAssertEqual(refreshAfterIndexed, 1)
+
+        // 6. snapshot.status != .reachable does NOT suppress retry once reachable again!
+        await mock.resetLogs()
+        await mock.setSnapshotStatus(.unreachable)
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.unauthorized }
+        let unreachableStatusPass = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(unreachableStatusPass.first?.needsLogin, true)
+        await mock.setSnapshotStatus(.reachable)
+        let afterReachableToken = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "reachable-3")
+        await mock.setRefreshHook { [aliceURL] _ in
+            try Self.rewriteToken(aliceURL, token: afterReachableToken)
+        }
+        await usage.setHandler { token, _ in
+            if token == afterReachableToken { return freshWindows }
+            throw UsageClient.UsageError.unauthorized
+        }
+        let recoveredFromStatus = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(recoveredFromStatus.first?.needsLogin, false)
+        XCTAssertEqual(recoveredFromStatus.first?.usage, freshWindows)
+
+        // 7. Concurrent overlapping 401 refreshes coalesce to ONE management.refresh call!
+        await mock.resetLogs()
+        await usage.resetCalls()
+        let coalescedToken = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "coalesced-4")
+        let refreshGate = AsyncPauseGate()
+        await mock.setRefreshHook { [aliceURL] _ in
+            await refreshGate.pauseOnce()
+            try Self.rewriteToken(aliceURL, token: coalescedToken)
+        }
+        await usage.setHandler { token, _ in
+            if token == coalescedToken { return freshWindows }
+            throw UsageClient.UsageError.unauthorized
+        }
+        let taskA = Task { await source.refreshUsage(using: usage, aliases: ["alice"]) }
+        await refreshGate.waitUntilPaused()
+        let taskB = Task { await source.refreshUsage(using: usage, aliases: ["alice"]) }
+        let deadline = Date().addingTimeInterval(2)
+        while await usage.callCount < 2, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let observedUsageCallsBeforeResume = await usage.callCount
+        XCTAssertGreaterThanOrEqual(observedUsageCallsBeforeResume, 2)
+        await refreshGate.resume()
+        let resA = await taskA.value
+        let resB = await taskB.value
+        XCTAssertEqual(resA.first?.usage, freshWindows)
+        XCTAssertEqual(resB.first?.usage, freshWindows)
+        XCTAssertEqual(resA.first?.needsLogin, false)
+        XCTAssertEqual(resB.first?.needsLogin, false)
+        let coalescedRefreshCount = await mock.refreshCalls.count
+        let maxConcurrentRefreshes = await mock.maxConcurrentRefreshCalls
+        XCTAssertEqual(coalescedRefreshCount, 1)
+        XCTAssertEqual(maxConcurrentRefreshes, 1)
+
+        // 8. Stale 401 finishing AFTER disk rotated to newer token & populated fresh windows does NOT wipe windows!
+        await mock.resetLogs()
+        let staleFetchGate = AsyncPauseGate()
+        let newerToken = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "newer-5")
+        let newerWindows = [UsageWindow(label: "5h", usedPercent: 5, windowSeconds: 18_000, resetAt: nil)]
+        await mock.setRefreshHook { _ in throw GatewayError.unavailable }
+        await usage.setHandler { token, _ in
+            if token == coalescedToken {
+                await staleFetchGate.pauseOnce()
+                throw UsageClient.UsageError.unauthorized
+            }
+            return newerWindows
+        }
+        let slowStaleTask = Task { await source.refreshUsage(using: usage, aliases: ["alice"]) }
+        await staleFetchGate.waitUntilPaused()
+        // Rotate disk to newerToken and populate fresh windows while slowStaleTask is suspended!
+        try Self.rewriteToken(aliceURL, token: newerToken)
+        let fastFreshResult = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(fastFreshResult.first?.usage, newerWindows)
+        await staleFetchGate.resume()
+        _ = await slowStaleTask.value
+        let aliceAfterRace = await source.account("alice")
+        XCTAssertEqual(aliceAfterRace?.usage, newerWindows)
+        XCTAssertEqual(aliceAfterRace?.needsLogin, false)
+        let refreshesDuringRace = await mock.refreshCalls.count
+        XCTAssertEqual(refreshesDuringRace, 0, "stale 401 after disk rotation must skip management.refresh")
+
+        // 9. Cancellation during management.refresh clears refreshAttemptedTokens so next poll retries cleanly!
+        await mock.resetLogs()
+        let cancelRefreshGate = AsyncPauseGate()
+        await mock.setRejectWhenTaskCancelled(true)
+        await mock.setRefreshHook { _ in
+            await cancelRefreshGate.pauseOnce()
+            try Task.checkCancellation()
+        }
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.unauthorized }
+        let cancelledRefresh = Task { await source.refreshUsage(using: usage, aliases: ["alice"]) }
+        await cancelRefreshGate.waitUntilPaused()
+        cancelledRefresh.cancel()
+        await cancelRefreshGate.resume()
+        _ = await cancelledRefresh.value
+
+        let postCancelToken = makeSyntheticToken(accountID: "acct-alice", userID: "user-alice", revision: "post-cancel-6")
+        await mock.setRejectWhenTaskCancelled(false)
+        await mock.setRefreshHook { [aliceURL] _ in
+            try Self.rewriteToken(aliceURL, token: postCancelToken)
+        }
+        await usage.setHandler { token, _ in
+            if token == postCancelToken { return newerWindows }
+            throw UsageClient.UsageError.unauthorized
+        }
+        let recoveredAfterCancel = await source.refreshUsage(using: usage, aliases: ["alice"])
+        XCTAssertEqual(recoveredAfterCancel.first?.needsLogin, false)
+        XCTAssertEqual(recoveredAfterCancel.first?.usage, newerWindows)
+
+        // 10. Deleted credential mid-refresh is pruned (not returned, not re-inserted).
+        let deleteGate = AsyncPauseGate()
+        await mock.setRefreshHook { [aliceURL] _ in
+            await deleteGate.pauseOnce()
+            try? FileManager.default.removeItem(at: aliceURL)
+        }
+        await usage.setHandler { _, _ in throw UsageClient.UsageError.unauthorized }
+        let deleteTask = Task { await source.refreshUsage(using: usage, aliases: ["alice"]) }
+        await deleteGate.waitUntilPaused()
+        await deleteGate.resume()
+        let deletedResult = await deleteTask.value
+        XCTAssertTrue(deletedResult.isEmpty, "deleted credential mid-refresh must be pruned and not returned")
+        let remainingAfterDelete = await source.all()
+        XCTAssertEqual(remainingAfterDelete.map(\.alias), ["bob"])
+
+        // 11. AppEngine.refreshUsage(aliases:) and reconcileGatewayCodexSignIn respect cancellation and skip snapshotChanged.
+        let engine = AppEngine(
+            store: store,
+            settingsStore: SettingsStore(url: root.appendingPathComponent("settings.json")),
+            usage: usage,
+            configManager: CodexConfigManager(codexHome: root, supportDir: root),
+            supportDir: root,
+            gatewayAccounts: source
+        )
+        let eventBox = EventRecorder()
+        await engine.setEventHandler { event in
+            if case .snapshotChanged = event {
+                Task { await eventBox.recordSnapshotChanged() }
+            }
+        }
+        let cancelledEngineUsage = Task {
+            try? await Task.sleep(for: .milliseconds(1))
+            await engine.refreshUsage(aliases: ["bob"])
+        }
+        cancelledEngineUsage.cancel()
+        await cancelledEngineUsage.value
+        let cancelledEngineReconcile = Task {
+            try? await Task.sleep(for: .milliseconds(1))
+            await engine.reconcileGatewayCodexSignIn(previousCredentialNames: [])
+        }
+        cancelledEngineReconcile.cancel()
+        await cancelledEngineReconcile.value
+        for _ in 0..<6 { await Task.yield() }
+        let emittedWhileCancelled = await eventBox.snapshotChangedCount
+        XCTAssertEqual(emittedWhileCancelled, 0)
+
+        // Mid-flight post-await cancellation in AppEngine.refreshUsage(aliases:) and reconcileGatewayCodexSignIn skips snapshotChanged.
+        let midFlightUsageGate = AsyncPauseGate()
+        await usage.setHandler { _, _ in
+            await midFlightUsageGate.pauseOnce()
+            return newerWindows
+        }
+        let midFlightUsageTask = Task { await engine.refreshUsage(aliases: ["bob"]) }
+        await midFlightUsageGate.waitUntilPaused()
+        midFlightUsageTask.cancel()
+        await midFlightUsageGate.resume()
+        await midFlightUsageTask.value
+
+        let midFlightReconcileGate = AsyncPauseGate()
+        try writeCodexCredentialFile(
+            auth.appendingPathComponent("bob-fresh-cancel.json"),
+            accountID: "acct-bob",
+            userID: "user-bob",
+            email: "bob@example.test",
+            planType: "plus",
+            priority: 0,
+            revision: "bob-cancel-v2"
+        )
+        await mock.setProviderHook {
+            await midFlightReconcileGate.pauseOnce()
+        }
+        let midFlightReconcileTask = Task {
+            await engine.reconcileGatewayCodexSignIn(previousCredentialNames: ["bob.json"])
+        }
+        await midFlightReconcileGate.waitUntilPaused()
+        midFlightReconcileTask.cancel()
+        await midFlightReconcileGate.resume()
+        await midFlightReconcileTask.value
+        await mock.setProviderHook(nil)
+        for _ in 0..<6 { await Task.yield() }
+        let emittedAfterMidFlightCancel = await eventBox.snapshotChangedCount
+        XCTAssertEqual(emittedAfterMidFlightCancel, 0)
+    }
+
     private func fixture() throws -> (URL, URL, AccountStore) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let auth = root.appendingPathComponent("Gateway/auth", isDirectory: true)
@@ -1171,6 +3088,56 @@ final class GatewayCodexAccountsTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
+    @discardableResult
+    private func writeCodexCredentialFile(
+        _ url: URL,
+        accountID: String,
+        jwtAccountID: String? = nil,
+        userID: String,
+        email: String,
+        planType: String?,
+        priority: Int,
+        disabled: Bool = false,
+        exp: Int = 4_102_444_800,
+        lastRefresh: String? = nil,
+        revision: String = "v1"
+    ) throws -> String {
+        let token = makeSyntheticToken(accountID: jwtAccountID ?? accountID, userID: userID, exp: exp, revision: revision)
+        var payload: [String: Any] = [
+            "type": "codex",
+            "email": email,
+            "account_id": accountID,
+            "access_token": token,
+            "refresh_token": "synthetic-unused",
+            "priority": priority,
+            "disabled": disabled,
+        ]
+        if let planType { payload["plan_type"] = planType }
+        if let lastRefresh { payload["last_refresh"] = lastRefresh }
+        let bytes = try JSONSerialization.data(withJSONObject: payload)
+        try bytes.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return token
+    }
+
+    private func makeSyntheticToken(
+        accountID: String,
+        userID: String,
+        exp: Int = 4_102_444_800,
+        revision: String = "v1"
+    ) -> String {
+        let claim = Data(#"{"exp":\#(exp),"chatgpt_account_id":"\#(accountID)","sub":"\#(userID)","revision":"\#(revision)"}"#.utf8)
+        return "synthetic.\(claim.base64EncodedString().replacingOccurrences(of: "=", with: "")).fixture"
+    }
+
+    private nonisolated static func rewriteToken(_ url: URL, token: String) throws {
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        json["access_token"] = token
+        let bytes = try JSONSerialization.data(withJSONObject: json)
+        try bytes.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
     private func writeCredential(_ url: URL, revision: String) throws -> String {
         let claim = Data(#"{"exp":4102444800,"chatgpt_account_id":"synthetic-account","sub":"synthetic-user","revision":"\#(revision)"}"#.utf8)
         let token = "synthetic.\(claim.base64EncodedString().replacingOccurrences(of: "=", with: "")).fixture"
@@ -1229,17 +3196,25 @@ private actor GatewayPinManagementMock {
 
     private let authDirectory: URL
     private var accounts: [GatewayAccount]
+    private var snapshotStatus: GatewayStatus = .reachable
     private var providerError: Error?
     private var providerHook: (@Sendable () async throws -> Void)?
     private var failClearAffinity = false
     private var rejectWhenTaskCancelled = false
     private var priorityHook: (@Sendable (String, Int) async throws -> Void)?
+    private var clearAffinityHook: (@Sendable (String?) async throws -> Void)?
+    private var removeHook: (@Sendable (String) async throws -> Void)?
+    private var refreshHook: (@Sendable (String) async throws -> Void)?
     private var activePriorityCalls = 0
     private(set) var maxConcurrentPriorityCalls = 0
+    private var activeRefreshCalls = 0
+    private(set) var maxConcurrentRefreshCalls = 0
     private(set) var setPriorityCalls: [PriorityCall] = []
     private(set) var priorityCallWasCancelled: [Bool] = []
     private(set) var clearAffinityNames: [String] = []
     private(set) var clearAffinityCalls: [ClearAffinityCall] = []
+    private(set) var removedNames: [String] = []
+    private(set) var refreshCalls: [String] = []
 
     init(authDirectory: URL, accounts: [GatewayAccount]) {
         self.authDirectory = authDirectory
@@ -1270,11 +3245,38 @@ private actor GatewayPinManagementMock {
         priorityHook = hook
     }
 
+    func setClearAffinityHook(_ hook: (@Sendable (String?) async throws -> Void)?) {
+        clearAffinityHook = hook
+    }
+
+    func setRemoveHook(_ hook: (@Sendable (String) async throws -> Void)?) {
+        removeHook = hook
+    }
+
+    func setRefreshHook(_ hook: (@Sendable (String) async throws -> Void)?) {
+        refreshHook = hook
+    }
+
+    func setSnapshotStatus(_ status: GatewayStatus) {
+        snapshotStatus = status
+    }
+
+    func addAccount(_ account: GatewayAccount) {
+        accounts.append(account)
+    }
+
+    func removeAccountFromSnapshot(name: String) {
+        accounts.removeAll { $0.credentialName == name }
+    }
+
     func resetLogs() {
         setPriorityCalls.removeAll()
         priorityCallWasCancelled.removeAll()
         clearAffinityNames.removeAll()
         clearAffinityCalls.removeAll()
+        removedNames.removeAll()
+        refreshCalls.removeAll()
+        maxConcurrentRefreshCalls = 0
     }
 
     func setAccountPriority(name: String, priority: Int) {
@@ -1288,7 +3290,7 @@ private actor GatewayPinManagementMock {
     private func session() async throws -> (GatewaySnapshot, GatewayAccountManagement) {
         if let providerHook { try await providerHook() }
         if let providerError { throw providerError }
-        let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: accounts)
+        let snapshot = GatewaySnapshot(status: snapshotStatus, version: "8.1.14", accounts: accounts)
         let management = GatewayAccountManagement(request: { method, path, query, body in
             try await self.handle(method: method, path: path, query: query, body: body)
         })
@@ -1343,10 +3345,46 @@ private actor GatewayPinManagementMock {
             if rejectWhenTaskCancelled {
                 try Task.checkCancellation()
             }
+            if let hook = clearAffinityHook {
+                try await hook(name)
+            }
             if failClearAffinity {
                 throw GatewayError.unavailable
             }
             return Data(#"{"status":"ok","removed":1}"#.utf8)
+
+        case ("DELETE", "credentials"):
+            guard let name = query.first(where: { $0.name == "name" })?.value else {
+                throw GatewayError.invalidResponse
+            }
+            if rejectWhenTaskCancelled {
+                try Task.checkCancellation()
+            }
+            if let hook = removeHook {
+                try await hook(name)
+            }
+            let url = authDirectory.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: url)
+            accounts.removeAll { $0.credentialName == name }
+            removedNames.append(name)
+            return Data(#"{"status":"ok"}"#.utf8)
+
+        case ("POST", "credentials/refresh"):
+            struct Request: Decodable { let name: String; let auth_index: String? }
+            guard let body, let request = try? JSONDecoder().decode(Request.self, from: body) else {
+                throw GatewayError.invalidResponse
+            }
+            if rejectWhenTaskCancelled {
+                try Task.checkCancellation()
+            }
+            activeRefreshCalls += 1
+            maxConcurrentRefreshCalls = max(maxConcurrentRefreshCalls, activeRefreshCalls)
+            defer { activeRefreshCalls -= 1 }
+            refreshCalls.append(request.name)
+            if let hook = refreshHook {
+                try await hook(request.name)
+            }
+            return Data(#"{"ok":true}"#.utf8)
 
         default:
             throw GatewayError.unsupported
@@ -1387,6 +3425,25 @@ private actor GatewayPinManagementMock {
             credentialName: existing.credentialName,
             authIndex: existing.authIndex
         )
+    }
+}
+
+private actor ConfigurableUsageProbe: UsageFetching {
+    private var handler: (@Sendable (String, String) async throws -> [UsageWindow])?
+    private(set) var callCount = 0
+
+    func setHandler(_ handler: @escaping @Sendable (String, String) async throws -> [UsageWindow]) {
+        self.handler = handler
+    }
+
+    func resetCalls() {
+        callCount = 0
+    }
+
+    func fetch(accessToken: String, accountID: String) async throws -> [UsageWindow] {
+        callCount += 1
+        guard let handler else { return [] }
+        return try await handler(accessToken, accountID)
     }
 }
 

@@ -691,6 +691,269 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         let refreshCount = await refreshed.value
         XCTAssertEqual(refreshCount, 0)
     }
+
+    func testCodexSignInCallbacksRunOnSuccessOnlyAndSkipNonCodexProviders() async throws {
+        // 1. Successful Codex OAuth captures previous names before startOAuth and completes before refreshAccounts.
+        let events = ActionRecorder<String>()
+        let completedNames = ActionRecorder<Set<String>>()
+        let model = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await events.record("refreshAccounts") },
+            accountManagement: {
+                GatewayAccountManagement(request: { method, path, _, _ in
+                    await events.record("\(method) \(path)")
+                    switch (method, path) {
+                    case ("POST", "oauth/auth-url"):
+                        return Data(#"{"status":"ok","url":"https://auth.example.test/codex","state":"state-codex","flow":"browser","expires_in":60}"#.utf8)
+                    case ("GET", "oauth/status"):
+                        return Data(#"{"status":"ok"}"#.utf8)
+                    default:
+                        return Data(#"{"status":"ok","cancelled":true}"#.utf8)
+                    }
+                })
+            },
+            openURL: { _ in await events.record("openURL") }
+        ))
+        model.onCodexSignInWillStart = {
+            await events.record("willStart")
+            return ["codex-existing.json"]
+        }
+        model.onCodexSignInCompleted = { names in
+            await events.record("completed")
+            await completedNames.record(names)
+        }
+
+        model.beginSignIn(provider: GatewayOAuthProvider(id: "codex", name: "Codex"), presentUI: false)
+        try await waitUntil { model.signInTask == nil }
+        try await waitUntil { await events.values.contains("refreshAccounts") }
+
+        let codexEvents = await events.values
+        let willStartIndex = try XCTUnwrap(codexEvents.firstIndex(of: "willStart"))
+        let startOAuthIndex = try XCTUnwrap(codexEvents.firstIndex(of: "POST oauth/auth-url"))
+        let completedIndex = try XCTUnwrap(codexEvents.firstIndex(of: "completed"))
+        let refreshIndex = try XCTUnwrap(codexEvents.firstIndex(of: "refreshAccounts"))
+        XCTAssertLessThan(willStartIndex, startOAuthIndex)
+        XCTAssertLessThan(startOAuthIndex, completedIndex)
+        XCTAssertLessThan(completedIndex, refreshIndex)
+        let recordedNames = await completedNames.values
+        XCTAssertEqual(recordedNames, [["codex-existing.json"]])
+
+        // 2. Non-Codex provider (Claude) skips both Codex callbacks.
+        let nonCodexEvents = ActionRecorder<String>()
+        let claudeModel = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await nonCodexEvents.record("refreshAccounts") },
+            accountManagement: {
+                GatewayAccountManagement(request: { method, path, _, _ in
+                    switch (method, path) {
+                    case ("POST", "oauth/auth-url"):
+                        return Data(#"{"status":"ok","url":"https://auth.example.test/claude","state":"state-claude","flow":"browser","expires_in":60}"#.utf8)
+                    case ("GET", "oauth/status"):
+                        return Data(#"{"status":"ok"}"#.utf8)
+                    default:
+                        return Data(#"{"status":"ok","cancelled":true}"#.utf8)
+                    }
+                })
+            }
+        ))
+        claudeModel.onCodexSignInWillStart = {
+            await nonCodexEvents.record("willStart")
+            return []
+        }
+        claudeModel.onCodexSignInCompleted = { _ in
+            await nonCodexEvents.record("completed")
+        }
+        claudeModel.beginSignIn(provider: GatewayOAuthProvider(id: "claude", name: "Claude"), presentUI: false)
+        try await waitUntil { claudeModel.signInTask == nil }
+        try await waitUntil { await nonCodexEvents.values.contains("refreshAccounts") }
+        let claudeRecorded = await nonCodexEvents.values
+        XCTAssertFalse(claudeRecorded.contains("willStart"))
+        XCTAssertFalse(claudeRecorded.contains("completed"))
+
+        // 3. Failed Codex OAuth invokes willStart but NEVER completed.
+        let failedEvents = ActionRecorder<String>()
+        let failingModel = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await failedEvents.record("refreshAccounts") },
+            accountManagement: {
+                GatewayAccountManagement(request: { method, path, _, _ in
+                    switch (method, path) {
+                    case ("POST", "oauth/auth-url"):
+                        return Data(#"{"status":"ok","url":"https://auth.example.test/fail","state":"state-fail","flow":"browser","expires_in":60}"#.utf8)
+                    case ("GET", "oauth/status"):
+                        return Data(#"{"status":"error"}"#.utf8)
+                    default:
+                        return Data(#"{"status":"ok","cancelled":true}"#.utf8)
+                    }
+                })
+            }
+        ))
+        failingModel.onCodexSignInWillStart = {
+            await failedEvents.record("willStart")
+            return ["old.json"]
+        }
+        failingModel.onCodexSignInCompleted = { _ in
+            await failedEvents.record("completed")
+        }
+        failingModel.beginSignIn(provider: GatewayOAuthProvider(id: "codex", name: "Codex"), presentUI: false)
+        try await waitUntil { failingModel.signInTask == nil }
+        let failedRecorded = await failedEvents.values
+        XCTAssertTrue(failedRecorded.contains("willStart"))
+        XCTAssertFalse(failedRecorded.contains("completed"))
+
+        // 4. Cancelled Codex OAuth NEVER invokes completed.
+        let cancelGate = AsyncCancellationGate()
+        let cancelEvents = ActionRecorder<String>()
+        let cancelModel = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await cancelEvents.record("refreshAccounts") },
+            accountManagement: {
+                GatewayAccountManagement(request: { method, path, _, _ in
+                    switch (method, path) {
+                    case ("POST", "oauth/auth-url"):
+                        return Data(#"{"status":"ok","url":"https://auth.example.test/cancel","state":"state-cancel","flow":"browser","expires_in":60}"#.utf8)
+                    case ("GET", "oauth/status"):
+                        try await cancelGate.wait()
+                        return Data(#"{"status":"ok"}"#.utf8)
+                    default:
+                        return Data(#"{"status":"ok","cancelled":true}"#.utf8)
+                    }
+                })
+            }
+        ))
+        cancelModel.onCodexSignInWillStart = {
+            await cancelEvents.record("willStart")
+            return ["old.json"]
+        }
+        cancelModel.onCodexSignInCompleted = { _ in
+            await cancelEvents.record("completed")
+        }
+        cancelModel.beginSignIn(provider: GatewayOAuthProvider(id: "codex", name: "Codex"), presentUI: false)
+        try await waitUntil { await cancelGate.isWaiting() }
+        cancelModel.cancelGatewaySignIn()
+        try await waitUntil { cancelModel.signInTask == nil }
+        let cancelRecorded = await cancelEvents.values
+        XCTAssertTrue(cancelRecorded.contains("willStart"))
+        XCTAssertFalse(cancelRecorded.contains("completed"))
+        XCTAssertFalse(cancelRecorded.contains("refreshAccounts"))
+    }
+
+    func testPauseForCutoverAwaitsInFlightOAuthAndFinalizationSkipsRefreshAccountsAndExposesFinalizingState() async throws {
+        // 1. pauseForCutover() during in-flight waitForOAuth awaits signInTask completion and skips refreshAccounts.
+        let oauthGate = AsyncCancellationGate()
+        let oauthRefreshes = ActionCounter()
+        let oauthModel = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await oauthRefreshes.increment() },
+            accountManagement: {
+                GatewayAccountManagement(request: { method, path, _, _ in
+                    switch (method, path) {
+                    case ("POST", "oauth/auth-url"):
+                        return Data(#"{"status":"ok","url":"https://auth.example.test/cutover","state":"state-cutover","flow":"browser","expires_in":60}"#.utf8)
+                    case ("GET", "oauth/status"):
+                        try await oauthGate.wait()
+                        return Data(#"{"status":"ok"}"#.utf8)
+                    default:
+                        return Data(#"{"status":"ok","cancelled":true}"#.utf8)
+                    }
+                })
+            }
+        ))
+        oauthModel.beginSignIn(provider: GatewayOAuthProvider(id: "codex", name: "Codex"), presentUI: false)
+        try await waitUntil { await oauthGate.isWaiting() }
+        XCTAssertNotNil(oauthModel.signInTask)
+
+        await oauthModel.pauseForCutover()
+        XCTAssertNil(oauthModel.signInTask)
+        XCTAssertNil(oauthModel.signIn)
+        let oauthCancelled = await oauthGate.wasCancelled()
+        XCTAssertTrue(oauthCancelled)
+        let oauthRefreshCount = await oauthRefreshes.value
+        XCTAssertEqual(oauthRefreshCount, 0)
+
+        // 2. pauseForCutover() during in-flight onCodexSignInCompleted observes finalizing == true,
+        //    user cancelGatewaySignIn() is a no-op during finalizing, onSignInChange fires through transitions,
+        //    and pauseForCutover() cancels & awaits completion while skipping refreshAccounts!
+        let finalizeGate = AsyncCancellationGate()
+        let finalizeRefreshes = ActionCounter()
+        var observedFinalizing = false
+        var observedTitle: String?
+        var signInSnapshots: [String?] = []
+        let finalizeModel = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await finalizeRefreshes.increment() },
+            accountManagement: {
+                GatewayAccountManagement(request: { method, path, _, _ in
+                    switch (method, path) {
+                    case ("POST", "oauth/auth-url"):
+                        return Data(#"{"status":"ok","url":"https://auth.example.test/finalize","state":"state-finalize","flow":"browser","expires_in":60}"#.utf8)
+                    case ("GET", "oauth/status"):
+                        return Data(#"{"status":"ok"}"#.utf8)
+                    default:
+                        return Data(#"{"status":"ok","cancelled":true}"#.utf8)
+                    }
+                })
+            }
+        ))
+        finalizeModel.onSignInChange = { [weak finalizeModel] in
+            signInSnapshots.append(finalizeModel?.signIn?.title)
+        }
+        finalizeModel.onCodexSignInCompleted = { [weak finalizeModel] _ in
+            observedFinalizing = finalizeModel?.signIn?.finalizing ?? false
+            observedTitle = finalizeModel?.signIn?.title
+            try? await finalizeGate.wait()
+        }
+        finalizeModel.beginSignIn(provider: GatewayOAuthProvider(id: "codex", name: "Codex"), presentUI: false)
+        try await waitUntil { await finalizeGate.isWaiting() }
+        XCTAssertTrue(observedFinalizing)
+        XCTAssertEqual(observedTitle, "Finishing Codex sign-in…")
+        XCTAssertNotNil(finalizeModel.signInTask)
+
+        // User-triggered cancelGatewaySignIn() MUST be ignored while finalizing.
+        finalizeModel.cancelGatewaySignIn()
+        XCTAssertEqual(finalizeModel.signIn?.finalizing, true)
+        XCTAssertEqual(finalizeModel.signIn?.cancelling, false)
+        let cancelledByUser = await finalizeGate.wasCancelled()
+        XCTAssertFalse(cancelledByUser)
+
+        await finalizeModel.pauseForCutover()
+        XCTAssertNil(finalizeModel.signInTask)
+        XCTAssertNil(finalizeModel.signIn)
+        let finalizeCancelled = await finalizeGate.wasCancelled()
+        XCTAssertTrue(finalizeCancelled)
+        let finalizeRefreshCount = await finalizeRefreshes.value
+        XCTAssertEqual(finalizeRefreshCount, 0)
+        XCTAssertTrue(signInSnapshots.contains("Signing in to Codex…"))
+        XCTAssertTrue(signInSnapshots.contains("Finishing Codex sign-in…"))
+        XCTAssertEqual(signInSnapshots.last ?? "non-nil", nil)
+
+        // 3. Non-Codex provider ALSO enters finalizing state during refreshAccounts and fires onSignInChange -> nil.
+        let claudeRefreshGate = AsyncCancellationGate()
+        var claudeTransitions: [String?] = []
+        let claudeModel = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: {
+                try? await claudeRefreshGate.wait()
+            },
+            accountManagement: {
+                GatewayAccountManagement(request: { method, path, _, _ in
+                    switch (method, path) {
+                    case ("POST", "oauth/auth-url"):
+                        return Data(#"{"status":"ok","url":"https://auth.example.test/claude","state":"state-claude","flow":"browser","expires_in":60}"#.utf8)
+                    case ("GET", "oauth/status"):
+                        return Data(#"{"status":"ok"}"#.utf8)
+                    default:
+                        return Data(#"{"status":"ok","cancelled":true}"#.utf8)
+                    }
+                })
+            }
+        ))
+        claudeModel.onSignInChange = { [weak claudeModel] in
+            claudeTransitions.append(claudeModel?.signIn?.title)
+        }
+        claudeModel.beginSignIn(provider: GatewayOAuthProvider(id: "claude", name: "Claude"), presentUI: false)
+        try await waitUntil { await claudeRefreshGate.isWaiting() }
+        XCTAssertEqual(claudeModel.signIn?.finalizing, true)
+        XCTAssertEqual(claudeModel.signIn?.title, "Finishing Claude sign-in…")
+        await claudeRefreshGate.resume()
+        try await waitUntil { claudeModel.signInTask == nil }
+        XCTAssertNil(claudeModel.signIn)
+        XCTAssertTrue(claudeTransitions.contains("Finishing Claude sign-in…"))
+        XCTAssertEqual(claudeTransitions.last ?? "non-nil", nil)
+    }
 }
 
 private actor ActionCounter {

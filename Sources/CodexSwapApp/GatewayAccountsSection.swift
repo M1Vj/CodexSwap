@@ -115,7 +115,7 @@ struct GatewayAccountsSection: View {
                 Spacer()
                 Button("Show", action: gateway.showGatewaySignIn)
                 Button("Cancel", action: gateway.cancelGatewaySignIn)
-                    .disabled(signIn.cancelling)
+                    .disabled(signIn.cancelling || signIn.finalizing)
             }
         }
         if !reachable {
