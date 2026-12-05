@@ -28,8 +28,11 @@ SHA256="$(awk 'NR == 1 { print $1 }' "$CHECKSUM_FILE")"
 [[ "$SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "invalid SHA-256 in $CHECKSUM_FILE" >&2; exit 1; }
 SHA256="$(printf '%s' "$SHA256" | tr '[:upper:]' '[:lower:]')"
 
+# Stage the complete text before opening the destination. The sentinel
+# protects the template's final newlines from command substitution.
+rendered="$(sed -e "s/@@VERSION@@/$VERSION/g" -e "s/@@SHA256@@/$SHA256/g" \
+  "$ROOT/Casks/codexswap.rb.template" && printf '.')"
 mkdir -p "$(dirname "$OUTPUT")"
-sed -e "s/@@VERSION@@/$VERSION/g" -e "s/@@SHA256@@/$SHA256/g" \
-  "$ROOT/Casks/codexswap.rb.template" > "$OUTPUT"
+printf '%s' "${rendered%.}" > "$OUTPUT"
 
 echo "✓ rendered $OUTPUT"
