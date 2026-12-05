@@ -501,4 +501,270 @@ final class GatewayMenuPresentationTests: XCTestCase {
             accountOperationInFlight: false
         ))
     }
+
+    func testGatewayUsageAutoRefreshTrackerHandlesSingleAttemptTokenRotationManualRefreshReachabilityCutoverAndStaleCancellation() throws {
+        var tracker = GatewayUsageAutoRefreshTracker()
+        let idA = UUID()
+        let idB = UUID()
+        let window = UsageWindow(label: "5h", usedPercent: 12, windowSeconds: 18_000, resetAt: nil)
+
+        func makeAccount(
+            id: UUID,
+            alias: String,
+            token: String,
+            usage: [UsageWindow] = [],
+            needsLogin: Bool = false,
+            routingEnabled: Bool = true
+        ) -> Account {
+            Account(
+                alias: alias,
+                accountID: "acct-\(alias)",
+                accessToken: token,
+                needsLogin: needsLogin,
+                usage: usage,
+                routingEnabled: routingEnabled,
+                telemetryID: id
+            )
+        }
+
+        let accountA = makeAccount(id: idA, alias: "alpha", token: "secret-token-a-1")
+
+        // 1. Unreachable gateway at startup does NOT trigger and does NOT record attempts.
+        XCTAssertNil(tracker.nextBatch(
+            accounts: [accountA],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: false,
+            isTaskInFlight: false
+        ))
+        XCTAssertTrue(tracker.attempts.isEmpty)
+
+        // 2. Reachable gateway triggers once; stored digest never contains raw token; transient failure does NOT loop.
+        let batch1 = try XCTUnwrap(tracker.nextBatch(
+            accounts: [accountA],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        XCTAssertEqual(batch1.accountIDs, [idA])
+        XCTAssertEqual(batch1.aliases, ["alpha"])
+        XCTAssertNotEqual(tracker.attempts[idA]?.tokenDigest, "secret-token-a-1")
+        XCTAssertNil(tracker.nextBatch(
+            accounts: [accountA],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+
+        // 3. Second account arriving mid-flight waits while isTaskInFlight == true, then fires cleanly once idle.
+        let accountB = makeAccount(id: idB, alias: "beta", token: "secret-token-b-1")
+        XCTAssertNil(tracker.nextBatch(
+            accounts: [accountA, accountB],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: true
+        ))
+        let batch2 = try XCTUnwrap(tracker.nextBatch(
+            accounts: [accountA, accountB],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        XCTAssertEqual(batch2.accountIDs, [idB])
+        XCTAssertEqual(batch2.aliases, ["beta"])
+
+        // 4. Populated usage & removed accounts are pruned so later empty usage can re-trigger.
+        let populatedA = makeAccount(id: idA, alias: "alpha", token: "secret-token-a-1", usage: [window])
+        XCTAssertNil(tracker.nextBatch(
+            accounts: [populatedA],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        XCTAssertNil(tracker.attempts[idA])
+        XCTAssertNil(tracker.attempts[idB])
+
+        // 5. In-place token rotation, same-token needsLogin recovery, and same-token !routingEnabled recovery all re-trigger.
+        let idC = UUID()
+        let failedA = makeAccount(id: idA, alias: "alpha", token: "secret-token-a-1")
+        let attemptedB = makeAccount(id: idB, alias: "beta", token: "secret-token-b-1")
+        let attemptedC = makeAccount(id: idC, alias: "gamma", token: "secret-token-c-1")
+        let batch3 = try XCTUnwrap(tracker.nextBatch(
+            accounts: [failedA, attemptedB, attemptedC],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        XCTAssertEqual(batch3.accountIDs, [idA, idB, idC])
+        XCTAssertNotNil(tracker.attempts[idB])
+        XCTAssertNotNil(tracker.attempts[idC])
+
+        // Transition ALREADY-attempted B to needsLogin=true and C to routingEnabled=false with the SAME tokens:
+        // prune() must clear their attempts immediately (without removing them from accounts).
+        let loggedOutB = makeAccount(id: idB, alias: "beta", token: "secret-token-b-1", needsLogin: true)
+        let disabledC = makeAccount(id: idC, alias: "gamma", token: "secret-token-c-1", routingEnabled: false)
+        XCTAssertNil(tracker.nextBatch(
+            accounts: [failedA, loggedOutB, disabledC],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        XCTAssertNotNil(tracker.attempts[idA])
+        XCTAssertNil(tracker.attempts[idB], "needsLogin transition must clear prior attempt for same-token recovery")
+        XCTAssertNil(tracker.attempts[idC], "disabled transition must clear prior attempt for same-token re-enable")
+
+        // Now rotate A, recover B with SAME token, and re-enable C with SAME token: all 3 re-trigger!
+        let rotatedA = makeAccount(id: idA, alias: "alpha", token: "secret-token-a-2")
+        let recoveredB = makeAccount(id: idB, alias: "beta", token: "secret-token-b-1", needsLogin: false)
+        let reenabledC = makeAccount(id: idC, alias: "gamma", token: "secret-token-c-1", routingEnabled: true)
+        let batch4 = try XCTUnwrap(tracker.nextBatch(
+            accounts: [rotatedA, recoveredB, reenabledC],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        XCTAssertEqual(batch4.accountIDs, [idA, idB, idC])
+
+        // 6. Manual Refresh Usage coordination + stale manual-generation & stale-cancellation non-clobbering.
+        let manualGen = tracker.beginManualRefresh()
+        XCTAssertGreaterThan(manualGen, batch4.generation)
+        let populatedB = makeAccount(id: idB, alias: "beta", token: "secret-token-b-1", usage: [window])
+        tracker.recordManualRefreshResult(accounts: [rotatedA, populatedB], generation: manualGen)
+        XCTAssertNil(tracker.attempts[idB], "populated account must be pruned after manual refresh")
+        XCTAssertEqual(tracker.attempts[idA]?.generation, manualGen)
+
+        // A stale cancelled auto-refresh from batch4 must NOT clobber manual refresh's attempt!
+        tracker.revertCancelled(accountIDs: batch4.accountIDs, generation: batch4.generation)
+        XCTAssertEqual(tracker.attempts[idA]?.generation, manualGen)
+        XCTAssertNil(tracker.nextBatch(
+            accounts: [rotatedA, populatedB],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+
+        // Stale manual generation after reset() or newer beginManualRefresh() is ignored.
+        let supersededManualGen = tracker.beginManualRefresh()
+        tracker.reset()
+        tracker.recordManualRefreshResult(accounts: [rotatedA], generation: supersededManualGen)
+        XCTAssertTrue(tracker.attempts.isEmpty, "stale manual generation after reset must be ignored")
+        let olderManualGen = tracker.beginManualRefresh()
+        let newerManualGen = tracker.beginManualRefresh()
+        tracker.recordManualRefreshResult(accounts: [rotatedA], generation: olderManualGen)
+        XCTAssertTrue(tracker.attempts.isEmpty, "superseded manual generation must be ignored")
+        tracker.recordManualRefreshResult(accounts: [rotatedA], generation: newerManualGen)
+        XCTAssertEqual(tracker.attempts[idA]?.generation, newerManualGen)
+
+        // Matching-generation cancellation DOES revert only its own entries.
+        let rotatedA3 = makeAccount(id: idA, alias: "alpha", token: "secret-token-a-3")
+        let batch5 = try XCTUnwrap(tracker.nextBatch(
+            accounts: [rotatedA3],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        tracker.revertCancelled(accountIDs: batch5.accountIDs, generation: batch5.generation)
+        XCTAssertNil(tracker.attempts[idA])
+
+        // 7. Cutover and .legacy mode reset attempts and advance generation.
+        _ = tracker.nextBatch(
+            accounts: [rotatedA3],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        )
+        XCTAssertNotNil(tracker.attempts[idA])
+        XCTAssertNil(tracker.nextBatch(
+            accounts: [rotatedA3],
+            isGatewayMode: true,
+            isCutoverActive: true,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        XCTAssertTrue(tracker.attempts.isEmpty)
+
+        _ = tracker.nextBatch(
+            accounts: [rotatedA3],
+            isGatewayMode: true,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        )
+        XCTAssertNil(tracker.nextBatch(
+            accounts: [rotatedA3],
+            isGatewayMode: false,
+            isCutoverActive: false,
+            isGatewayReachable: true,
+            isTaskInFlight: false
+        ))
+        XCTAssertTrue(tracker.attempts.isEmpty)
+    }
+
+    func testSignInFinalizingTitleAndMenuHidesCancelItem() {
+        var presentation = GatewaySignInPresentation(provider: "Codex")
+        XCTAssertEqual(presentation.title, "Signing in to Codex…")
+        presentation.finalizing = true
+        XCTAssertEqual(presentation.title, "Finishing Codex sign-in…")
+
+        let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14")
+        let model = GatewayViewModel(runtime: GatewayRuntime(.running, connection: snapshot))
+        model.updateSignIn(presentation)
+        let menu = NSMenu()
+        GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway).append(to: menu, model: model)
+        let titles = menu.items.map(\.title)
+        XCTAssertTrue(titles.contains("Finishing Codex sign-in…"))
+        XCTAssertFalse(titles.contains("Cancel Sign-in"))
+
+        presentation.cancelling = true
+        XCTAssertEqual(presentation.title, "Cancelling Codex sign-in…")
+    }
+
+    func testSnapshotRefreshCoalescerQueuesMidSettingsUpdatesAndIsolatesResets() throws {
+        var coalescer = SnapshotRefreshCoalescer()
+
+        // First request spawns drain loop; synchronous duplicate before beginPass coalesces into pass 1.
+        let gen1 = try XCTUnwrap(coalescer.requestRefresh())
+        XCTAssertNil(coalescer.requestRefresh())
+        XCTAssertFalse(coalescer.pending)
+
+        // Immediately on beginPass (before awaiting SettingsStoreBridge.current()), fetchStarted becomes true.
+        XCTAssertTrue(coalescer.beginPass(generation: gen1))
+        XCTAssertTrue(coalescer.fetchStarted)
+
+        // A settings/snapshot request arriving during SettingsStoreBridge.current() MUST queue a follow-up pass.
+        XCTAssertNil(coalescer.requestRefresh())
+        XCTAssertTrue(coalescer.pending)
+        XCTAssertTrue(coalescer.finishPass(generation: gen1), "queued update must schedule pass 2")
+
+        // Pass 2 clears pending and finishes cleanly when no further requests arrive.
+        XCTAssertTrue(coalescer.beginPass(generation: gen1))
+        XCTAssertFalse(coalescer.pending)
+        XCTAssertFalse(coalescer.finishPass(generation: gen1))
+        XCTAssertFalse(coalescer.isRunning)
+
+        // Reset invalidates previous generation so a cancelled task's defer never clobbers a newer refresh.
+        let staleGen = try XCTUnwrap(coalescer.requestRefresh())
+        XCTAssertTrue(coalescer.beginPass(generation: staleGen))
+        coalescer.reset()
+        let freshGen = try XCTUnwrap(coalescer.requestRefresh())
+        XCTAssertGreaterThan(freshGen, staleGen)
+        XCTAssertFalse(coalescer.beginPass(generation: staleGen))
+        XCTAssertFalse(coalescer.finishPass(generation: staleGen))
+        coalescer.finishDrain(generation: staleGen)
+        XCTAssertTrue(coalescer.isRunning, "stale generation finishDrain must not clobber active fresh generation")
+        XCTAssertTrue(coalescer.beginPass(generation: freshGen))
+        XCTAssertFalse(coalescer.finishPass(generation: freshGen))
+        XCTAssertFalse(coalescer.isRunning)
+    }
 }

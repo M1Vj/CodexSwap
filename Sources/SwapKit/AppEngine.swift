@@ -1852,6 +1852,28 @@ public actor AppEngine {
         emit(.snapshotChanged)
     }
 
+    public func gatewayCodexCredentialNames() async -> Set<String> {
+        await gatewayAccounts?.credentialFileNames() ?? []
+    }
+
+    public func refreshUsage(aliases: Set<String>) async {
+        guard !aliases.isEmpty, !Task.isCancelled else { return }
+        await pollUsage(activeOnly: false, aliases: aliases)
+        guard !Task.isCancelled else { return }
+        emit(.snapshotChanged)
+    }
+
+    public func reconcileGatewayCodexSignIn(previousCredentialNames: Set<String>) async {
+        guard let gatewayAccounts, !Task.isCancelled else { return }
+        _ = try? await gatewayAccounts.reconcileDuplicateCredentialsAfterSignIn(
+            previousCredentialNames: previousCredentialNames
+        )
+        guard !Task.isCancelled else { return }
+        await pollUsage(activeOnly: false)
+        guard !Task.isCancelled else { return }
+        emit(.snapshotChanged)
+    }
+
     func forwardProxyEvent(_ event: ProxyEvent) async {
         let runningIDs = await taskRunner.runningIDs()
         if !runningIDs.isEmpty || !schedulingTaskIDs.isEmpty {

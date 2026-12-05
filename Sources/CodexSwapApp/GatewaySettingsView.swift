@@ -18,6 +18,8 @@ struct GatewayViewModelActions: Sendable {
     var setWeight: @Sendable (Int, GatewayAccount) async throws -> Void
     var refreshCredential: @Sendable (GatewayAccount) async throws -> Void
     var removeAccount: @Sendable (GatewayAccount) async throws -> Void
+    var accountManagement: @Sendable () async throws -> GatewayAccountManagement
+    var openURL: @Sendable (URL) async -> Void
 
     init(
         configure: @escaping @Sendable (EmbeddedGatewaySettings) async -> Void = { _ in },
@@ -48,7 +50,11 @@ struct GatewayViewModelActions: Sendable {
         },
         removeAccount: @escaping @Sendable (GatewayAccount) async throws -> Void = { _ in
             throw GatewayError.unavailable
-        }
+        },
+        accountManagement: @escaping @Sendable () async throws -> GatewayAccountManagement = {
+            throw GatewayError.unavailable
+        },
+        openURL: @escaping @Sendable (URL) async -> Void = { _ in }
     ) {
         self.configure = configure
         self.syncModelCatalog = syncModelCatalog
@@ -63,6 +69,8 @@ struct GatewayViewModelActions: Sendable {
         self.setWeight = setWeight
         self.refreshCredential = refreshCredential
         self.removeAccount = removeAccount
+        self.accountManagement = accountManagement
+        self.openURL = openURL
     }
 
     static func live(_ supervisor: GatewaySupervisor) -> Self {
@@ -83,7 +91,11 @@ struct GatewayViewModelActions: Sendable {
             setPriority: { try await supervisor.accountManagement().setPriority($0, for: $1) },
             setWeight: { try await supervisor.accountManagement().setWeight($0, for: $1) },
             refreshCredential: { try await supervisor.accountManagement().refresh($0) },
-            removeAccount: { try await supervisor.accountManagement().remove($0) }
+            removeAccount: { try await supervisor.accountManagement().remove($0) },
+            accountManagement: { try await supervisor.accountManagement() },
+            openURL: { url in
+                _ = await MainActor.run { NSWorkspace.shared.open(url) }
+            }
         )
     }
 }
@@ -137,6 +149,12 @@ final class GatewayViewModel: NSObject, ObservableObject {
     var cutoverControls: CutoverControls?
     /// Called whenever the supervisor publishes a runtime change (status icon & menu refresh).
     var onRuntimeChange: (@MainActor () -> Void)?
+    /// Called whenever the OAuth sign-in presentation state changes (menu refresh only).
+    var onSignInChange: (@MainActor () -> Void)?
+    /// Captures existing Codex credential filenames before Codex OAuth starts.
+    var onCodexSignInWillStart: (@MainActor () async -> Set<String>)?
+    /// Reconciles duplicate Codex credentials and refreshes usage after Codex OAuth succeeds.
+    var onCodexSignInCompleted: (@MainActor (_ previousNames: Set<String>) async -> Void)?
     @Published private(set) var cutoverPlan: CutoverPlan?
     @Published private(set) var cutoverOperation: CutoverOperation?
     @Published private(set) var localProxyRestoreError: CutoverPresentation.FailureCopy?
@@ -192,7 +210,10 @@ final class GatewayViewModel: NSObject, ObservableObject {
         retryingLocalProxyRestore = retrying
     }
 
-    func updateSignIn(_ value: GatewaySignInPresentation?) { signIn = value }
+    func updateSignIn(_ value: GatewaySignInPresentation?) {
+        signIn = value
+        onSignInChange?()
+    }
 
     func updateRoutingSaveStatus(_ status: GatewayRoutingSaveStatus) { routingSaveStatus = status }
 
@@ -256,7 +277,9 @@ final class GatewayViewModel: NSObject, ObservableObject {
 
     func pauseForCutover() async {
         cutoverSettingsLocked = true
-        cancelGatewaySignIn()
+        let pendingSignIn = signInTask
+        cancelSignInForLifecycle()
+        pendingSignIn?.cancel()
         request?.cancel()
         catalog?.cancel()
         credentialTask?.cancel()
@@ -268,6 +291,7 @@ final class GatewayViewModel: NSObject, ObservableObject {
         updateModelDefinitionsStatus(nil)
         updateAccountActionFeedback(nil)
         updateAccountOperationSummary(nil)
+        await pendingSignIn?.value
         await request?.value
         await catalog?.value
         await credentialTask?.value
@@ -315,7 +339,7 @@ final class GatewayViewModel: NSObject, ObservableObject {
     }
 
     func apply() {
-        cancelGatewaySignIn()
+        cancelSignInForLifecycle()
         cancelPendingModelCatalog()
         cancelModelDefinitionsReload()
         updateModelCatalog(.idle)

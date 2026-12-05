@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 import SwapKit
 
@@ -74,6 +75,149 @@ struct MenuPinToggleGate: Equatable {
 
     mutating func finish() {
         inFlight = false
+    }
+}
+
+struct SnapshotRefreshCoalescer: Equatable {
+    private(set) var generation: UInt64 = 0
+    private(set) var isRunning = false
+    private(set) var fetchStarted = false
+    private(set) var pending = false
+
+    /// Returns a new generation when the caller should start the drain loop, or `nil` when coalesced.
+    mutating func requestRefresh() -> UInt64? {
+        if isRunning {
+            if fetchStarted {
+                pending = true
+            }
+            return nil
+        }
+        generation &+= 1
+        isRunning = true
+        fetchStarted = false
+        pending = false
+        return generation
+    }
+
+    /// Marks the start of a fetch pass before the first async suspension.
+    mutating func beginPass(generation expectedGeneration: UInt64) -> Bool {
+        guard generation == expectedGeneration else { return false }
+        pending = false
+        fetchStarted = true
+        return true
+    }
+
+    /// Returns `true` when another pass must run for this generation; otherwise clears running state.
+    mutating func finishPass(generation expectedGeneration: UInt64) -> Bool {
+        guard generation == expectedGeneration else { return false }
+        if pending {
+            return true
+        }
+        isRunning = false
+        fetchStarted = false
+        pending = false
+        return false
+    }
+
+    mutating func finishDrain(generation expectedGeneration: UInt64) {
+        guard generation == expectedGeneration else { return }
+        isRunning = false
+        fetchStarted = false
+        pending = false
+    }
+
+    mutating func reset() {
+        generation &+= 1
+        isRunning = false
+        fetchStarted = false
+        pending = false
+    }
+}
+
+struct GatewayUsageAutoRefreshTracker: Equatable {
+    struct Attempt: Equatable {
+        let tokenDigest: String
+        let generation: UInt64
+    }
+
+    private(set) var generation: UInt64 = 0
+    private(set) var attempts: [UUID: Attempt] = [:]
+
+    mutating func reset() {
+        generation &+= 1
+        attempts.removeAll()
+    }
+
+    @discardableResult
+    mutating func beginManualRefresh() -> UInt64 {
+        generation &+= 1
+        return generation
+    }
+
+    mutating func recordManualRefreshResult(accounts: [Account], generation expectedGeneration: UInt64) {
+        guard generation == expectedGeneration else { return }
+        prune(accounts: accounts)
+        for account in accounts where account.routingEnabled && !account.needsLogin && account.usage.isEmpty {
+            attempts[account.telemetryID] = Attempt(
+                tokenDigest: Self.tokenDigest(for: account.accessToken),
+                generation: expectedGeneration
+            )
+        }
+    }
+
+    mutating func nextBatch(
+        accounts: [Account],
+        isGatewayMode: Bool,
+        isCutoverActive: Bool,
+        isGatewayReachable: Bool,
+        isTaskInFlight: Bool
+    ) -> (generation: UInt64, accountIDs: Set<UUID>, aliases: Set<String>)? {
+        guard isGatewayMode, !isCutoverActive else {
+            reset()
+            return nil
+        }
+        prune(accounts: accounts)
+        guard isGatewayReachable, !isTaskInFlight else { return nil }
+
+        let candidates = accounts.filter { account in
+            guard account.routingEnabled, !account.needsLogin, account.usage.isEmpty else {
+                return false
+            }
+            let digest = Self.tokenDigest(for: account.accessToken)
+            return attempts[account.telemetryID]?.tokenDigest != digest
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        generation &+= 1
+        let batchGeneration = generation
+        var accountIDs = Set<UUID>()
+        var aliases = Set<String>()
+        for account in candidates {
+            let digest = Self.tokenDigest(for: account.accessToken)
+            attempts[account.telemetryID] = Attempt(tokenDigest: digest, generation: batchGeneration)
+            accountIDs.insert(account.telemetryID)
+            aliases.insert(account.alias)
+        }
+        return (generation: batchGeneration, accountIDs: accountIDs, aliases: aliases)
+    }
+
+    mutating func revertCancelled(accountIDs: Set<UUID>, generation: UInt64) {
+        for id in accountIDs where attempts[id]?.generation == generation {
+            attempts.removeValue(forKey: id)
+        }
+    }
+
+    private mutating func prune(accounts: [Account]) {
+        let currentIDs = Set(accounts.map(\.telemetryID))
+        attempts = attempts.filter { currentIDs.contains($0.key) }
+        for account in accounts where !account.usage.isEmpty || account.needsLogin || !account.routingEnabled {
+            attempts.removeValue(forKey: account.telemetryID)
+        }
+    }
+
+    static func tokenDigest(for accessToken: String) -> String {
+        let digest = SHA256.hash(data: Data("CodexSwap gateway auto-refresh v1\n\(accessToken)".utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -307,10 +451,12 @@ struct GatewayMenuPresentation {
         if let model, let signIn = model.signIn {
             let progress = NSMenuItem(title: signIn.title, action: #selector(GatewayViewModel.showGatewaySignIn), keyEquivalent: "")
             progress.target = model
-            let cancel = NSMenuItem(title: "Cancel Sign-in", action: #selector(GatewayViewModel.cancelGatewaySignIn), keyEquivalent: "")
-            cancel.target = model
             list.addItem(progress)
-            list.addItem(cancel)
+            if !signIn.finalizing && !signIn.cancelling {
+                let cancel = NSMenuItem(title: "Cancel Sign-in", action: #selector(GatewayViewModel.cancelGatewaySignIn), keyEquivalent: "")
+                cancel.target = model
+                list.addItem(cancel)
+            }
         } else if let model, model.snapshot.status == .reachable {
             let item = NSMenuItem(title: "Add Account", action: nil, keyEquivalent: "")
             if locked {

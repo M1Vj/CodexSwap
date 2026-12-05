@@ -630,6 +630,119 @@ final class MenuAccountRowTests: XCTestCase {
         }
     }
 
+    func testEmptyUsageCaptionDistinguishesNeedsLoginAndRoutingMode() {
+        let gatewayNeedsLogin = MenuAccountRow(
+            rank: 1,
+            alias: "gateway-expired",
+            isActive: false,
+            isSticky: false,
+            isEnabled: true,
+            needsLogin: true,
+            isDraining: false,
+            cooldownUntil: nil,
+            windows: [],
+            costEstimate: nil,
+            selectionLabel: "Pinned",
+            allowsSingleClick: false
+        )
+        XCTAssertEqual(gatewayNeedsLogin.emptyUsageCaption, "Sign-in required · re-authenticate in Providers")
+
+        let legacyNeedsLogin = MenuAccountRow(
+            rank: 1,
+            alias: "legacy-expired",
+            isActive: false,
+            isSticky: false,
+            isEnabled: true,
+            needsLogin: true,
+            isDraining: false,
+            cooldownUntil: nil,
+            windows: [],
+            costEstimate: nil,
+            allowsSingleClick: true
+        )
+        XCTAssertEqual(legacyNeedsLogin.emptyUsageCaption, "Sign-in required · re-authenticate account")
+
+        let healthyEmpty = MenuAccountRow(
+            rank: 1,
+            alias: "healthy-empty",
+            isActive: false,
+            isSticky: false,
+            isEnabled: true,
+            needsLogin: false,
+            isDraining: false,
+            cooldownUntil: nil,
+            windows: [],
+            costEstimate: nil,
+            allowsSingleClick: false
+        )
+        XCTAssertEqual(healthyEmpty.emptyUsageCaption, "Quota unavailable · refresh usage")
+
+        // Accessibility summary parity & zero duplicate wording across modes.
+        XCTAssertTrue(gatewayNeedsLogin.accessibilitySummary.contains("Sign-in required, re-authenticate in Providers"))
+        XCTAssertFalse(gatewayNeedsLogin.accessibilitySummary.contains("needs sign-in"))
+        XCTAssertFalse(gatewayNeedsLogin.accessibilitySummary.contains("Quota unavailable"))
+        XCTAssertEqual(
+            gatewayNeedsLogin.accessibilitySummary.components(separatedBy: "Sign-in required").count - 1,
+            1
+        )
+
+        XCTAssertTrue(legacyNeedsLogin.accessibilitySummary.contains("Sign-in required, re-authenticate account"))
+        XCTAssertFalse(legacyNeedsLogin.accessibilitySummary.contains("needs sign-in"))
+        XCTAssertFalse(legacyNeedsLogin.accessibilitySummary.contains("Quota unavailable"))
+        XCTAssertEqual(
+            legacyNeedsLogin.accessibilitySummary.components(separatedBy: "Sign-in required").count - 1,
+            1
+        )
+
+        XCTAssertTrue(healthyEmpty.accessibilitySummary.contains("Quota unavailable, refresh usage"))
+        XCTAssertFalse(healthyEmpty.accessibilitySummary.contains("Sign-in required"))
+
+        // needsLogin with non-empty windows keeps window summaries and mode-specific sign-in copy without "Quota unavailable".
+        let needsLoginWithWindows = MenuAccountRow(
+            rank: 2,
+            alias: "stale-with-windows",
+            isActive: false,
+            isSticky: false,
+            isEnabled: true,
+            needsLogin: true,
+            isDraining: false,
+            cooldownUntil: nil,
+            windows: [UsageWindow(label: "5h", usedPercent: 18, windowSeconds: 18_000, resetAt: nil)],
+            costEstimate: nil,
+            allowsSingleClick: false
+        )
+        XCTAssertTrue(needsLoginWithWindows.accessibilitySummary.contains("5h 18% used"))
+        XCTAssertTrue(needsLoginWithWindows.accessibilitySummary.contains("Sign-in required, re-authenticate in Providers"))
+        XCTAssertFalse(needsLoginWithWindows.accessibilitySummary.contains("Quota unavailable"))
+
+        // MenuRowContainer height bounds for wrapped empty-usage / needsLogin rows across widths, plus widening re-measure.
+        for width in [CGFloat(340), CGFloat(360), CGFloat(400)] {
+            let container = MenuRowContainer(
+                row: gatewayNeedsLogin,
+                width: width,
+                isEnabled: true,
+                onSelect: {},
+                onDoubleClick: {}
+            )
+            XCTAssertGreaterThanOrEqual(container.frame.height, 36)
+            XCTAssertLessThanOrEqual(container.frame.height, 64, "width \(width) exceeded 64pt")
+        }
+        let narrowContainer = MenuRowContainer(
+            row: gatewayNeedsLogin,
+            width: 280,
+            isEnabled: true,
+            onSelect: {},
+            onDoubleClick: {}
+        )
+        XCTAssertGreaterThanOrEqual(narrowContainer.frame.height, 36)
+        XCTAssertLessThanOrEqual(narrowContainer.frame.height, 80, "narrow 280pt row exceeded 80pt")
+        let heightAt280 = narrowContainer.frame.height
+        narrowContainer.synchronizeToMenuWidth(380)
+        XCTAssertEqual(narrowContainer.frame.width, 380)
+        XCTAssertGreaterThanOrEqual(narrowContainer.frame.height, 36)
+        XCTAssertLessThanOrEqual(narrowContainer.frame.height, min(heightAt280, 64))
+    }
+
     private func invokeAccessibilityCustomAction(_ action: NSAccessibilityCustomAction) -> Bool {
         guard let target = action.target as? NSObject,
               let selector = action.selector,
