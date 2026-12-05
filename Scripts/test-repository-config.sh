@@ -48,8 +48,26 @@ fi
 grep -Fq 'brew install --cask codexswap' README.md || fail "README has no Homebrew install command"
 grep -Eq '^[[:space:]]*brew uninstall --cask codexswap[[:space:]]*$' README.md \
   || fail "README must provide a state-preserving Homebrew uninstall command"
-if grep -Eq '^[[:space:]]*brew[[:space:]]+uninstall([[:space:]]+[^[:space:]]+)*[[:space:]]+--zap([[:space:]]|$)' README.md; then
-  fail "README uninstall commands must not include --zap; describe it as optional cleanup in prose"
+# Check plain README command examples, including prompts and continued lines.
+unsafe_uninstall=$(awk '
+  {
+    line = $0
+    if (sub(/\\[[:space:]]*$/, "", line)) {
+      command = command line
+      next
+    }
+    command = command line
+    if (command ~ /^[[:space:]]*(\$[[:space:]]+)?brew[[:space:]]+(uninstall|remove|rm)[[:space:]]/) {
+      sub(/[[:space:]]+#.*$/, "", command)
+      if (command ~ /[[:space:]]--zap([[:space:]]|$)/) {
+        print command
+      }
+    }
+    command = ""
+  }
+' README.md)
+if [ -n "$unsafe_uninstall" ]; then
+  fail "README Homebrew uninstall examples must not include --zap; describe it as optional cleanup in prose"
 fi
 grep -Fq 'Route Codex through CodexSwap' README.md || fail "README has no terminal-free setup path"
 grep -Fq 'REQUIRE_NOTARIZATION' docs/RELEASING.md || fail "release guide does not document fail-closed verification"
