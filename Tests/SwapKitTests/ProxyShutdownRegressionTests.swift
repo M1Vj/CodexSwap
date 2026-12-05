@@ -281,6 +281,20 @@ final class ProxyShutdownRegressionTests: XCTestCase {
         XCTAssertEqual(snapshot, .init(tasks: 0, channels: 0, waiters: 0))
     }
 
+    func testRequestObservationDeadlineThrowsInsteadOfContinuing() async {
+        let upstream = HangingHeaderUpstream()
+        var timedOut = false
+        do {
+            try await upstream.waitForRequest(attempts: 0)
+        } catch HangingHeaderUpstream.RequestObservationError.timedOut {
+            timedOut = true
+        } catch {
+            XCTFail("unexpected request observation error: \(error)")
+        }
+        await upstream.stop()
+        XCTAssertTrue(timedOut, "an exhausted request observation deadline must throw")
+    }
+
     func testStopCancelsRequestWaitingForUpstreamHeadersAndIsIdempotent() async throws {
         let upstream = HangingHeaderUpstream()
         let upstreamURL = try await upstream.start()
@@ -662,12 +676,14 @@ private actor HangingHeaderUpstream {
         try? await group.shutdownGracefully()
     }
 
-    func waitForRequest() async throws {
-        for _ in 0..<100 {
+    enum RequestObservationError: Error { case timedOut }
+
+    func waitForRequest(attempts: Int = 100) async throws {
+        for _ in 0..<attempts {
             if requestSeen { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTFail("upstream did not receive the request")
+        throw RequestObservationError.timedOut
     }
 
     private func track(_ task: Task<Void, Never>) {
