@@ -74,7 +74,7 @@ brew install --cask codexswap
 brew uninstall --cask codexswap
 ```
 
-The cask's `zap` stanza deletes only CodexSwap preferences and application support. It must never remove `~/.codex`, CodexBar data, or unrelated authentication files.
+The cask's optional `zap` stanza lists CodexSwap's helper (`~/.local/bin/codexswap`), application support, and preferences. Normal uninstall does not apply this stanza. It must never remove `~/.codex`, CodexBar data, or unrelated authentication files.
 
 ## Failed or compromised release
 
