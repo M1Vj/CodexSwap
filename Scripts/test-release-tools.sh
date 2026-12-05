@@ -22,6 +22,7 @@ version="$(bash Scripts/version.sh VERSION)"
 [[ "$version" == "0.2.0" ]] || fail "expected VERSION 0.2.0, got $version"
 
 bash Scripts/test-version.sh
+bash Scripts/test-render-cask.sh
 python3 Scripts/check-release-privacy.py
 bash Scripts/test-opencode-proxy-blob-allowlist.sh
 
