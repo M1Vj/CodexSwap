@@ -40,8 +40,14 @@ For local automation, the sanitized CLI returns up to 500 records:
 
 Exports contain structured diagnostics only. They do not bundle account stores,
 credentials, prompts, response bodies, paths, environment values, task output,
-or the older automation log. Nothing is uploaded automatically. Export files
-are created with owner-only permissions; review them before sharing.
+or the older automation log. Nothing is uploaded automatically. Review any
+export before sharing it.
+
+The app’s **Export Diagnostics** writes an owner-only file. The CLI writes JSON
+to stdout; its records are under `data.records` when `ok` is `true`. If you
+redirect stdout, the shell controls the file permissions. Use `umask 077`
+before creating a new output file, and do not redirect into an existing file:
+`umask` does not make that file more private.
 
 ## Retention and limits
 
