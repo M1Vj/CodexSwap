@@ -12,6 +12,7 @@ struct StandaloneCredentialRenewal: Sendable {
 
     private let supportDirectory: URL
     private let refresh: Refresh
+    private let onLockContention: (@Sendable () async -> Void)?
 
     init(
         supportDirectory: URL,
@@ -19,10 +20,20 @@ struct StandaloneCredentialRenewal: Sendable {
     ) {
         self.supportDirectory = supportDirectory.standardizedFileURL
         self.refresh = { token in try await refresher.refresh(refreshToken: token) }
+        self.onLockContention = nil
     }
 
     init(supportDirectory: URL, refresh: @escaping Refresh) {
+        self.init(supportDirectory: supportDirectory, onLockContention: nil, refresh: refresh)
+    }
+
+    init(
+        supportDirectory: URL,
+        onLockContention: (@Sendable () async -> Void)?,
+        refresh: @escaping Refresh
+    ) {
         self.supportDirectory = supportDirectory.standardizedFileURL
+        self.onLockContention = onLockContention
         self.refresh = refresh
     }
 
@@ -62,7 +73,8 @@ struct StandaloneCredentialRenewal: Sendable {
         do {
             homesLock = try await StandaloneHomesLock.acquireAsync(
                 supportDirectory: supportDirectory,
-                timeout: 35
+                timeout: 35,
+                onContention: onLockContention
             )
         } catch {
             return terminal(.unavailable, correlationID: correlationID, code: .busy)
