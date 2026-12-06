@@ -11,13 +11,19 @@ mkdir -p "$TMP/bin" "$RESOURCES"
 printf '%s\n' fixture > "$RESOURCES/UPSTREAM.lock"
 
 REAL_SHASUM="$(command -v shasum)"
-export REAL_SHASUM
+REAL_MV="$(command -v mv)"
+EXTRACTION_MARKER="$TMP/extracted"
+export REAL_SHASUM REAL_MV EXTRACTION_MARKER
 cat > "$TMP/bin/lipo" <<'EOF'
 #!/usr/bin/env bash
 exit 0
 EOF
 cat > "$TMP/bin/ditto" <<'EOF'
 #!/usr/bin/env bash
+if [[ "$1" == -x ]]; then
+  : > "$EXTRACTION_MARKER"
+  exit 77
+fi
 for destination; do :; done
 if [[ "$PACKAGE_TEST_FAILURE" == archive ]]; then
   printf partial > "$destination"
@@ -29,6 +35,14 @@ cat > "$TMP/bin/shasum" <<'EOF'
 #!/usr/bin/env bash
 [[ "$PACKAGE_TEST_FAILURE" != checksum ]] || exit 75
 exec "$REAL_SHASUM" "$@"
+EOF
+cat > "$TMP/bin/mv" <<'EOF'
+#!/usr/bin/env bash
+for destination; do :; done
+if [[ "$PACKAGE_TEST_FAILURE" == promotion && "$destination" == *.sha256 ]]; then
+  exit 76
+fi
+exec "$REAL_MV" "$@"
 EOF
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
@@ -73,13 +87,36 @@ for state in existing new; do
   done
 done
 
-printf 'prior archive\n' > "$archive"
-"$REAL_SHASUM" -a 256 "$archive" > "$checksum"
-bash "$ROOT/Scripts/package-release.sh" >/dev/null
-[[ "$(cat "$archive")" == 'new archive' ]]
-(cd "$DIST_DIR" && "$REAL_SHASUM" -a 256 -c "$(basename "$checksum")" >/dev/null)
-if ! staging_absent; then
-  echo 'successful packaging left a staging directory' >&2
-  status=1
-fi
+for state in existing new; do
+  rm -f "$archive" "$checksum"
+  if [[ "$state" == existing ]]; then
+    printf 'prior archive\n' > "$archive"
+    "$REAL_SHASUM" -a 256 "$archive" > "$checksum"
+    expected='release checksum mismatch'
+  else
+    expected='checksum file not found'
+  fi
+  if PACKAGE_TEST_FAILURE=promotion bash "$ROOT/Scripts/package-release.sh" >"$TMP/log" 2>&1; then
+    echo "expected checksum promotion to fail for $state output" >&2
+    status=1
+  fi
+  [[ "$(cat "$archive")" == 'new archive' ]]
+  rm -f "$EXTRACTION_MARKER"
+  if bash "$ROOT/Scripts/verify-release.sh" "$archive" >"$TMP/verify.log" 2>&1 ||
+     ! grep -Fq "$expected" "$TMP/verify.log" || [[ -e "$EXTRACTION_MARKER" ]]; then
+    echo "verifier did not report the incomplete pair for $state output" >&2
+    status=1
+  fi
+  if ! staging_absent; then
+    echo "failed promotion left a staging directory" >&2
+    status=1
+  fi
+
+  bash "$ROOT/Scripts/package-release.sh" >/dev/null
+  (cd "$DIST_DIR" && "$REAL_SHASUM" -a 256 -c "$(basename "$checksum")" >/dev/null)
+  if ! staging_absent; then
+    echo "clean retry left a staging directory" >&2
+    status=1
+  fi
+done
 exit "$status"
