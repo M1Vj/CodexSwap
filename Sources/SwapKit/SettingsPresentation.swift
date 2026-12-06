@@ -311,9 +311,35 @@ public struct SettingsPresentation: Sendable, Equatable {
         for row: AccountSettingsRow,
         in accounts: [GatewayAccount]
     ) -> GatewayAccount? {
-        let rowEmail = row.email.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rowAccountID = row.accountID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rowPlan = row.planType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        matchGatewayAccount(
+            email: row.email,
+            accountID: row.accountID,
+            planType: row.planType,
+            in: accounts
+        )
+    }
+
+    public static func matchGatewayAccount(
+        for account: Account,
+        in accounts: [GatewayAccount]
+    ) -> GatewayAccount? {
+        matchGatewayAccount(
+            email: account.email,
+            accountID: account.accountID,
+            planType: account.planType,
+            in: accounts
+        )
+    }
+
+    public static func matchGatewayAccount(
+        email: String,
+        accountID: String,
+        planType: String?,
+        in accounts: [GatewayAccount]
+    ) -> GatewayAccount? {
+        let rowEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rowAccountID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rowPlan = planType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !rowEmail.isEmpty && !rowAccountID.isEmpty else { return nil }
 
         let matches = accounts.filter { account in

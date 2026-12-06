@@ -251,6 +251,139 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertNil(noPlan.planBadge)
     }
 
+    func testGatewayActiveAccountTrackerHighlightsLiveRoutedPinnedAndNextEligibleAccount() throws {
+        func makeAccount(
+            alias: String,
+            email: String,
+            accountID: String,
+            planType: String,
+            priority: Int,
+            needsLogin: Bool = false,
+            usedPercent: Int = 10
+        ) -> Account {
+            var acc = Account(
+                alias: alias,
+                email: email,
+                accountID: accountID,
+                planType: planType,
+                accessToken: "tok-\(alias)",
+                needsLogin: needsLogin,
+                usage: [UsageWindow(label: "5h", usedPercent: usedPercent, windowSeconds: 18_000, resetAt: nil)],
+                routingEnabled: true
+            )
+            acc.priority = priority
+            return acc
+        }
+
+        func makeGW(
+            id: String,
+            email: String,
+            accountID: String,
+            planType: String,
+            priority: Int,
+            success: Int = 0,
+            recentRequests: [GatewayRequestBucket] = [],
+            disabled: Bool = false
+        ) -> GatewayAccount {
+            GatewayAccount(
+                id: id,
+                provider: "codex",
+                email: email,
+                disabled: disabled,
+                success: success,
+                failed: 0,
+                recentRequests: recentRequests,
+                priority: priority,
+                accountID: accountID,
+                planType: planType
+            )
+        }
+
+        let first = makeAccount(alias: "alpha", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3)
+        let second = makeAccount(alias: "beta", email: "beta@example.com", accountID: "acct-b", planType: "k12", priority: 2)
+        let team = makeAccount(alias: "beta - team", email: "beta@example.com", accountID: "acct-t", planType: "team", priority: 1)
+        let roster = [first, second, team]
+
+        var tracker = GatewayActiveAccountTracker()
+        let baselineSnap = GatewaySnapshot(
+            status: .reachable,
+            version: "8.1.14",
+            accounts: [
+                makeGW(id: "gw-a", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3, success: 0),
+                makeGW(id: "gw-b", email: "beta@example.com", accountID: "acct-b", planType: "k12", priority: 2, success: 0),
+                makeGW(id: "gw-t", email: "beta@example.com", accountID: "acct-t", planType: "team", priority: 1, success: 0),
+            ]
+        )
+        tracker.observeGatewaySnapshot(baselineSnap)
+
+        // 1. Idle (0 requests, unpinned) -> highlights top healthy account in rotation.
+        let idle = tracker.resolve(roster: roster, gatewaySnapshot: baselineSnap, pinnedAlias: nil)
+        XCTAssertEqual(idle, GatewayActiveAccountSelection(alias: "alpha", source: .nextInRotation))
+
+        // 2. When #1 is 100% exhausted while idle -> highlights next healthy eligible account (#2).
+        let exhaustedFirst = makeAccount(alias: "alpha", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3, usedPercent: 100)
+        let exhaustedIdle = tracker.resolve(roster: [exhaustedFirst, second, team], gatewaySnapshot: baselineSnap, pinnedAlias: nil)
+        XCTAssertEqual(exhaustedIdle, GatewayActiveAccountSelection(alias: "beta", source: .nextInRotation))
+
+        // 3. Live request delta on Team account -> highlights exact Team account as currently in use!
+        let liveTeamSnap = GatewaySnapshot(
+            status: .reachable,
+            version: "8.1.14",
+            accounts: [
+                makeGW(id: "gw-a", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3, success: 0),
+                makeGW(id: "gw-b", email: "beta@example.com", accountID: "acct-b", planType: "k12", priority: 2, success: 0),
+                makeGW(id: "gw-t", email: "beta@example.com", accountID: "acct-t", planType: "team", priority: 1, success: 2),
+            ]
+        )
+        tracker.observeGatewaySnapshot(liveTeamSnap)
+        let activeTeam = tracker.resolve(roster: roster, gatewaySnapshot: liveTeamSnap, pinnedAlias: nil)
+        XCTAssertEqual(activeTeam, GatewayActiveAccountSelection(alias: "beta - team", source: .lastRouted))
+        XCTAssertEqual(activeTeam.menuSelectionLabel, "Currently in use")
+
+        // 4. Pinning another account immediately shifts highlight to the pinned account until a newer request runs.
+        tracker.notePinnedAlias("beta")
+        let pinned = tracker.resolve(roster: roster, gatewaySnapshot: liveTeamSnap, pinnedAlias: "beta")
+        XCTAssertEqual(pinned, GatewayActiveAccountSelection(alias: "beta", source: .pinned))
+
+        func makeBucket(_ time: String, success: Int, failed: Int = 0) throws -> GatewayRequestBucket {
+            let json = #"{"time":"\#(time)","success":\#(success),"failed":\#(failed)}"#
+            return try JSONDecoder().decode(GatewayRequestBucket.self, from: Data(json.utf8))
+        }
+
+        // 5. Cold launch without a delta uses the most recent active recentRequests bucket.
+        var coldTracker = GatewayActiveAccountTracker()
+        let coldSnap = GatewaySnapshot(
+            status: .reachable,
+            version: "8.1.14",
+            accounts: [
+                makeGW(
+                    id: "gw-a", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3, success: 5,
+                    recentRequests: [
+                        try makeBucket("19:00-19:10", success: 5),
+                        try makeBucket("19:10-19:20", success: 0),
+                    ]
+                ),
+                makeGW(
+                    id: "gw-b", email: "beta@example.com", accountID: "acct-b", planType: "k12", priority: 2, success: 1,
+                    recentRequests: [
+                        try makeBucket("19:00-19:10", success: 0),
+                        try makeBucket("19:10-19:20", success: 1),
+                    ]
+                ),
+            ]
+        )
+        coldTracker.observeGatewaySnapshot(coldSnap)
+        let coldResolved = coldTracker.resolve(roster: roster, gatewaySnapshot: coldSnap, pinnedAlias: nil)
+        XCTAssertEqual(coldResolved, GatewayActiveAccountSelection(alias: "beta", source: .lastRouted))
+
+        // 6. Gateway disconnect resets baseline cleanly without crashing and falls back safely.
+        let offlineSnap = GatewaySnapshot(status: .unreachable, accounts: [])
+        tracker.observeGatewaySnapshot(offlineSnap)
+        XCTAssertNil(tracker.lastDeltaGatewayID)
+        let offlineResolved = tracker.resolve(roster: roster, gatewaySnapshot: offlineSnap, pinnedAlias: nil)
+        XCTAssertEqual(offlineResolved, GatewayActiveAccountSelection(alias: "alpha", source: .nextInRotation))
+    }
+
     @MainActor
     func testTerminationDrainAndMutationLifecycleEnforceDeadlineFailurePropagationFencingAndPreStartCancel() async throws {
         final class Timeline: @unchecked Sendable {
