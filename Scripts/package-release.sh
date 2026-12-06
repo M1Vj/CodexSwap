@@ -41,10 +41,21 @@ python3 "$ROOT/Scripts/check-release-privacy.py" --release-resources "$RESOURCES
 lipo "$APP/Contents/MacOS/codexswap-gateway" -verify_arch arm64
 lipo "$APP/Contents/MacOS/codexswap-gateway" -verify_arch x86_64
 
-rm -f "$ARCHIVE" "$CHECKSUM"
-ditto -c -k --sequesterRsrc --keepParent "$APP" "$ARCHIVE"
-HASH="$(shasum -a 256 "$ARCHIVE" | cut -d ' ' -f 1)"
-printf '%s  %s\n' "$HASH" "$ARCHIVE_NAME" > "$CHECKSUM"
+[[ ! -d "$ARCHIVE" && ! -d "$CHECKSUM" ]] || { echo "release output must not be a directory" >&2; exit 1; }
+STAGE="$(mktemp -d "$DIST/.codexswap-package.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+STAGED_ARCHIVE="$STAGE/$ARCHIVE_NAME"
+STAGED_CHECKSUM="$STAGED_ARCHIVE.sha256"
+
+# Finish both artifacts before changing either public name.
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$STAGED_ARCHIVE"
+HASH="$(shasum -a 256 "$STAGED_ARCHIVE" | cut -d ' ' -f 1)"
+printf '%s  %s\n' "$HASH" "$ARCHIVE_NAME" > "$STAGED_CHECKSUM"
+
+# Each rename is atomic, not the pair. An interrupted promotion is detectable
+# by verify-release.sh and must be regenerated before publishing a release.
+mv -f "$STAGED_ARCHIVE" "$ARCHIVE"
+mv -f "$STAGED_CHECKSUM" "$CHECKSUM"
 
 echo "✓ archive: $ARCHIVE"
 echo "✓ checksum: $CHECKSUM"

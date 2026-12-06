@@ -46,6 +46,11 @@ Allow GitHub Actions to create and merge pull requests so the release workflow c
 
 Never reuse or move a published version tag.
 
+Packaging failures while creating the archive or its checksum leave the previous
+local files untouched. If packaging is interrupted while moving the completed
+files into place, rerun packaging and `verify-release.sh` before publishing.
+The two filenames are not updated as a single transaction.
+
 ## What the release workflow enforces
 
 The tag workflow:

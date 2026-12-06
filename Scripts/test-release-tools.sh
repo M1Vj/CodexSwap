@@ -22,6 +22,7 @@ version="$(bash Scripts/version.sh VERSION)"
 
 bash Scripts/test-version.sh
 bash Scripts/test-render-cask.sh
+bash Scripts/test-package-release.sh
 python3 Scripts/check-release-privacy.py
 bash Scripts/test-opencode-proxy-blob-allowlist.sh
 
