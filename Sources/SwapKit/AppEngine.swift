@@ -88,6 +88,28 @@ public struct EngineSnapshot: Sendable {
         self.drainingAliases = drainingAliases
         self.routingEngine = routingEngine
     }
+
+    public func withActiveAlias(_ activeAlias: String?) -> EngineSnapshot {
+        EngineSnapshot(
+            accounts: accounts,
+            activeAlias: activeAlias,
+            stickyAlias: stickyAlias,
+            proxyURL: proxyURL,
+            strategy: strategy,
+            servedCount: servedCount,
+            lastActivityAt: lastActivityAt,
+            lastActivityAlias: lastActivityAlias,
+            routingState: routingState,
+            warmupSummary: warmupSummary,
+            warmupInProgress: warmupInProgress,
+            resetCreditStatuses: resetCreditStatuses,
+            tasks: tasks,
+            runningTaskIDs: runningTaskIDs,
+            schedulingReasons: schedulingReasons,
+            drainingAliases: drainingAliases,
+            routingEngine: routingEngine
+        )
+    }
 }
 
 private actor TaskStartGate {

@@ -158,16 +158,18 @@ private struct RankingSheet: View {
                             .font(.callout.monospacedDigit().weight(.semibold))
                             .frame(width: 34, alignment: .leading)
                         VStack(alignment: .leading, spacing: 1) {
+                            let (displayAlias, plan) = MenuAccountPresentation.displayAliasAndPlanBadge(
+                                alias: row.alias,
+                                planType: row.planType
+                            )
                             HStack(spacing: 6) {
-                                Text(row.alias)
+                                Text(displayAlias)
                                     .font(.body.weight(.medium))
                                     .lineLimit(1)
-                                if let plan = MenuAccountPresentation.deduplicatedPlanBadge(
-                                    planType: row.planType,
-                                    alias: row.alias
-                                ) {
+                                if let plan {
                                     Text(plan)
                                         .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.secondary)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
                                         .background(Color.primary.opacity(0.08), in: Capsule())
@@ -371,7 +373,7 @@ private struct AccountCard: View {
                 tint: .secondary
             )
             if let planLabel = GatewayAccount.formatPlanLabel(account.planType) {
-                StatusChip(text: planLabel, tint: planLabel.lowercased() == "team" ? .blue : .secondary)
+                StatusChip(text: planLabel, tint: .secondary)
             }
             if let gatewayAccount {
                 let gatewayDisplayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(

@@ -32,6 +32,191 @@ struct EmbeddedMenuRosterPolicy: Equatable {
     let disabledReason: String?
 }
 
+enum GatewayActiveAccountSource: Equatable, Sendable {
+    case pinned
+    case lastRouted
+    case nextInRotation
+}
+
+struct GatewayActiveAccountSelection: Equatable, Sendable {
+    let alias: String?
+    let source: GatewayActiveAccountSource?
+
+    var menuSelectionLabel: String {
+        switch source {
+        case .pinned: "Pinned"
+        case .lastRouted: "Currently in use"
+        case .nextInRotation: "Next in rotation"
+        case nil: "Unpinned"
+        }
+    }
+}
+
+/// Tracks which embedded-gateway Codex account is currently being used (or next in rotation)
+/// so menu-bar rows and Settings cards highlight the active account even when unpinned.
+struct GatewayActiveAccountTracker: Sendable {
+    private var previousSuccessCounts: [String: Int] = [:]
+    private var hasBaseline = false
+    private(set) var lastDeltaGatewayID: String?
+    private var lastObservedPinnedAlias: String?
+
+    mutating func observeGatewaySnapshot(_ snapshot: GatewaySnapshot) {
+        guard snapshot.status == .reachable else {
+            previousSuccessCounts.removeAll()
+            hasBaseline = false
+            lastDeltaGatewayID = nil
+            return
+        }
+        let codexAccounts = snapshot.accounts.filter { $0.provider.lowercased() == "codex" }
+        var currentCounts: [String: Int] = [:]
+        currentCounts.reserveCapacity(codexAccounts.count)
+        for account in codexAccounts {
+            currentCounts[account.id] = max(0, account.success ?? 0)
+        }
+        if hasBaseline {
+            let gatewayRestarted = currentCounts.contains { id, count in
+                if let previous = previousSuccessCounts[id] {
+                    return count < previous
+                }
+                return false
+            }
+            if gatewayRestarted {
+                lastDeltaGatewayID = nil
+            } else {
+                var bestDelta: (account: GatewayAccount, delta: Int)?
+                for account in codexAccounts where account.disabled != true {
+                    let current = currentCounts[account.id] ?? 0
+                    let previous = previousSuccessCounts[account.id] ?? 0
+                    let delta = current - previous
+                    guard delta > 0 else { continue }
+                    if let existing = bestDelta {
+                        let existingPriority = existing.account.priority ?? 0
+                        let candidatePriority = account.priority ?? 0
+                        if delta > existing.delta
+                            || (delta == existing.delta && candidatePriority > existingPriority)
+                            || (delta == existing.delta && candidatePriority == existingPriority && account.id < existing.account.id) {
+                            bestDelta = (account, delta)
+                        }
+                    } else {
+                        bestDelta = (account, delta)
+                    }
+                }
+                if let winner = bestDelta {
+                    lastDeltaGatewayID = winner.account.id
+                }
+            }
+            if let activeID = lastDeltaGatewayID,
+               !codexAccounts.contains(where: { $0.id == activeID && $0.disabled != true }) {
+                lastDeltaGatewayID = nil
+            }
+        }
+        previousSuccessCounts = currentCounts
+        hasBaseline = true
+    }
+
+    mutating func notePinnedAlias(_ pinnedAlias: String?) {
+        guard pinnedAlias != lastObservedPinnedAlias else { return }
+        lastObservedPinnedAlias = pinnedAlias
+        if pinnedAlias != nil {
+            lastDeltaGatewayID = nil
+        }
+    }
+
+    mutating func clearObservedActivity() {
+        lastDeltaGatewayID = nil
+    }
+
+    func resolve(
+        roster: [Account],
+        gatewaySnapshot: GatewaySnapshot,
+        pinnedAlias: String?,
+        now: Date = Date()
+    ) -> GatewayActiveAccountSelection {
+        let enabledRoster = roster.filter { !$0.isArchived && $0.routingEnabled }
+        guard !enabledRoster.isEmpty else {
+            return GatewayActiveAccountSelection(alias: nil, source: nil)
+        }
+
+        let reachableAccounts = gatewaySnapshot.status == .reachable ? gatewaySnapshot.accounts : []
+        var matchedByAlias: [String: GatewayAccount] = [:]
+        var aliasByGatewayID: [String: String] = [:]
+        if !reachableAccounts.isEmpty {
+            for account in enabledRoster {
+                if let matched = SettingsPresentation.matchGatewayAccount(for: account, in: reachableAccounts),
+                   matched.disabled != true {
+                    matchedByAlias[account.alias] = matched
+                    aliasByGatewayID[matched.id] = account.alias
+                }
+            }
+        }
+
+        // 1. Fresh live request counter delta observed on the running gateway.
+        if let deltaID = lastDeltaGatewayID,
+           let alias = aliasByGatewayID[deltaID],
+           let account = enabledRoster.first(where: { $0.alias == alias }),
+           !account.needsLogin {
+            return GatewayActiveAccountSelection(
+                alias: alias,
+                source: alias == pinnedAlias ? .pinned : .lastRouted
+            )
+        }
+
+        // 2. Explicit manual pin override.
+        if let pinnedAlias,
+           enabledRoster.contains(where: { $0.alias == pinnedAlias }) {
+            return GatewayActiveAccountSelection(alias: pinnedAlias, source: .pinned)
+        }
+
+        let isHealthyCandidate: (Account) -> Bool = { account in
+            !account.needsLogin
+                && account.cooldownUntil(now: now) == nil
+                && !account.usage.contains(where: { $0.usedPercent >= 100 })
+        }
+
+        // 3. Most recent gateway activity bucket (or cumulative success) among healthy accounts.
+        if !matchedByAlias.isEmpty {
+            var bestRecent: (alias: String, bucketIndex: Int, bucketSuccess: Int, totalSuccess: Int, rosterIndex: Int)?
+            for (rosterIndex, account) in enabledRoster.enumerated() where isHealthyCandidate(account) {
+                guard let gw = matchedByAlias[account.alias] else { continue }
+                let totalSuccess = max(0, gw.success ?? 0)
+                var newestBucketIndex = -1
+                var newestBucketSuccess = 0
+                for (idx, bucket) in gw.recentRequests.enumerated() {
+                    let s = max(0, bucket.success ?? 0)
+                    if s > 0 {
+                        newestBucketIndex = idx
+                        newestBucketSuccess = s
+                    }
+                }
+                guard newestBucketIndex >= 0 || totalSuccess > 0 else { continue }
+                let candidate = (account.alias, newestBucketIndex, newestBucketSuccess, totalSuccess, rosterIndex)
+                if let existing = bestRecent {
+                    if candidate.1 > existing.bucketIndex
+                        || (candidate.1 == existing.bucketIndex && candidate.2 > existing.bucketSuccess)
+                        || (candidate.1 == existing.bucketIndex && candidate.2 == existing.bucketSuccess && candidate.3 > existing.totalSuccess)
+                        || (candidate.1 == existing.bucketIndex && candidate.2 == existing.bucketSuccess && candidate.3 == existing.totalSuccess && candidate.4 < existing.rosterIndex) {
+                        bestRecent = candidate
+                    }
+                } else {
+                    bestRecent = candidate
+                }
+            }
+            if let winner = bestRecent {
+                return GatewayActiveAccountSelection(alias: winner.alias, source: .lastRouted)
+            }
+        }
+
+        // 4. Idle fallback: highlight the top eligible account CLIProxyAPI will route to next.
+        if let topHealthy = enabledRoster.first(where: isHealthyCandidate) {
+            return GatewayActiveAccountSelection(alias: topHealthy.alias, source: .nextInRotation)
+        }
+        if let topAvailable = enabledRoster.first(where: { !$0.needsLogin && $0.cooldownUntil(now: now) == nil }) {
+            return GatewayActiveAccountSelection(alias: topAvailable.alias, source: .nextInRotation)
+        }
+        return GatewayActiveAccountSelection(alias: enabledRoster[0].alias, source: .nextInRotation)
+    }
+}
+
 struct MenuPinToggleGate: Equatable {
     private(set) var inFlight: Bool
 

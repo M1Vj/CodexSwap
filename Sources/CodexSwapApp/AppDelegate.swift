@@ -94,6 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let gateway = GatewayViewModel()
     private var latest = EngineSnapshot(accounts: [], activeAlias: nil, proxyURL: nil, strategy: .priority)
     private var settings = Settings.default
+    private var gatewayActiveTracker = GatewayActiveAccountTracker()
+    private var lastObservedGatewayServedCount = 0
+    private var lastGatewayActivityRefreshAt: Date = .distantPast
     private var settingsViewModel: SettingsViewModel!
     private var settingsWindowController: SettingsWindowController?
     private var taskBoardViewModel: TaskBoardViewModel!
@@ -121,6 +124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         gateway.onRuntimeChange = { [weak self] in
             guard let self else { return }
+            self.gatewayActiveTracker.observeGatewaySnapshot(self.gateway.snapshot)
+            self.gatewayActiveTracker.notePinnedAlias(self.latest.stickyAlias)
+            self.settingsViewModel?.update(snapshot: self.projectedSnapshotForSettings(), settings: self.settings)
             self.rebuildMenu()
             if self.latest.routingEngine == .gateway && !self.cutoverActive {
                 self.scheduleGatewaySnapshotRefresh()
@@ -765,8 +771,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if alert.runModal() == .alertSecondButtonReturn { presentSettings(pane: .gateway) }
     }
 
+    private func resolvedGatewayActiveAccount(now: Date = Date()) -> GatewayActiveAccountSelection {
+        guard latest.routingEngine == .gateway else {
+            return GatewayActiveAccountSelection(alias: nil, source: nil)
+        }
+        let activeAccounts = AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
+        return gatewayActiveTracker.resolve(
+            roster: activeAccounts,
+            gatewaySnapshot: gateway.snapshot,
+            pinnedAlias: latest.stickyAlias,
+            now: now
+        )
+    }
+
+    private func projectedSnapshotForSettings() -> EngineSnapshot {
+        guard latest.routingEngine == .gateway else { return latest }
+        return latest.withActiveAlias(resolvedGatewayActiveAccount().alias)
+    }
+
+    private func refreshGatewayAccountsForActivityIfNeeded(now: Date = Date()) {
+        guard latest.routingEngine == .gateway,
+              !cutoverActive,
+              !preparingToTerminate,
+              now.timeIntervalSince(lastGatewayActivityRefreshAt) >= 2.0 else {
+            return
+        }
+        lastGatewayActivityRefreshAt = now
+        gateway.refreshGatewayAccounts()
+    }
+
     private func publishSnapshot() {
-        settingsViewModel?.update(snapshot: latest, settings: settings)
+        gatewayActiveTracker.notePinnedAlias(latest.stickyAlias)
+        if latest.routingEngine == .gateway, latest.servedCount > lastObservedGatewayServedCount {
+            lastObservedGatewayServedCount = latest.servedCount
+            refreshGatewayAccountsForActivityIfNeeded()
+        }
+        settingsViewModel?.update(snapshot: projectedSnapshotForSettings(), settings: settings)
         taskBoardViewModel?.update(snapshot: latest, settings: settings)
         rebuildMenu()
         scheduleGatewayUsageAutoRefreshIfNeeded()
@@ -1074,27 +1114,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let allowsReorder = rosterPolicy.isEnabled
                 && activeRoster.count > 1
                 && (!embeddedRouting || !gateway.accountOperationInFlight)
+            let now = Date()
+            let gatewayActive = embeddedRouting
+                ? gatewayActiveTracker.resolve(
+                    roster: activeRoster,
+                    gatewaySnapshot: gateway.snapshot,
+                    pinnedAlias: latest.stickyAlias,
+                    now: now
+                )
+                : GatewayActiveAccountSelection(alias: nil, source: nil)
             let rosterItems: [MenuRosterItem] = activeRoster.enumerated().map { index, acc in
                 let isRowPinned = acc.alias == latest.stickyAlias
-                let planLabel = MenuAccountPresentation.deduplicatedPlanBadge(
-                    planType: acc.planType,
-                    alias: acc.alias
+                let isRowActive = embeddedRouting
+                    ? (acc.alias == gatewayActive.alias)
+                    : (acc.alias == selectionPresentation.displayedAlias)
+                let (displayAlias, planLabel) = MenuAccountPresentation.displayAliasAndPlanBadge(
+                    alias: acc.alias,
+                    planType: acc.planType
                 )
+                let rowSelectionLabel: String
+                if embeddedRouting {
+                    rowSelectionLabel = isRowActive ? gatewayActive.menuSelectionLabel : "Unpinned"
+                } else {
+                    rowSelectionLabel = acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"
+                }
                 let row = MenuAccountRow(
                     rank: index + 1,
-                    alias: acc.alias,
-                    isActive: embeddedRouting ? isRowPinned : (acc.alias == selectionPresentation.displayedAlias),
+                    alias: displayAlias,
+                    isActive: isRowActive,
                     isSticky: isRowPinned,
                     isEnabled: rosterPolicy.isEnabled,
                     needsLogin: acc.needsLogin,
                     isDraining: activeAliases.contains(acc.alias) && latest.drainingAliases.contains(acc.alias),
-                    cooldownUntil: acc.cooldownUntil(now: Date()),
+                    cooldownUntil: acc.cooldownUntil(now: now),
                     windows: acc.usage,
                     costEstimate: acc.usageStats.flatMap {
                         UsageAnalytics.costAvailability($0) == .complete ? UsageAnalytics.estimatedCost($0) : nil
                     },
                     usageLimitSettings: acc.usageLimitSettings,
-                    selectionLabel: embeddedRouting ? "Pinned" : (acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"),
+                    selectionLabel: rowSelectionLabel,
                     allowsSingleClick: !embeddedRouting,
                     disabledReason: rosterPolicy.disabledReason,
                     showDragHandle: allowsReorder,
@@ -1817,6 +1875,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         await self.reconcileAuthoritativeStateAfterRecoveryFailure()
                         self.rebuildMenu()
                     } else {
+                        if next.expectedEngine == .gateway || self.latest.routingEngine == .gateway {
+                            self.gatewayActiveTracker.clearObservedActivity()
+                        }
                         await self.refreshSnapshot()
                         if next.expectedEngine == .gateway || self.latest.routingEngine == .gateway {
                             self.gateway.refreshGatewayAccounts()
@@ -2290,6 +2351,7 @@ extension AppDelegate: NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        refreshGatewayAccountsForActivityIfNeeded()
         Task { @MainActor in await refreshSnapshot() }
     }
 

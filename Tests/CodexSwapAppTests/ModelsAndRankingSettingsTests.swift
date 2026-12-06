@@ -211,28 +211,177 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertNil(coalescer.nextRequest(generation: gen2))
     }
 
-    func testPlanBadgeWordBoundaryDeduplicationPreservesSubstringsAndSuppressesStandaloneTokens() {
-        XCTAssertEqual(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "pro", alias: "professor"),
-            "Pro"
+    func testDisplayAliasAndPlanBadgeRendersUniformTeamPlusAndK12BadgesAndStripsAutoPlanSuffix() {
+        let plus = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "alice", planType: "plus")
+        XCTAssertEqual(plus.displayAlias, "alice")
+        XCTAssertEqual(plus.planBadge, "Plus")
+
+        let k12 = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "campus-id", planType: "k12")
+        XCTAssertEqual(k12.displayAlias, "campus-id")
+        XCTAssertEqual(k12.planBadge, "K12")
+
+        // Auto-generated " - team" disambiguation suffix moves cleanly into the uniform Team badge.
+        let teamAuto = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "campus-id - team", planType: "team")
+        XCTAssertEqual(teamAuto.displayAlias, "campus-id")
+        XCTAssertEqual(teamAuto.planBadge, "Team")
+
+        // Auto-generated " - team - ab12" retains the short ID disambiguator while showing the Team badge.
+        let teamShortID = MenuAccountPresentation.displayAliasAndPlanBadge(
+            alias: "campus-id - team - ab12",
+            planType: "team"
         )
-        XCTAssertEqual(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "free", alias: "freeman"),
-            "Free"
+        XCTAssertEqual(teamShortID.displayAlias, "campus-id - ab12")
+        XCTAssertEqual(teamShortID.planBadge, "Team")
+
+        // Custom aliases keep their name intact AND still show the uniform plan badge.
+        let customTeam = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "work-team", planType: "team")
+        XCTAssertEqual(customTeam.displayAlias, "work-team")
+        XCTAssertEqual(customTeam.planBadge, "Team")
+
+        let professor = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "professor", planType: "pro")
+        XCTAssertEqual(professor.displayAlias, "professor")
+        XCTAssertEqual(professor.planBadge, "Pro")
+
+        let emptyBase = MenuAccountPresentation.displayAliasAndPlanBadge(alias: " - team", planType: "team")
+        XCTAssertEqual(emptyBase.displayAlias, " - team")
+        XCTAssertEqual(emptyBase.planBadge, "Team")
+
+        let noPlan = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "alpha", planType: nil)
+        XCTAssertEqual(noPlan.displayAlias, "alpha")
+        XCTAssertNil(noPlan.planBadge)
+    }
+
+    func testGatewayActiveAccountTrackerHighlightsLiveRoutedPinnedAndNextEligibleAccount() throws {
+        func makeAccount(
+            alias: String,
+            email: String,
+            accountID: String,
+            planType: String,
+            priority: Int,
+            needsLogin: Bool = false,
+            usedPercent: Int = 10
+        ) -> Account {
+            var acc = Account(
+                alias: alias,
+                email: email,
+                accountID: accountID,
+                planType: planType,
+                accessToken: "tok-\(alias)",
+                needsLogin: needsLogin,
+                usage: [UsageWindow(label: "5h", usedPercent: usedPercent, windowSeconds: 18_000, resetAt: nil)],
+                routingEnabled: true
+            )
+            acc.priority = priority
+            return acc
+        }
+
+        func makeGW(
+            id: String,
+            email: String,
+            accountID: String,
+            planType: String,
+            priority: Int,
+            success: Int = 0,
+            recentRequests: [GatewayRequestBucket] = [],
+            disabled: Bool = false
+        ) -> GatewayAccount {
+            GatewayAccount(
+                id: id,
+                provider: "codex",
+                email: email,
+                disabled: disabled,
+                success: success,
+                failed: 0,
+                recentRequests: recentRequests,
+                priority: priority,
+                accountID: accountID,
+                planType: planType
+            )
+        }
+
+        let first = makeAccount(alias: "alpha", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3)
+        let second = makeAccount(alias: "beta", email: "beta@example.com", accountID: "acct-b", planType: "k12", priority: 2)
+        let team = makeAccount(alias: "beta - team", email: "beta@example.com", accountID: "acct-t", planType: "team", priority: 1)
+        let roster = [first, second, team]
+
+        var tracker = GatewayActiveAccountTracker()
+        let baselineSnap = GatewaySnapshot(
+            status: .reachable,
+            version: "8.1.14",
+            accounts: [
+                makeGW(id: "gw-a", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3, success: 0),
+                makeGW(id: "gw-b", email: "beta@example.com", accountID: "acct-b", planType: "k12", priority: 2, success: 0),
+                makeGW(id: "gw-t", email: "beta@example.com", accountID: "acct-t", planType: "team", priority: 1, success: 0),
+            ]
         )
-        XCTAssertNil(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "work-team")
+        tracker.observeGatewaySnapshot(baselineSnap)
+
+        // 1. Idle (0 requests, unpinned) -> highlights top healthy account in rotation.
+        let idle = tracker.resolve(roster: roster, gatewaySnapshot: baselineSnap, pinnedAlias: nil)
+        XCTAssertEqual(idle, GatewayActiveAccountSelection(alias: "alpha", source: .nextInRotation))
+
+        // 2. When #1 is 100% exhausted while idle -> highlights next healthy eligible account (#2).
+        let exhaustedFirst = makeAccount(alias: "alpha", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3, usedPercent: 100)
+        let exhaustedIdle = tracker.resolve(roster: [exhaustedFirst, second, team], gatewaySnapshot: baselineSnap, pinnedAlias: nil)
+        XCTAssertEqual(exhaustedIdle, GatewayActiveAccountSelection(alias: "beta", source: .nextInRotation))
+
+        // 3. Live request delta on Team account -> highlights exact Team account as currently in use!
+        let liveTeamSnap = GatewaySnapshot(
+            status: .reachable,
+            version: "8.1.14",
+            accounts: [
+                makeGW(id: "gw-a", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3, success: 0),
+                makeGW(id: "gw-b", email: "beta@example.com", accountID: "acct-b", planType: "k12", priority: 2, success: 0),
+                makeGW(id: "gw-t", email: "beta@example.com", accountID: "acct-t", planType: "team", priority: 1, success: 2),
+            ]
         )
-        XCTAssertNil(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "work_team")
+        tracker.observeGatewaySnapshot(liveTeamSnap)
+        let activeTeam = tracker.resolve(roster: roster, gatewaySnapshot: liveTeamSnap, pinnedAlias: nil)
+        XCTAssertEqual(activeTeam, GatewayActiveAccountSelection(alias: "beta - team", source: .lastRouted))
+        XCTAssertEqual(activeTeam.menuSelectionLabel, "Currently in use")
+
+        // 4. Pinning another account immediately shifts highlight to the pinned account until a newer request runs.
+        tracker.notePinnedAlias("beta")
+        let pinned = tracker.resolve(roster: roster, gatewaySnapshot: liveTeamSnap, pinnedAlias: "beta")
+        XCTAssertEqual(pinned, GatewayActiveAccountSelection(alias: "beta", source: .pinned))
+
+        func makeBucket(_ time: String, success: Int, failed: Int = 0) throws -> GatewayRequestBucket {
+            let json = #"{"time":"\#(time)","success":\#(success),"failed":\#(failed)}"#
+            return try JSONDecoder().decode(GatewayRequestBucket.self, from: Data(json.utf8))
+        }
+
+        // 5. Cold launch without a delta uses the most recent active recentRequests bucket.
+        var coldTracker = GatewayActiveAccountTracker()
+        let coldSnap = GatewaySnapshot(
+            status: .reachable,
+            version: "8.1.14",
+            accounts: [
+                makeGW(
+                    id: "gw-a", email: "alpha@example.com", accountID: "acct-a", planType: "plus", priority: 3, success: 5,
+                    recentRequests: [
+                        try makeBucket("19:00-19:10", success: 5),
+                        try makeBucket("19:10-19:20", success: 0),
+                    ]
+                ),
+                makeGW(
+                    id: "gw-b", email: "beta@example.com", accountID: "acct-b", planType: "k12", priority: 2, success: 1,
+                    recentRequests: [
+                        try makeBucket("19:00-19:10", success: 0),
+                        try makeBucket("19:10-19:20", success: 1),
+                    ]
+                ),
+            ]
         )
-        XCTAssertNil(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "plus", alias: "alice (Plus)")
-        )
-        XCTAssertEqual(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "teammate"),
-            "Team"
-        )
+        coldTracker.observeGatewaySnapshot(coldSnap)
+        let coldResolved = coldTracker.resolve(roster: roster, gatewaySnapshot: coldSnap, pinnedAlias: nil)
+        XCTAssertEqual(coldResolved, GatewayActiveAccountSelection(alias: "beta", source: .lastRouted))
+
+        // 6. Gateway disconnect resets baseline cleanly without crashing and falls back safely.
+        let offlineSnap = GatewaySnapshot(status: .unreachable, accounts: [])
+        tracker.observeGatewaySnapshot(offlineSnap)
+        XCTAssertNil(tracker.lastDeltaGatewayID)
+        let offlineResolved = tracker.resolve(roster: roster, gatewaySnapshot: offlineSnap, pinnedAlias: nil)
+        XCTAssertEqual(offlineResolved, GatewayActiveAccountSelection(alias: "alpha", source: .nextInRotation))
     }
 
     @MainActor
