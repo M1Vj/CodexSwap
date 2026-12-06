@@ -110,6 +110,14 @@ public actor QuotaResetCoordinator {
     public func cachedCreditSnapshots() -> [String: ResetCreditSnapshot] { snapshots }
     public func cachedStatuses() -> [String: QuotaResetCoordinatorStatus] { statuses }
 
+    /// Synchronously clears cached credits for one alias and advances the refresh generation
+    /// so an in-flight pre-mutation `refreshCredits` cannot write stale credits back.
+    public func invalidateCachedCredits(alias: String) {
+        latestRefreshGeneration &+= 1
+        snapshots.removeValue(forKey: alias)
+        statuses.removeValue(forKey: alias)
+    }
+
     public func closeAdmission() {
         admissionClosed = true
         for operation in inFlight.values {

@@ -552,11 +552,11 @@ public actor GatewayCodexAccounts {
             }
 
             if JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken {
-                if let refreshedAccount = await attemptGatewayRefreshAndUsageFetch(
+                if let refreshedAccount = (await attemptGatewayRefreshAndUsageFetch(
                     entry: entry,
                     initialToken: initialToken,
                     using: usage
-                ) {
+                )).account {
                     if Task.isCancelled { break }
                     accounts.append(refreshedAccount)
                 }
@@ -584,11 +584,11 @@ public actor GatewayCodexAccounts {
                 }
                 accounts.append(account)
             } catch UsageClient.UsageError.unauthorized {
-                if let refreshedAccount = await attemptGatewayRefreshAndUsageFetch(
+                if let refreshedAccount = (await attemptGatewayRefreshAndUsageFetch(
                     entry: entry,
                     initialToken: initialToken,
                     using: usage
-                ) {
+                )).account {
                     if Task.isCancelled { break }
                     accounts.append(refreshedAccount)
                 }
@@ -611,22 +611,235 @@ public actor GatewayCodexAccounts {
         return accounts
     }
 
-    private func attemptGatewayRefreshAndUsageFetch(
-        entry: Entry,
-        initialToken: String,
-        using usage: any UsageFetching
-    ) async -> Account? {
+    /// Targeted live usage fetch for the local Quota Hub bridge. Unlike `refreshUsage`,
+    /// non-401 upstream errors return `.failed` instead of falling back to cached windows.
+    func fetchLiveUsage(telemetryID: UUID, using usage: any UsageFetching) async -> QuotaHubUsageFetchResult {
+        guard let entry = await entries().first(where: { $0.account.telemetryID == telemetryID }) else {
+            return .notFound
+        }
         let id = entry.account.telemetryID
+        guard let initialDisk = readCurrentCredential(name: entry.name, expectedID: id) else {
+            pruneCaches(for: id)
+            return .notFound
+        }
+        let initialToken = initialDisk.accessToken
+        let isStaleOrUnauthorized = JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken
+
+        if !inFlightRefreshIDs.contains(id) && isStaleOrUnauthorized && refreshAttemptedTokens[id] == initialToken {
+            windows[id] = []
+            return .unauthorized
+        }
+
+        if isStaleOrUnauthorized {
+            let outcome = await attemptGatewayRefreshAndUsageFetch(
+                entry: entry,
+                initialToken: initialToken,
+                using: usage
+            )
+            return Self.mapLiveFetchOutcome(outcome)
+        }
+
+        do {
+            let fetched = try await usage.fetch(accessToken: initialToken, accountID: initialDisk.accountID)
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return .notFound
+            }
+            clearUnauthorized(for: id, matching: initialToken)
+            clearRefreshAttempted(for: id, matching: initialToken)
+            guard !fetched.isEmpty else { return .failed }
+            if current.accessToken == initialToken {
+                windows[id] = fetched
+                return .ok(Self.account(from: current, alias: entry.account.alias, windows: fetched, needsLogin: false))
+            }
+            // Token rotated while usage.fetch was in flight: never attach `needsLogin: false`
+            // to an unvalidated rotated token or cache under it.
+            if JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken {
+                let outcome = await attemptGatewayRefreshAndUsageFetch(
+                    entry: entry,
+                    initialToken: current.accessToken,
+                    using: usage
+                )
+                return Self.mapLiveFetchOutcome(outcome)
+            }
+            // Return keyed to `initialDisk` so QuotaHubBridge caches under `initialToken` and
+            // validates the newly rotated `current` token cleanly on the next poll.
+            return .ok(Self.account(from: initialDisk, alias: entry.account.alias, windows: fetched, needsLogin: false))
+        } catch UsageClient.UsageError.unauthorized {
+            let outcome = await attemptGatewayRefreshAndUsageFetch(
+                entry: entry,
+                initialToken: initialToken,
+                using: usage
+            )
+            return Self.mapLiveFetchOutcome(outcome)
+        } catch {
+            return .failed
+        }
+    }
+
+    private func isHealthyCredentialToken(_ token: String, for id: UUID) -> Bool {
+        !token.isEmpty && !JWT.isStale(token) && unauthorizedTokens[id] != token
+    }
+
+    /// Reads the live on-disk credential and refreshes it through gateway management when
+    /// stale or explicitly requested (e.g. after a 401 on WHAM credits/consume).
+    /// When `failedAccessToken` is provided on a forced retry, an already-rotated healthy token
+    /// on disk is returned immediately without forcing a redundant refresh or poisoning it.
+    func prepareCredentialForQuotaHub(
+        telemetryID: UUID,
+        forceRefresh: Bool,
+        failedAccessToken: String? = nil
+    ) async -> QuotaHubCredentialResult {
+        guard let entry = await entries().first(where: { $0.account.telemetryID == telemetryID }) else {
+            return .notFound
+        }
+        let id = entry.account.telemetryID
+        guard let initialDisk = readCurrentCredential(name: entry.name, expectedID: id) else {
+            pruneCaches(for: id)
+            return .notFound
+        }
+        let initialToken = initialDisk.accessToken
+        if forceRefresh,
+           let failedAccessToken,
+           !failedAccessToken.isEmpty,
+           initialToken != failedAccessToken,
+           isHealthyCredentialToken(initialToken, for: id) {
+            clearUnauthorized(for: id, matching: failedAccessToken)
+            clearRefreshAttempted(for: id, matching: failedAccessToken)
+            return .ready(Self.account(from: initialDisk, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+        }
+        let needsRefresh = forceRefresh || JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken
+        if !needsRefresh {
+            return .ready(Self.account(from: initialDisk, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+        }
+        if !forceRefresh && !inFlightRefreshIDs.contains(id) && refreshAttemptedTokens[id] == initialToken {
+            return .unauthorized
+        }
+
         do {
             try await beginRefresh(for: id)
         } catch {
-            return nil
+            return .failed
         }
         defer { endRefresh(for: id) }
 
         guard let beforeRefresh = readCurrentCredential(name: entry.name, expectedID: id) else {
             pruneCaches(for: id)
-            return nil
+            return .notFound
+        }
+        let expectedFailedToken = forceRefresh ? (failedAccessToken ?? initialToken) : initialToken
+        if beforeRefresh.accessToken != expectedFailedToken,
+           isHealthyCredentialToken(beforeRefresh.accessToken, for: id) {
+            clearUnauthorized(for: id, matching: expectedFailedToken)
+            clearRefreshAttempted(for: id, matching: expectedFailedToken)
+            return .ready(Self.account(from: beforeRefresh, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+        }
+        let tokenToRefresh = beforeRefresh.accessToken
+        if !forceRefresh && refreshAttemptedTokens[id] == tokenToRefresh
+            && (JWT.isStale(tokenToRefresh) || unauthorizedTokens[id] == tokenToRefresh) {
+            return .unauthorized
+        }
+
+        let snapshot: GatewaySnapshot
+        let management: GatewayAccountManagement
+        do {
+            (snapshot, management) = try await managementProvider()
+        } catch {
+            return .failed
+        }
+        guard snapshot.status == .reachable else { return .failed }
+
+        guard let credential = snapshot.accounts.first(where: {
+            $0.provider.lowercased() == "codex" && $0.credentialName == entry.name
+        }), credential.canManage else {
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return .notFound
+            }
+            if current.accessToken != tokenToRefresh,
+               isHealthyCredentialToken(current.accessToken, for: id) {
+                clearUnauthorized(for: id, matching: tokenToRefresh)
+                clearRefreshAttempted(for: id, matching: tokenToRefresh)
+                return .ready(Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+            }
+            return .unauthorized
+        }
+
+        guard let preCall = readCurrentCredential(name: entry.name, expectedID: id) else {
+            pruneCaches(for: id)
+            return .notFound
+        }
+        if preCall.accessToken != tokenToRefresh,
+           isHealthyCredentialToken(preCall.accessToken, for: id) {
+            clearUnauthorized(for: id, matching: tokenToRefresh)
+            clearRefreshAttempted(for: id, matching: tokenToRefresh)
+            return .ready(Self.account(from: preCall, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+        }
+
+        let refreshedTokenSource = preCall.accessToken
+        do {
+            try await management.refresh(credential)
+        } catch is CancellationError {
+            return .failed
+        } catch {
+            guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
+                pruneCaches(for: id)
+                return .notFound
+            }
+            if current.accessToken != refreshedTokenSource,
+               isHealthyCredentialToken(current.accessToken, for: id) {
+                clearUnauthorized(for: id, matching: refreshedTokenSource)
+                clearRefreshAttempted(for: id, matching: refreshedTokenSource)
+                return .ready(Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+            }
+            unauthorizedTokens[id] = refreshedTokenSource
+            refreshAttemptedTokens[id] = refreshedTokenSource
+            return .unauthorized
+        }
+
+        guard let refreshed = readCurrentCredential(name: entry.name, expectedID: id) else {
+            pruneCaches(for: id)
+            return .notFound
+        }
+        guard refreshed.accessToken != refreshedTokenSource,
+              isHealthyCredentialToken(refreshed.accessToken, for: id) else {
+            unauthorizedTokens[id] = refreshed.accessToken
+            refreshAttemptedTokens[id] = refreshed.accessToken
+            return .unauthorized
+        }
+        clearUnauthorized(for: id, matching: refreshedTokenSource)
+        clearRefreshAttempted(for: id, matching: refreshedTokenSource)
+        return .ready(Self.account(from: refreshed, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+    }
+
+    private static func mapLiveFetchOutcome(
+        _ outcome: (account: Account?, liveFetched: Bool, transientGatewayFailure: Bool)
+    ) -> QuotaHubUsageFetchResult {
+        if outcome.transientGatewayFailure { return .failed }
+        guard let account = outcome.account else {
+            return Task.isCancelled ? .failed : .notFound
+        }
+        if account.needsLogin { return .unauthorized }
+        guard outcome.liveFetched, !account.usage.isEmpty else { return .failed }
+        return .ok(account)
+    }
+
+    private func attemptGatewayRefreshAndUsageFetch(
+        entry: Entry,
+        initialToken: String,
+        using usage: any UsageFetching
+    ) async -> (account: Account?, liveFetched: Bool, transientGatewayFailure: Bool) {
+        let id = entry.account.telemetryID
+        do {
+            try await beginRefresh(for: id)
+        } catch {
+            return (nil, false, false)
+        }
+        defer { endRefresh(for: id) }
+
+        guard let beforeRefresh = readCurrentCredential(name: entry.name, expectedID: id) else {
+            pruneCaches(for: id)
+            return (nil, false, false)
         }
 
         // If another concurrent refresh or external rotation already replaced the token with a fresh one,
@@ -634,21 +847,22 @@ public actor GatewayCodexAccounts {
         if beforeRefresh.accessToken != initialToken && !JWT.isStale(beforeRefresh.accessToken) {
             if unauthorizedTokens[id] == beforeRefresh.accessToken && refreshAttemptedTokens[id] == beforeRefresh.accessToken {
                 windows[id] = []
-                return Self.account(from: beforeRefresh, alias: entry.account.alias, windows: [], needsLogin: true)
+                return (Self.account(from: beforeRefresh, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
             }
-            return await fetchUsageForRotatedCredential(
+            let r = await fetchUsageForRotatedCredential(
                 beforeRefresh,
                 alias: entry.account.alias,
                 previousToken: initialToken,
                 using: usage
             )
+            return (r.account, r.liveFetched, false)
         }
 
         let tokenToRefresh = beforeRefresh.accessToken
         if refreshAttemptedTokens[id] == tokenToRefresh
             && (JWT.isStale(tokenToRefresh) || unauthorizedTokens[id] == tokenToRefresh) {
             windows[id] = []
-            return Self.account(from: beforeRefresh, alias: entry.account.alias, windows: [], needsLogin: true)
+            return (Self.account(from: beforeRefresh, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
         }
 
         let snapshot: GatewaySnapshot
@@ -658,64 +872,66 @@ public actor GatewayCodexAccounts {
         } catch is CancellationError {
             guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false, true)
             }
-            return Self.account(
+            return (Self.account(
                 from: current,
                 alias: entry.account.alias,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
-            )
+            ), false, true)
         } catch {
             guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false, true)
             }
             if current.accessToken == tokenToRefresh {
                 unauthorizedTokens[id] = tokenToRefresh
                 windows[id] = []
-                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, true)
             }
             if !JWT.isStale(current.accessToken) {
-                return await fetchUsageForRotatedCredential(
+                let r = await fetchUsageForRotatedCredential(
                     current,
                     alias: entry.account.alias,
                     previousToken: tokenToRefresh,
                     using: usage
                 )
+                return (r.account, r.liveFetched, false)
             }
-            return Self.account(
+            return (Self.account(
                 from: current,
                 alias: entry.account.alias,
                 windows: windows[id] ?? [],
                 needsLogin: true
-            )
+            ), false, true)
         }
 
         guard snapshot.status == .reachable else {
             guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false, true)
             }
             if current.accessToken == tokenToRefresh {
                 unauthorizedTokens[id] = tokenToRefresh
                 windows[id] = []
-                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, true)
             }
             if !JWT.isStale(current.accessToken) {
-                return await fetchUsageForRotatedCredential(
+                let r = await fetchUsageForRotatedCredential(
                     current,
                     alias: entry.account.alias,
                     previousToken: tokenToRefresh,
                     using: usage
                 )
+                return (r.account, r.liveFetched, false)
             }
-            return Self.account(
+            return (Self.account(
                 from: current,
                 alias: entry.account.alias,
                 windows: windows[id] ?? [],
                 needsLogin: true
-            )
+            ), false, true)
         }
 
         let matchingCredential = snapshot.accounts.first {
@@ -728,62 +944,65 @@ public actor GatewayCodexAccounts {
             // so the next poll retries once indexed.
             guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false, false)
             }
             if current.accessToken == tokenToRefresh {
                 unauthorizedTokens[id] = tokenToRefresh
                 windows[id] = []
-                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
             }
             if !JWT.isStale(current.accessToken) {
-                return await fetchUsageForRotatedCredential(
+                let r = await fetchUsageForRotatedCredential(
                     current,
                     alias: entry.account.alias,
                     previousToken: tokenToRefresh,
                     using: usage
                 )
+                return (r.account, r.liveFetched, false)
             }
-            return Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true)
+            return (Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true), false, false)
         }
 
         guard credential.canManage else {
             guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false, false)
             }
             if current.accessToken == tokenToRefresh {
                 unauthorizedTokens[id] = tokenToRefresh
                 refreshAttemptedTokens[id] = tokenToRefresh
                 windows[id] = []
-                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
             }
             if !JWT.isStale(current.accessToken) {
-                return await fetchUsageForRotatedCredential(
+                let r = await fetchUsageForRotatedCredential(
                     current,
                     alias: entry.account.alias,
                     previousToken: tokenToRefresh,
                     using: usage
                 )
+                return (r.account, r.liveFetched, false)
             }
-            return Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true)
+            return (Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true), false, false)
         }
 
         // Re-verify immediately before invoking management.refresh(credential).
         guard let preCall = readCurrentCredential(name: entry.name, expectedID: id) else {
             pruneCaches(for: id)
-            return nil
+            return (nil, false, false)
         }
         if preCall.accessToken != tokenToRefresh && !JWT.isStale(preCall.accessToken) {
             if unauthorizedTokens[id] == preCall.accessToken && refreshAttemptedTokens[id] == preCall.accessToken {
                 windows[id] = []
-                return Self.account(from: preCall, alias: entry.account.alias, windows: [], needsLogin: true)
+                return (Self.account(from: preCall, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
             }
-            return await fetchUsageForRotatedCredential(
+            let r = await fetchUsageForRotatedCredential(
                 preCall,
                 alias: entry.account.alias,
                 previousToken: tokenToRefresh,
                 using: usage
             )
+            return (r.account, r.liveFetched, false)
         }
 
         let refreshedTokenSource = preCall.accessToken
@@ -792,42 +1011,43 @@ public actor GatewayCodexAccounts {
         } catch is CancellationError {
             guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false, true)
             }
             clearRefreshAttempted(for: id, matching: refreshedTokenSource)
-            return Self.account(
+            return (Self.account(
                 from: current,
                 alias: entry.account.alias,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
-            )
+            ), false, true)
         } catch {
             guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false, false)
             }
             if current.accessToken == refreshedTokenSource {
                 unauthorizedTokens[id] = refreshedTokenSource
                 refreshAttemptedTokens[id] = refreshedTokenSource
                 windows[id] = []
-                return Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true)
+                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
             }
             clearUnauthorized(for: id, matching: refreshedTokenSource)
             clearRefreshAttempted(for: id, matching: refreshedTokenSource)
             if !JWT.isStale(current.accessToken) {
-                return await fetchUsageForRotatedCredential(
+                let r = await fetchUsageForRotatedCredential(
                     current,
                     alias: entry.account.alias,
                     previousToken: refreshedTokenSource,
                     using: usage
                 )
+                return (r.account, r.liveFetched, false)
             }
-            return Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true)
+            return (Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true), false, false)
         }
 
         guard let refreshed = readCurrentCredential(name: entry.name, expectedID: id) else {
             pruneCaches(for: id)
-            return nil
+            return (nil, false, false)
         }
 
         guard refreshed.accessToken != refreshedTokenSource,
@@ -836,15 +1056,16 @@ public actor GatewayCodexAccounts {
             unauthorizedTokens[id] = finalToken
             refreshAttemptedTokens[id] = finalToken
             windows[id] = []
-            return Self.account(from: refreshed, alias: entry.account.alias, windows: [], needsLogin: true)
+            return (Self.account(from: refreshed, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
         }
 
-        return await fetchUsageForRotatedCredential(
+        let r = await fetchUsageForRotatedCredential(
             refreshed,
             alias: entry.account.alias,
             previousToken: refreshedTokenSource,
             using: usage
         )
+        return (r.account, r.liveFetched, false)
     }
 
     private func fetchUsageForRotatedCredential(
@@ -852,7 +1073,7 @@ public actor GatewayCodexAccounts {
         alias: String,
         previousToken: String,
         using usage: any UsageFetching
-    ) async -> Account? {
+    ) async -> (account: Account?, liveFetched: Bool) {
         let id = refreshed.telemetryID
         let rotatedToken = refreshed.accessToken
         clearUnauthorized(for: id, matching: previousToken)
@@ -864,61 +1085,61 @@ public actor GatewayCodexAccounts {
             )
             guard let current = readCurrentCredential(name: refreshed.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false)
             }
             clearUnauthorized(for: id, matching: rotatedToken)
             clearRefreshAttempted(for: id, matching: rotatedToken)
             if current.accessToken == rotatedToken {
                 windows[id] = fetched
-                return Self.account(from: current, alias: alias, windows: fetched, needsLogin: false)
+                return (Self.account(from: current, alias: alias, windows: fetched, needsLogin: false), !fetched.isEmpty)
             }
-            return Self.account(
+            return (Self.account(
                 from: current,
                 alias: alias,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
-            )
+            ), false)
         } catch UsageClient.UsageError.unauthorized {
             guard let current = readCurrentCredential(name: refreshed.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false)
             }
             if current.accessToken == rotatedToken {
                 unauthorizedTokens[id] = rotatedToken
                 refreshAttemptedTokens[id] = rotatedToken
                 windows[id] = []
-                return Self.account(from: current, alias: alias, windows: [], needsLogin: true)
+                return (Self.account(from: current, alias: alias, windows: [], needsLogin: true), false)
             }
-            return Self.account(
+            return (Self.account(
                 from: current,
                 alias: alias,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
-            )
+            ), false)
         } catch is CancellationError {
             guard let current = readCurrentCredential(name: refreshed.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false)
             }
             clearRefreshAttempted(for: id, matching: rotatedToken)
-            return Self.account(
+            return (Self.account(
                 from: current,
                 alias: alias,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
-            )
+            ), false)
         } catch {
             guard let current = readCurrentCredential(name: refreshed.name, expectedID: id) else {
                 pruneCaches(for: id)
-                return nil
+                return (nil, false)
             }
             clearRefreshAttempted(for: id, matching: rotatedToken)
-            return Self.account(
+            return (Self.account(
                 from: current,
                 alias: alias,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
-            )
+            ), false)
         }
     }
 
@@ -1044,6 +1265,25 @@ public actor GatewayCodexAccounts {
                 }
             }
         }
+    }
+
+    func resetCooldown(telemetryID: UUID) async throws -> Bool {
+        try await beginMutation()
+        defer { endMutation() }
+
+        guard let entry = await entries().first(where: { $0.account.telemetryID == telemetryID }) else {
+            return false
+        }
+        let (snapshot, management) = try await managementProvider()
+        try Task.checkCancellation()
+        guard let credential = snapshot.accounts.first(where: {
+            $0.provider.lowercased() == "codex" && $0.credentialName == entry.name
+        }),
+              readCurrentCredential(name: entry.name, expectedID: telemetryID) != nil else {
+            throw GatewayError.accountNotFound
+        }
+        try await management.resetCooldown(for: credential)
+        return true
     }
 
     private func beginMutation() async throws {

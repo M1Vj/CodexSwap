@@ -134,4 +134,162 @@ final class ClientConnectionPresentationTests: XCTestCase {
         XCTAssertTrue(ClientConnectionPresentation.environmentHint.contains("CODEXSWAP_API_KEY"))
         XCTAssertFalse(ClientConnectionPresentation.environmentHint.contains(fixtureKey))
     }
+
+    func testGivenProxyURLWhenFormattingQuotaHubURLThenLoopbackAndIPv6HostsFormatCleanly() throws {
+        let proxy = try XCTUnwrap(URL(string: "http://127.0.0.1:59000"))
+        XCTAssertEqual(ClientConnectionPresentation.quotaHubURL(proxyURL: proxy), "http://127.0.0.1:59000")
+        let ipv6Proxy = try XCTUnwrap(URL(string: "http://[::1]:58432"))
+        XCTAssertEqual(ClientConnectionPresentation.quotaHubURL(proxyURL: ipv6Proxy), "http://[::1]:58432")
+        XCTAssertEqual(ClientConnectionPresentation.codexFrontDoor(proxyURL: ipv6Proxy), "http://[::1]:58432/backend-api/codex")
+        XCTAssertEqual(ClientConnectionPresentation.quotaHubURL(proxyURL: nil), "http://127.0.0.1:58432")
+        XCTAssertEqual(ClientConnectionPresentation.quotaHubURL(proxyURL: URL(string: "http://127.0.0.1")), "http://127.0.0.1:58432")
+        XCTAssertFalse(ClientConnectionPresentation.quotaHubSetupHint.contains(fixtureKey))
+        XCTAssertTrue(ClientConnectionPresentation.quotaHubSetupHint.contains("CLIProxyAPI"))
+    }
+
+    func testGivenKeyErrorsAndAccessibilityValuesWhenFormattedThenQuotaHubWordingAndHiddenValueMatch() {
+        XCTAssertEqual(ClientConnectionPresentation.accessibilityKeyValue(nil, isRevealed: true), "Hidden")
+        XCTAssertEqual(ClientConnectionPresentation.accessibilityKeyValue("", isRevealed: true), "Hidden")
+        XCTAssertEqual(ClientConnectionPresentation.accessibilityKeyValue(fixtureKey, isRevealed: false), "Hidden")
+        XCTAssertEqual(ClientConnectionPresentation.accessibilityKeyValue(fixtureKey, isRevealed: true), fixtureKey)
+
+        XCTAssertEqual(
+            ClientConnectionPresentation.keyErrorMessage(GatewayError.keychainUnavailable, isQuotaHub: true),
+            "The Quota Hub key could not be accessed in Keychain."
+        )
+        XCTAssertNotEqual(
+            ClientConnectionPresentation.keyErrorMessage(GatewayError.keychainUnavailable, isQuotaHub: true),
+            ClientConnectionPresentation.keyErrorMessage(GatewayError.keychainUnavailable, isQuotaHub: false)
+        )
+    }
+
+    @MainActor
+    func testGivenQuotaHubKeyActionWhenRequestedThenGatewayViewModelReturnsActionResult() async throws {
+        let expected = fixtureKey
+        let model = GatewayViewModel(
+            runtime: GatewayRuntime(),
+            actions: GatewayViewModelActions(quotaHubKey: { expected })
+        )
+        let resolved = try await model.quotaHubKey()
+        XCTAssertEqual(resolved, expected)
+    }
+
+    @MainActor
+    func testGivenSecretKeyRowControllersWhenMaskingOnResignActiveOrHideThenInFlightCopySurvivesAndSiblingsStayIsolated() async throws {
+        let key = fixtureKey
+        let announcements = LockedArray<String>()
+        let clientController = SecretKeyRowController(
+            accessibilityName: "Client API key",
+            isQuotaHub: false,
+            revealDuration: .milliseconds(40),
+            announce: { announcements.append($0) }
+        )
+        let hubController = SecretKeyRowController(
+            accessibilityName: "Quota Hub key",
+            isQuotaHub: true,
+            revealDuration: .milliseconds(40),
+            announce: { announcements.append($0) }
+        )
+
+        // Reveal both keys independently, then Hide only client key: hub stays revealed.
+        clientController.toggleReveal { key }
+        hubController.toggleReveal { key }
+        while !clientController.isRevealed || !hubController.isRevealed {
+            await Task.yield()
+        }
+        clientController.mask()
+        XCTAssertFalse(clientController.isRevealed)
+        XCTAssertTrue(hubController.isRevealed)
+
+        // Auto-remask hides hub key and posts announcement.
+        while hubController.isRevealed {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(announcements.values().contains("Quota Hub key hidden"))
+
+        // Copy client key first so its `.copied` status is active.
+        clientController.copy(
+            fetch: { key },
+            writePasteboard: { _ in true }
+        )
+        while clientController.status != .copied {
+            await Task.yield()
+        }
+
+        // Start hub key copy that suspends (simulating macOS Keychain modal triggering didResignActive -> mask()).
+        let copyEntered = TestGate()
+        let copyRelease = TestGate()
+        var copiedValues: [String] = []
+        hubController.copy(
+            fetch: {
+                await copyEntered.open()
+                await copyRelease.wait()
+                return key
+            },
+            writePasteboard: { value in
+                copiedValues.append(value)
+                return true
+            },
+            onCopied: { clientController.clearCopiedStatus() }
+        )
+        await copyEntered.wait()
+
+        // Resigning active masks revealed keys only and must NOT cancel in-flight copy!
+        clientController.mask()
+        hubController.mask()
+        await copyRelease.open()
+
+        while hubController.status != .copied {
+            await Task.yield()
+        }
+        XCTAssertEqual(copiedValues, [key])
+        XCTAssertNil(clientController.status, "Copying sibling key must clear the previous Copied banner")
+        XCTAssertTrue(announcements.values().contains("Quota Hub key copied"))
+
+        // cancelAll() (onDisappear) MUST cancel an in-flight copy before clipboard write.
+        let disappearEntered = TestGate()
+        let disappearRelease = TestGate()
+        let disappearFinished = TestGate()
+        var cancelledWrite = false
+        hubController.copy(
+            fetch: {
+                await disappearEntered.open()
+                await disappearRelease.wait()
+                await disappearFinished.open()
+                return key
+            },
+            writePasteboard: { _ in
+                cancelledWrite = true
+                return true
+            }
+        )
+        await disappearEntered.wait()
+        hubController.cancelAll()
+        await disappearRelease.open()
+        await disappearFinished.wait()
+        await Task.yield()
+        XCTAssertFalse(cancelledWrite)
+    }
+}
+
+private final class LockedArray<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [T] = []
+    func append(_ item: T) { lock.withLock { items.append(item) } }
+    func values() -> [T] { lock.withLock { items } }
+}
+
+private actor TestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
 }

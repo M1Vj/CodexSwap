@@ -19,6 +19,7 @@ struct GatewayViewModelActions: Sendable {
     var refreshCredential: @Sendable (GatewayAccount) async throws -> Void
     var removeAccount: @Sendable (GatewayAccount) async throws -> Void
     var accountManagement: @Sendable () async throws -> GatewayAccountManagement
+    var quotaHubKey: @Sendable () async throws -> String
     var openURL: @Sendable (URL) async -> Void
 
     init(
@@ -54,6 +55,9 @@ struct GatewayViewModelActions: Sendable {
         accountManagement: @escaping @Sendable () async throws -> GatewayAccountManagement = {
             throw GatewayError.unavailable
         },
+        quotaHubKey: @escaping @Sendable () async throws -> String = {
+            throw GatewayError.unavailable
+        },
         openURL: @escaping @Sendable (URL) async -> Void = { _ in }
     ) {
         self.configure = configure
@@ -70,6 +74,7 @@ struct GatewayViewModelActions: Sendable {
         self.refreshCredential = refreshCredential
         self.removeAccount = removeAccount
         self.accountManagement = accountManagement
+        self.quotaHubKey = quotaHubKey
         self.openURL = openURL
     }
 
@@ -93,6 +98,7 @@ struct GatewayViewModelActions: Sendable {
             refreshCredential: { try await supervisor.accountManagement().refresh($0) },
             removeAccount: { try await supervisor.accountManagement().remove($0) },
             accountManagement: { try await supervisor.accountManagement() },
+            quotaHubKey: { try GatewayKeychain().ensureQuotaHubKey() },
             openURL: { url in
                 _ = await MainActor.run { NSWorkspace.shared.open(url) }
             }

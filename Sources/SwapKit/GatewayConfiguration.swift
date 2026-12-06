@@ -873,6 +873,20 @@ protocol EmbeddedGatewayKeyStore: Sendable {
     func saveEmbeddedClient(_ key: String) throws -> String
 }
 
+/// Dedicated Keychain seam for the local T3 Code Quota Hub compatibility bridge.
+/// Kept separate from both the embedded gateway management key and inference client key.
+public protocol QuotaHubKeyStore: Sendable {
+    func readQuotaHubKey() throws -> String?
+    func saveQuotaHubKey(_ key: String) throws -> String
+}
+
+public extension QuotaHubKeyStore {
+    func ensureQuotaHubKey() throws -> String {
+        if let existing = try readQuotaHubKey() { return existing }
+        return try saveQuotaHubKey(GatewaySecret.generate())
+    }
+}
+
 enum GatewaySecret {
     static func generate() throws -> String {
         var bytes = [UInt8](repeating: 0, count: 32)
@@ -903,8 +917,9 @@ enum GatewaySecret {
     }
 }
 
-public struct GatewayKeychain: Sendable, EmbeddedGatewayKeyStore {
+public struct GatewayKeychain: Sendable, EmbeddedGatewayKeyStore, QuotaHubKeyStore {
     private static let embeddedClientAccount = "embedded-gateway-client"
+    private static let quotaHubClientAccount = "quota-hub-client"
 
     public init() {}
 
@@ -925,18 +940,34 @@ public struct GatewayKeychain: Sendable, EmbeddedGatewayKeyStore {
     }
 
     func readEmbeddedClient() throws -> String? {
-        guard let key = try read(account: Self.embeddedClientAccount) else { return nil }
+        try readHexKey(account: Self.embeddedClientAccount)
+    }
+
+    func saveEmbeddedClient(_ key: String) throws -> String {
+        try saveHexKey(key, account: Self.embeddedClientAccount)
+    }
+
+    public func readQuotaHubKey() throws -> String? {
+        try readHexKey(account: Self.quotaHubClientAccount)
+    }
+
+    public func saveQuotaHubKey(_ key: String) throws -> String {
+        try saveHexKey(key, account: Self.quotaHubClientAccount)
+    }
+
+    private func readHexKey(account: String) throws -> String? {
+        guard let key = try read(account: account) else { return nil }
         guard GatewaySecret.decodeHex(key) != nil else { throw GatewayError.keychainUnavailable }
         return key
     }
 
-    func saveEmbeddedClient(_ key: String) throws -> String {
+    private func saveHexKey(_ key: String, account: String) throws -> String {
         guard GatewaySecret.decodeHex(key) != nil else { throw GatewayError.keychainUnavailable }
-        var item = query(account: Self.embeddedClientAccount)
+        var item = query(account: account)
         item[kSecValueData as String] = Data(key.utf8)
         let status = SecItemAdd(item as CFDictionary, nil)
         if status == errSecSuccess { return key }
-        if status == errSecDuplicateItem, let existing = try readEmbeddedClient() { return existing }
+        if status == errSecDuplicateItem, let existing = try readHexKey(account: account) { return existing }
         throw GatewayError.keychainUnavailable
     }
 
