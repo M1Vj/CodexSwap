@@ -39,6 +39,24 @@ private actor StandaloneCancellationGate {
     func release() { continuation?.resume(); continuation = nil }
 }
 
+private actor StandaloneOverlapGate {
+    private var held: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var entered = false
+
+    func hold() async {
+        entered = true
+        if released { return }
+        await withCheckedContinuation { held = $0 }
+    }
+
+    func release() {
+        released = true
+        held?.resume()
+        held = nil
+    }
+}
+
 private final class StandaloneHTTPRefreshGate: @unchecked Sendable {
     private let condition = NSCondition()
     private var entered = false
@@ -102,17 +120,40 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
     func testConcurrentRenewalsRedeemOneRefreshTokenGeneration() async throws {
         let fixture = try await makeFixture(label: "old", expiry: Date().addingTimeInterval(-60))
         let fresh = tokens("fresh", expiry: Date().addingTimeInterval(3_600))
-        let stub = StandaloneRefreshStub(outcome: .success(fresh), delayNanoseconds: 150_000_000)
+        let stub = StandaloneRefreshStub(outcome: .success(fresh))
+        let refreshGate = StandaloneOverlapGate()
+        let lockWait = ExecutorProgressProbe()
         let first = StandaloneCredentialRenewal(supportDirectory: fixture.support) { token in
-            try await stub.refresh(token)
+            await refreshGate.hold()
+            return try await stub.refresh(token)
         }
-        let second = StandaloneCredentialRenewal(supportDirectory: fixture.support) { token in
+        let second = StandaloneCredentialRenewal(
+            supportDirectory: fixture.support,
+            onLockContention: { await lockWait.mark() }
+        ) { token in
             try await stub.refresh(token)
         }
 
         async let firstResult = first.renew(fixture.account, store: fixture.store)
+        let clock = ContinuousClock()
+        let refreshDeadline = clock.now.advanced(by: .seconds(5))
+        while !(await refreshGate.entered), clock.now < refreshDeadline {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        guard await refreshGate.entered else {
+            await refreshGate.release()
+            _ = await firstResult
+            return XCTFail("First renewal did not reach the synthetic refresh")
+        }
         async let secondResult = second.renew(fixture.account, store: fixture.store)
+        let contentionDeadline = clock.now.advanced(by: .seconds(5))
+        while await lockWait.value() == 0, clock.now < contentionDeadline {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let observedContention = await lockWait.value()
+        await refreshGate.release()
         let results = await [firstResult, secondResult]
+        XCTAssertEqual(observedContention, 1, "Second renewal must contend before releasing the first")
 
         // Report categories only; a renewed result can contain credential data.
         let categories = results.map { result -> String in
@@ -128,6 +169,29 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
         let stored = await fixture.store.account("standalone")
         XCTAssertEqual(callCount, 1)
         XCTAssertEqual(stored?.refreshToken, fresh.refreshToken)
+    }
+
+    func testSequentialRenewalsDoNotSignalLockContention() async throws {
+        let fixture = try await makeFixture(label: "old", expiry: Date().addingTimeInterval(-60))
+        let fresh = tokens("fresh", expiry: Date().addingTimeInterval(3_600))
+        let stub = StandaloneRefreshStub(outcome: .success(fresh))
+        let lockWait = ExecutorProgressProbe()
+        let renewal = StandaloneCredentialRenewal(
+            supportDirectory: fixture.support,
+            onLockContention: { await lockWait.mark() }
+        ) { token in
+            try await stub.refresh(token)
+        }
+
+        let first = await renewal.renew(fixture.account, store: fixture.store)
+        let second = await renewal.renew(fixture.account, store: fixture.store)
+        guard case .renewed = first, case .renewed = second else {
+            return XCTFail("Both sequential calls must observe renewal")
+        }
+        let observedContention = await lockWait.value()
+        let callCount = await stub.callCount()
+        XCTAssertEqual(observedContention, 0)
+        XCTAssertEqual(callCount, 1)
     }
 
     func testContendedAsyncLockAcquisitionKeepsExecutorProgress() async throws {

@@ -49,7 +49,8 @@ final class StandaloneHomesLock: @unchecked Sendable {
 
     static func acquireAsync(
         supportDirectory: URL,
-        timeout: TimeInterval = 5
+        timeout: TimeInterval = 5,
+        onContention: (@Sendable () async -> Void)? = nil
     ) async throws -> StandaloneHomesLock {
         try Task.checkCancellation()
         let (descriptor, support) = try openLock(supportDirectory: supportDirectory)
@@ -58,6 +59,7 @@ final class StandaloneHomesLock: @unchecked Sendable {
             if !handedOff { close(descriptor) }
         }
         let deadline = Date().addingTimeInterval(max(0, timeout))
+        var reportContention = onContention
         while true {
             try Task.checkCancellation()
             if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
@@ -68,6 +70,10 @@ final class StandaloneHomesLock: @unchecked Sendable {
             let lockError = errno
             guard (lockError == EWOULDBLOCK || lockError == EAGAIN), Date() < deadline else {
                 throw StandaloneAccountRemovalError.busy
+            }
+            if let report = reportContention {
+                reportContention = nil
+                await report()
             }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
