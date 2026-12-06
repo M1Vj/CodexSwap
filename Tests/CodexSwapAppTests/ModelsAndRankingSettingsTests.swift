@@ -211,28 +211,44 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertNil(coalescer.nextRequest(generation: gen2))
     }
 
-    func testPlanBadgeWordBoundaryDeduplicationPreservesSubstringsAndSuppressesStandaloneTokens() {
-        XCTAssertEqual(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "pro", alias: "professor"),
-            "Pro"
+    func testDisplayAliasAndPlanBadgeRendersUniformTeamPlusAndK12BadgesAndStripsAutoPlanSuffix() {
+        let plus = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "alice", planType: "plus")
+        XCTAssertEqual(plus.displayAlias, "alice")
+        XCTAssertEqual(plus.planBadge, "Plus")
+
+        let k12 = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "campus-id", planType: "k12")
+        XCTAssertEqual(k12.displayAlias, "campus-id")
+        XCTAssertEqual(k12.planBadge, "K12")
+
+        // Auto-generated " - team" disambiguation suffix moves cleanly into the uniform Team badge.
+        let teamAuto = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "campus-id - team", planType: "team")
+        XCTAssertEqual(teamAuto.displayAlias, "campus-id")
+        XCTAssertEqual(teamAuto.planBadge, "Team")
+
+        // Auto-generated " - team - ab12" retains the short ID disambiguator while showing the Team badge.
+        let teamShortID = MenuAccountPresentation.displayAliasAndPlanBadge(
+            alias: "campus-id - team - ab12",
+            planType: "team"
         )
-        XCTAssertEqual(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "free", alias: "freeman"),
-            "Free"
-        )
-        XCTAssertNil(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "work-team")
-        )
-        XCTAssertNil(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "work_team")
-        )
-        XCTAssertNil(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "plus", alias: "alice (Plus)")
-        )
-        XCTAssertEqual(
-            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "teammate"),
-            "Team"
-        )
+        XCTAssertEqual(teamShortID.displayAlias, "campus-id - ab12")
+        XCTAssertEqual(teamShortID.planBadge, "Team")
+
+        // Custom aliases keep their name intact AND still show the uniform plan badge.
+        let customTeam = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "work-team", planType: "team")
+        XCTAssertEqual(customTeam.displayAlias, "work-team")
+        XCTAssertEqual(customTeam.planBadge, "Team")
+
+        let professor = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "professor", planType: "pro")
+        XCTAssertEqual(professor.displayAlias, "professor")
+        XCTAssertEqual(professor.planBadge, "Pro")
+
+        let emptyBase = MenuAccountPresentation.displayAliasAndPlanBadge(alias: " - team", planType: "team")
+        XCTAssertEqual(emptyBase.displayAlias, " - team")
+        XCTAssertEqual(emptyBase.planBadge, "Team")
+
+        let noPlan = MenuAccountPresentation.displayAliasAndPlanBadge(alias: "alpha", planType: nil)
+        XCTAssertEqual(noPlan.displayAlias, "alpha")
+        XCTAssertNil(noPlan.planBadge)
     }
 
     @MainActor

@@ -1076,13 +1076,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 && (!embeddedRouting || !gateway.accountOperationInFlight)
             let rosterItems: [MenuRosterItem] = activeRoster.enumerated().map { index, acc in
                 let isRowPinned = acc.alias == latest.stickyAlias
-                let planLabel = MenuAccountPresentation.deduplicatedPlanBadge(
-                    planType: acc.planType,
-                    alias: acc.alias
+                let (displayAlias, planLabel) = MenuAccountPresentation.displayAliasAndPlanBadge(
+                    alias: acc.alias,
+                    planType: acc.planType
                 )
                 let row = MenuAccountRow(
                     rank: index + 1,
-                    alias: acc.alias,
+                    alias: displayAlias,
                     isActive: embeddedRouting ? isRowPinned : (acc.alias == selectionPresentation.displayedAlias),
                     isSticky: isRowPinned,
                     isEnabled: rosterPolicy.isEnabled,

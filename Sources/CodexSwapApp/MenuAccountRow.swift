@@ -311,18 +311,36 @@ enum MenuAccountPresentation {
         return String(format: "~$%.2f", estimate)
     }
 
-    /// Returns a formatted plan badge only when the alias does not already contain the
-    /// plan name as a standalone word/delimiter-bounded token (so `"professor"` keeps
-    /// `"Pro"` and `"freeman"` keeps `"Free"`, while `"work-team"` suppresses `"Team"`).
-    static func deduplicatedPlanBadge(planType: String?, alias: String) -> String? {
+    /// Formats the displayed account label and plan badge so every known plan (`Plus`,
+    /// `K12`, `Team`, `Pro`, `Free`, `Edu`, etc.) renders the same capsule badge.
+    /// Strips only CodexSwap's auto-generated `" - <plan>"` disambiguation suffix/segment
+    /// from the displayed label while leaving the canonical alias untouched for routing,
+    /// ranking, and pinning.
+    static func displayAliasAndPlanBadge(
+        alias: String,
+        planType: String?
+    ) -> (displayAlias: String, planBadge: String?) {
         guard let plan = GatewayAccount.formatPlanLabel(planType), !plan.isEmpty else {
-            return nil
+            return (alias, nil)
         }
-        let pattern = "(?<![A-Za-z0-9])\(NSRegularExpression.escapedPattern(for: plan))(?![A-Za-z0-9])"
-        if alias.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
-            return nil
+        let escaped = NSRegularExpression.escapedPattern(for: plan)
+        let middlePattern = #"\s+-\s+\#(escaped)(?=\s+-\s+)"#
+        if let range = alias.range(of: middlePattern, options: [.regularExpression, .caseInsensitive]) {
+            let stripped = alias.replacingCharacters(in: range, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty {
+                return (stripped, plan)
+            }
         }
-        return plan
+        let trailingPattern = #"\s+-\s+\#(escaped)$"#
+        if let range = alias.range(of: trailingPattern, options: [.regularExpression, .caseInsensitive]) {
+            let stripped = alias.replacingCharacters(in: range, with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !stripped.isEmpty {
+                return (stripped, plan)
+            }
+        }
+        return (alias, plan)
     }
 
     /// Stretches fluid custom views (and recurses into submenus) to match the resolved
