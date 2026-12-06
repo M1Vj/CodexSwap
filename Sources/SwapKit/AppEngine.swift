@@ -126,6 +126,8 @@ public actor AppEngine {
     private let credentialRenewalCoordinator: CredentialRenewalCoordinator
     private let configManager: CodexConfigManager
     private let warmupService: QuotaWarmupService
+    private let resetService: any QuotaResetServing
+    private let quotaHubKeys: any QuotaHubKeyStore
     private let quotaResetCoordinator: QuotaResetCoordinator
     private let taskStore: TaskStore
     private let taskRunner: any TaskRunning
@@ -150,6 +152,7 @@ public actor AppEngine {
     private var resetRefreshAllAccounts = false
     private var resetRefreshAliases: Set<String> = []
     private var resetRefreshGeneration: UInt64 = 0
+    private var isStopped = false
     private var schedulingTaskIDs: Set<UUID> = []
     private var interruptingTaskIDs: Set<UUID> = []
     private var repositoryLeases: [UUID: String] = [:]
@@ -157,8 +160,17 @@ public actor AppEngine {
     private var schedulingReasons: [String: String] = [:]
     /// Aliases whose logged-out episode already raised a notification; cleared on recovery.
     private var needsLoginNotified: Set<String> = []
+    private struct QuotaHubModelCatalogCacheKey: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: off_t
+    }
+
     /// Cached local session-log scan (dashboard input), refreshed at most every TTL.
     private var localUsageCache: (generatedAt: Date, value: LocalUsageAttribution)?
+    private var quotaHubModelCatalogCache: (key: QuotaHubModelCatalogCacheKey, slugs: [String])?
     private let gatewaySupervisor: GatewaySupervisor?
     private let gatewaySource: GatewayCodexAccounts?
     private var gatewayAccounts: GatewayCodexAccounts? {
@@ -174,6 +186,8 @@ public actor AppEngine {
         refresher: TokenRefresher = TokenRefresher(),
         configManager: CodexConfigManager = CodexConfigManager(),
         warmupService: QuotaWarmupService = QuotaWarmupService(),
+        resetService: any QuotaResetServing = QuotaResetClient(),
+        quotaHubKeys: any QuotaHubKeyStore = GatewayKeychain(),
         quotaResetCoordinator: QuotaResetCoordinator? = nil,
         taskStore: TaskStore = TaskStore(),
         taskRunner: TaskRunner? = nil,
@@ -203,10 +217,12 @@ public actor AppEngine {
         )
         self.configManager = configManager
         self.warmupService = warmupService
+        self.resetService = resetService
+        self.quotaHubKeys = quotaHubKeys
         self.quotaResetCoordinator = quotaResetCoordinator ?? QuotaResetCoordinator(
             accountStore: store,
             settings: { [settingsStore] in await settingsStore.get() },
-            resetService: QuotaResetClient(),
+            resetService: resetService,
             usageService: usage,
             pendingRecordURL: supportDir.appendingPathComponent("pending-quota-reset.json"),
             gatewayAccounts: gatewaySource
@@ -244,6 +260,8 @@ public actor AppEngine {
         refresher: TokenRefresher = TokenRefresher(),
         configManager: CodexConfigManager = CodexConfigManager(),
         warmupService: QuotaWarmupService = QuotaWarmupService(),
+        resetService: any QuotaResetServing = QuotaResetClient(),
+        quotaHubKeys: any QuotaHubKeyStore = GatewayKeychain(),
         quotaResetCoordinator: QuotaResetCoordinator? = nil,
         taskStore: TaskStore = TaskStore(),
         taskRunning: any TaskRunning,
@@ -271,10 +289,12 @@ public actor AppEngine {
         )
         self.configManager = configManager
         self.warmupService = warmupService
+        self.resetService = resetService
+        self.quotaHubKeys = quotaHubKeys
         self.quotaResetCoordinator = quotaResetCoordinator ?? QuotaResetCoordinator(
             accountStore: store,
             settings: { [settingsStore] in await settingsStore.get() },
-            resetService: QuotaResetClient(),
+            resetService: resetService,
             usageService: usage,
             pendingRecordURL: supportDir.appendingPathComponent("pending-quota-reset.json")
         )
@@ -319,6 +339,7 @@ public actor AppEngine {
     }
 
     public func start() async throws {
+        isStopped = false
         DiagnosticsLog.shared.record(component: .proxy, operation: .lifecycle, outcome: .started)
         let settings = await settingsStore.get()
         await telemetry.setEnabled(settings.metadataTelemetryEnabled)
@@ -441,7 +462,8 @@ public actor AppEngine {
             gatewaySupervisor: gatewaySupervisor,
             gatewaySettings: GatewaySettingsStore(url: supportDir.appendingPathComponent("gateway-settings.json")),
             gatewaySelected: gatewayAccounts != nil,
-            gatewayWarmupAccount: { alias in await gatewayAccounts?.account(alias) }
+            gatewayWarmupAccount: { alias in await gatewayAccounts?.account(alias) },
+            quotaHubBridge: makeQuotaHubBridge()
         )
         do {
             try await proxy.start()
@@ -455,6 +477,228 @@ public actor AppEngine {
         }
         self.proxy = proxy
         if let url = await proxy.proxyURL() { RuntimeHandoff.writeProxyURL(url) }
+    }
+
+    private func makeQuotaHubBridge() -> QuotaHubBridge {
+        let store = self.store
+        let gatewaySource = self.gatewaySource
+        let quotaResetCoordinator = self.quotaResetCoordinator
+        let resetService = self.resetService
+        let quotaHubKeys = self.quotaHubKeys
+        return QuotaHubBridge(dependencies: .init(
+            keyStore: quotaHubKeys,
+            listAccounts: {
+                if let gatewaySource, gatewaySource.isSelected {
+                    return await gatewaySource.all()
+                }
+                return await store.activeAccounts()
+            },
+            refreshUsage: { [weak self] account in
+                guard let self else { return .failed }
+                return await self.refreshUsageForQuotaHub(telemetryID: account.telemetryID)
+            },
+            prepareCredential: { [weak self] account, forceRefresh in
+                guard let self else { return .failed }
+                return await self.prepareCredentialForQuotaHub(
+                    telemetryID: account.telemetryID,
+                    forceRefresh: forceRefresh,
+                    failedAccessToken: forceRefresh ? account.accessToken : nil
+                )
+            },
+            loadModels: { [weak self] in
+                guard let self else { return [] }
+                return await self.loadQuotaHubModels()
+            },
+            cachedCredits: { alias in
+                await quotaResetCoordinator.cachedCreditSnapshots()[alias]
+            },
+            invalidateCoordinatorCredits: { alias in
+                await quotaResetCoordinator.invalidateCachedCredits(alias: alias)
+            },
+            resetService: resetService,
+            resetCooldown: { account in
+                if let gatewaySource, gatewaySource.isSelected {
+                    let cleared = try await gatewaySource.resetCooldown(telemetryID: account.telemetryID)
+                    if !cleared { throw GatewayError.accountNotFound }
+                } else {
+                    let cleared = await store.clearCooldown(telemetryID: account.telemetryID)
+                    if !cleared { throw GatewayError.accountNotFound }
+                }
+            },
+            onStateMutated: { [weak self] alias, mutation in
+                guard let self else { return }
+                await self.handleQuotaHubStateMutation(alias: alias, mutation: mutation)
+            }
+        ))
+    }
+
+    private func handleQuotaHubStateMutation(alias: String, mutation: QuotaHubStateMutation) async {
+        guard !isStopped, !Task.isCancelled else { return }
+        emit(.snapshotChanged)
+        if mutation == .creditConsumed {
+            await scheduleResetCreditStatusRefresh(aliases: [alias])
+        }
+    }
+
+    func loadQuotaHubModels() async -> [String] {
+        let supportFD = open(supportDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard supportFD >= 0 else { return [] }
+        defer { _ = close(supportFD) }
+
+        let gatewayFD = openat(supportFD, "Gateway", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard gatewayFD >= 0 else { return [] }
+        defer { _ = close(gatewayFD) }
+
+        let fileFD = openat(gatewayFD, "models.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fileFD >= 0 else { return [] }
+        defer { _ = close(fileFD) }
+
+        var st = stat()
+        guard fstat(fileFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= off_t(CodexModelCatalogService.maximumOutputBytes) else {
+            return []
+        }
+
+        let cacheKey = QuotaHubModelCatalogCacheKey(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: st.st_size
+        )
+        let rawSlugs: [String]
+        if let cached = quotaHubModelCatalogCache, cached.key == cacheKey {
+            rawSlugs = cached.slugs
+        } else {
+            let maxBytes = CodexModelCatalogService.maximumOutputBytes
+            let handle = FileHandle(fileDescriptor: fileFD, closeOnDealloc: false)
+            guard let data = try? handle.read(upToCount: maxBytes + 1),
+                  !data.isEmpty,
+                  data.count <= maxBytes,
+                  let slugs = try? CodexModelCatalogService.parseSlugs(data),
+                  !slugs.isEmpty else {
+                return []
+            }
+            rawSlugs = slugs.sorted()
+            quotaHubModelCatalogCache = (cacheKey, rawSlugs)
+        }
+        let settings = await settingsStore.get()
+        let bridgedIDs = Set(settings.bridgedModels.map { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines) })
+        return rawSlugs.filter { !bridgedIDs.contains($0) }
+    }
+
+    func prepareCredentialForQuotaHub(
+        telemetryID: UUID,
+        forceRefresh: Bool,
+        failedAccessToken: String? = nil
+    ) async -> QuotaHubCredentialResult {
+        if let gatewayAccounts {
+            return await gatewayAccounts.prepareCredentialForQuotaHub(
+                telemetryID: telemetryID,
+                forceRefresh: forceRefresh,
+                failedAccessToken: failedAccessToken
+            )
+        }
+
+        let accounts = await store.activeAccounts()
+        guard var acc = accounts.first(where: { $0.telemetryID == telemetryID }) else {
+            return .notFound
+        }
+        if acc.managedHomePath != nil || acc.credentialSource?.kind == .managedHome,
+           let hydrated = await store.hydrateFromManagedHome(acc.alias) {
+            acc = hydrated
+        }
+        if acc.needsLogin || acc.accessToken.isEmpty {
+            return .unauthorized
+        }
+        if forceRefresh,
+           let failedAccessToken,
+           !failedAccessToken.isEmpty,
+           acc.accessToken != failedAccessToken,
+           !JWT.isStale(acc.accessToken) {
+            return .ready(acc)
+        }
+        if forceRefresh || JWT.isStale(acc.accessToken) {
+            switch await credentialRenewalCoordinator.renew(acc, force: forceRefresh, leadTime: 30) {
+            case .renewed(let renewed):
+                acc = renewed
+            case .unavailable:
+                return .failed
+            case .invalidated, .notRenewable:
+                return .unauthorized
+            }
+        }
+        guard !acc.needsLogin, !acc.accessToken.isEmpty else { return .unauthorized }
+        return .ready(acc)
+    }
+
+    func refreshUsageForQuotaHub(telemetryID: UUID) async -> QuotaHubUsageFetchResult {
+        if let gatewayAccounts {
+            let result = await gatewayAccounts.fetchLiveUsage(telemetryID: telemetryID, using: usage)
+            switch result {
+            case .ok(let updated):
+                await warmupService.observeUsage(for: updated)
+                emit(.snapshotChanged)
+                return .ok(updated)
+            case .unauthorized:
+                emit(.snapshotChanged)
+                return .unauthorized
+            case .notFound, .failed:
+                return result
+            }
+        }
+
+        let accounts = await store.activeAccounts()
+        guard var acc = accounts.first(where: { $0.telemetryID == telemetryID }) else {
+            return .notFound
+        }
+        if acc.managedHomePath != nil || acc.credentialSource?.kind == .managedHome,
+           let hydrated = await store.hydrateFromManagedHome(acc.alias) {
+            acc = hydrated
+        }
+        if acc.needsLogin || acc.accessToken.isEmpty {
+            return .unauthorized
+        }
+        if JWT.isStale(acc.accessToken) {
+            switch await credentialRenewalCoordinator.renew(acc, leadTime: 30) {
+            case .renewed(let renewed):
+                acc = renewed
+            case .unavailable:
+                return .failed
+            case .invalidated, .notRenewable:
+                return .unauthorized
+            }
+        }
+        guard !acc.needsLogin else { return .unauthorized }
+
+        do {
+            let windows: [UsageWindow]
+            do {
+                windows = try await usage.fetch(accessToken: acc.accessToken, accountID: acc.accountID)
+            } catch UsageClient.UsageError.unauthorized {
+                switch await credentialRenewalCoordinator.renew(acc, force: true) {
+                case .renewed(let renewed):
+                    acc = renewed
+                case .unavailable:
+                    return .failed
+                case .invalidated, .notRenewable:
+                    return .unauthorized
+                }
+                windows = try await usage.fetch(accessToken: acc.accessToken, accountID: acc.accountID)
+            }
+            guard !windows.isEmpty else { return .failed }
+            await store.updateUsage(acc.alias, windows: windows)
+            guard let updated = await store.account(acc.alias) else { return .notFound }
+            await warmupService.observeUsage(for: updated)
+            emit(.snapshotChanged)
+            return .ok(updated)
+        } catch UsageClient.UsageError.unauthorized {
+            return .unauthorized
+        } catch {
+            return .failed
+        }
     }
 
     private func updateCodexBarWatcher() {
@@ -471,12 +715,18 @@ public actor AppEngine {
     }
 
     public func stop() async {
+        isStopped = true
         credentialRenewalTask?.cancel()
         credentialRenewalTask = nil
         expiryResetTask?.cancel()
         expiryResetTask = nil
         pollerTask?.cancel()
         pollerTask = nil
+        resetRefreshTask?.cancel()
+        resetRefreshTask = nil
+        resetRefreshPending = false
+        resetRefreshAllAccounts = false
+        resetRefreshAliases.removeAll()
         await credentialRenewalCoordinator.closeAdmission()
         await quotaResetCoordinator.closeAdmission()
         DiagnosticsLog.shared.record(component: .proxy, operation: .lifecycle, outcome: .cancelled)

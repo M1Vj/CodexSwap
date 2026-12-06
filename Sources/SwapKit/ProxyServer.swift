@@ -387,13 +387,16 @@ func proxyRequestMode(headers: HTTPHeaders, method: HTTPMethod, path: String, lo
     return ProxyRequestMode(headers: headers)
 }
 
-/// Bounds request-body aggregation for the two JSON endpoints that can carry
-/// large Responses or Chat Completions payloads. AlphaBridge has a separate,
-/// smaller model-resolution cap; this ceiling protects ordinary OpenAI models
-/// without changing their existing request contract.
+/// Bounds request-body aggregation for management requests and the two JSON
+/// endpoints that can carry large Responses or Chat Completions payloads.
+/// AlphaBridge has a separate, smaller model-resolution cap; this ceiling
+/// protects ordinary OpenAI models without changing their existing contract.
 func proxyRequestBodyAggregationLimit(method: HTTPMethod, path: String) -> Int? {
-    guard method == .POST else { return nil }
     let rawPath = splitPathQuery(path).0
+    if QuotaHubBridge.isManagementPath(rawPath) {
+        return QuotaHubBridge.maxRequestBodyBytes
+    }
+    guard method == .POST else { return nil }
     guard rawPath.hasSuffix("/responses") || rawPath.hasSuffix("/chat/completions") else {
         return nil
     }
@@ -1036,6 +1039,7 @@ public actor ProxyServer {
     private let gatewayHTTPClient: HTTPClient?
     private let gatewayRoute: (@Sendable () async -> GatewayProxyRoute)?
     private let gatewayWarmupAccount: (@Sendable (String) async -> Account?)?
+    private let quotaHubBridge: QuotaHubBridge?
     private let burn = RefreshBurnGuard()
     private let upstreamRateLimitBackoff = UpstreamRateLimitBackoff()
 
@@ -1104,7 +1108,8 @@ public actor ProxyServer {
         gatewaySupervisor: GatewaySupervisor? = nil,
         gatewaySettings: GatewaySettingsStore = GatewaySettingsStore(),
         gatewaySelected: Bool = false,
-        gatewayWarmupAccount: (@Sendable (String) async -> Account?)? = nil
+        gatewayWarmupAccount: (@Sendable (String) async -> Account?)? = nil,
+        quotaHubBridge: QuotaHubBridge? = nil
     ) {
         self.routingEnabledProvider = routingEnabledProvider
         self.store = store
@@ -1150,6 +1155,7 @@ public actor ProxyServer {
             HTTPClient(eventLoopGroupProvider: .shared(group), configuration: cfg)
         }
         self.gatewayWarmupAccount = gatewayWarmupAccount
+        self.quotaHubBridge = quotaHubBridge
     }
 
     public func port() -> Int? { boundPort }
@@ -1355,6 +1361,7 @@ public actor ProxyServer {
     private func performStop() async {
         await lifecycleStopCommittedTestHook?()
         serving = false
+        await quotaHubBridge?.shutdown()
         try? await serverChannel?.close()
         _ = await serverTask?.value
         let channels = Array(connectionChannels.values)
@@ -1445,13 +1452,21 @@ public actor ProxyServer {
             var iterator = inbound.makeAsyncIterator()
             while let first = try await iterator.next() {
                 guard case .head(let head) = first else { continue }
+                let rawPath = splitPathQuery(head.uri).0
+                let isManagement = QuotaHubBridge.isManagementPath(rawPath)
+                let includeManagementBody = head.method != .HEAD && head.method != .CONNECT
                 if proxyRequestBodyExceedsAggregationLimit(head) {
+                    let limit = proxyRequestBodyAggregationLimit(method: head.method, path: head.uri)
+                        ?? Self.maxCandidateRequestBodyBytes
                     let declaredBytes = head.headers.first(name: "Content-Length")
                         .flatMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
                     let detail = declaredBytes.map { "declared Content-Length \($0) bytes" }
                         ?? "declared Content-Length exceeds the limit (exact size unavailable)"
                     try await self.writeBodyLimitError(
                         outbound,
+                        limit: limit,
+                        isManagement: isManagement,
+                        includeBody: includeManagementBody,
                         detail: detail
                     )
                     return
@@ -1468,6 +1483,9 @@ public actor ProxyServer {
                         guard body.append(chunk) else {
                             try await self.writeBodyLimitError(
                                 outbound,
+                                limit: aggregationLimit,
+                                isManagement: isManagement,
+                                includeBody: includeManagementBody,
                                 detail: "received body exceeds \(aggregationLimit) bytes during aggregation"
                             )
                             return
@@ -1479,12 +1497,18 @@ public actor ProxyServer {
                 let bodyData = body.bytes
                 try await self.serveRequest(head: head, body: bodyData, outbound: outbound,
                                             gatewayCancellation: gatewayCancellation)
+                if isManagement && !head.isKeepAlive {
+                    return
+                }
             }
         }
     }
 
     private func writeBodyLimitError(
         _ outbound: NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>,
+        limit: Int = ProxyServer.maxCandidateRequestBodyBytes,
+        isManagement: Bool = false,
+        includeBody: Bool = true,
         detail: String
     ) async throws {
         // Record before writing so a disconnected client cannot hide the rejection.
@@ -1493,7 +1517,15 @@ public actor ProxyServer {
             component: .proxy, operation: .request, outcome: .failed,
             level: .warning, code: .invalidInput, status: 413
         )
-        let limit = Self.maxCandidateRequestBodyBytes
+        if isManagement {
+            try await writeQuotaHubResponse(
+                outbound,
+                response: QuotaHubBridge.unavailableResponse(status: .payloadTooLarge, error: "payload_too_large"),
+                includeBody: includeBody,
+                closeConnection: true
+            )
+            return
+        }
         try await writeError(
             outbound, status: .payloadTooLarge,
             message: "request body exceeds the proxy limit: limit \(limit / (1024 * 1024)) MiB (\(limit) bytes); \(detail)"
@@ -1519,6 +1551,30 @@ public actor ProxyServer {
         gatewayCancellation: GatewayRelayCancellation?
     ) async throws {
         let (rawPath, query) = splitPathQuery(head.uri)
+        if QuotaHubBridge.isManagementPath(rawPath) {
+            let loopbackOnly = config.host == "127.0.0.1" || config.host == "::1" || config.host == "localhost"
+            let response: QuotaHubResponse
+            if let quotaHubBridge {
+                response = await quotaHubBridge.handle(
+                    method: head.method,
+                    path: rawPath,
+                    query: query,
+                    headers: head.headers,
+                    body: body,
+                    loopbackOnly: loopbackOnly,
+                    expectedPort: boundPort
+                )
+            } else {
+                response = QuotaHubBridge.unavailableResponse(status: .notFound, error: "not_found")
+            }
+            try await writeQuotaHubResponse(
+                outbound,
+                response: response,
+                includeBody: head.method != .HEAD && head.method != .CONNECT,
+                closeConnection: !head.isKeepAlive
+            )
+            return
+        }
         if isWebSocketPrewarmRequest(headers: head.headers, method: head.method, path: rawPath) {
             try await writeError(
                 outbound,
@@ -3266,6 +3322,30 @@ public actor ProxyServer {
         let respHead = HTTPResponseHead(version: .http1_1, status: status, headers: headers)
         try await outbound.write(.head(respHead))
         try await outbound.write(.body(.byteBuffer(body)))
+        try await outbound.write(.end(nil))
+    }
+
+    private func writeQuotaHubResponse(
+        _ outbound: NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>,
+        response: QuotaHubResponse,
+        includeBody: Bool = true,
+        closeConnection: Bool = false
+    ) async throws {
+        var buf = ByteBuffer()
+        buf.writeBytes(response.body)
+        var headers = HTTPHeaders()
+        for (name, value) in response.headers {
+            headers.add(name: name, value: value)
+        }
+        headers.replaceOrAdd(name: "Content-Length", value: String(buf.readableBytes))
+        if closeConnection {
+            headers.replaceOrAdd(name: "Connection", value: "close")
+        }
+        let respHead = HTTPResponseHead(version: .http1_1, status: response.status, headers: headers)
+        try await outbound.write(.head(respHead))
+        if includeBody && buf.readableBytes > 0 {
+            try await outbound.write(.body(.byteBuffer(buf)))
+        }
         try await outbound.write(.end(nil))
     }
 

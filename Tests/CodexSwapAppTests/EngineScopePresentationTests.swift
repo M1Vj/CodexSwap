@@ -49,6 +49,9 @@ final class EngineScopePresentationTests: XCTestCase {
             XCTAssertEqual(copy.action, .openGateway)
             XCTAssertFalse(copy.message.isEmpty)
         }
+        let connect = EngineScopePresentation.gatewayOffCallout(.clientConnection)
+        XCTAssertTrue(connect.message.contains("T3 Code Quota Hub"))
+        XCTAssertTrue(connect.message.contains("Codex front door"))
     }
 
     func testGivenEngineWhenSummarizingThenGatewayIncludesVersionAndLegacyNamesSwiftProxy() {

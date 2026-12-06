@@ -22,6 +22,9 @@ enum ClientConnectionPresentation {
     static let modelPlaceholder = "<model-id>"
     static let codexFrontDoorPath = "/backend-api/codex"
     static let environmentHint = "Copy the key, then run export \(apiKeyEnvironmentVariable)=… in your shell profile. Snippets read the key from that variable and never contain it."
+    static let quotaHubSummary = "Connect T3 Code to read pooled CodexSwap quotas, pace indicators, and banked reset credits over localhost. Works in both Legacy and Embedded Gateway modes."
+    static let quotaHubSetupHint = "In T3 Code → Settings → Providers → Usage limit sources → Add CLIProxyAPI hub, enter the Hub URL and paste the Quota Hub Key above."
+    static let quotaHubKeychainUnavailableMessage = "The Quota Hub key could not be accessed in Keychain."
 
     /// Same loopback URLs `GatewaySupervisor.clientAccess()` returns, without touching the Keychain.
     static func endpoints(port: Int, codexProxyURL: URL?) -> [ClientEndpoint] {
@@ -43,10 +46,33 @@ enum ClientConnectionPresentation {
     }
 
     static func codexFrontDoor(proxyURL: URL?) -> String {
+        "\(quotaHubURL(proxyURL: proxyURL))\(codexFrontDoorPath)"
+    }
+
+    static func quotaHubURL(proxyURL: URL?) -> String {
         if let proxyURL, let host = proxyURL.host, let port = proxyURL.port {
-            return "http://\(host):\(port)\(codexFrontDoorPath)"
+            let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+            return "http://\(formattedHost):\(port)"
         }
-        return "http://127.0.0.1:\(SwapKit.Settings.defaultProxyPort)\(codexFrontDoorPath)"
+        return "http://127.0.0.1:\(SwapKit.Settings.defaultProxyPort)"
+    }
+
+    static func accessibilityKeyValue(_ key: String?, isRevealed: Bool) -> String {
+        guard isRevealed, let key, !key.isEmpty else { return "Hidden" }
+        return key
+    }
+
+    static func keyErrorMessage(_ error: Error, isQuotaHub: Bool) -> String {
+        if isQuotaHub {
+            if let gatewayError = error as? GatewayError {
+                if gatewayError == .keychainUnavailable {
+                    return quotaHubKeychainUnavailableMessage
+                }
+                return gatewayError.localizedDescription
+            }
+            return "The Quota Hub key isn't available."
+        }
+        return (error as? GatewayError)?.localizedDescription ?? "The client API key isn't available."
     }
 
     static func isSafeSnippetModelID(_ id: String) -> Bool {

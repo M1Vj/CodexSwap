@@ -92,6 +92,11 @@ extension GatewayViewModel {
     func clientAPIKey() async throws -> String {
         try await supervisor.clientAccess().apiKey
     }
+
+    /// Reads (or provisions once) the dedicated Keychain key for the local T3 Code Quota Hub bridge.
+    func quotaHubKey() async throws -> String {
+        try await actions.quotaHubKey()
+    }
 }
 
 enum GatewayModelDefinitionsStatus: Equatable {

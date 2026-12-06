@@ -2001,6 +2001,20 @@ public actor AccountStore {
         return data.accounts[i]
     }
 
+    /// Clears routing cooldowns for one active account without changing activation or login state.
+    @discardableResult
+    public func clearCooldown(telemetryID: UUID) -> Bool {
+        refreshExternalStateIfNeeded()
+        guard let i = data.accounts.firstIndex(where: { $0.telemetryID == telemetryID && !$0.isArchived }) else {
+            return false
+        }
+        if !data.accounts[i].disabledUntil.isEmpty {
+            data.accounts[i].disabledUntil = [:]
+            persist()
+        }
+        return true
+    }
+
     /// Archive an account locally while retaining its credentials, managed-home ownership,
     /// usage history, and user preferences. Repeating the operation is a no-op.
     @discardableResult

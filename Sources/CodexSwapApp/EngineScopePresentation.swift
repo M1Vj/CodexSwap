@@ -103,7 +103,7 @@ enum EngineScopePresentation {
         case .clientConnection:
             EngineScopeBannerCopy(
                 title: "Embedded gateway is off",
-                message: "These endpoints answer once the embedded gateway runs.",
+                message: "OpenAI, Anthropic, and Gemini endpoints and Quick Setup snippets answer once the embedded gateway runs. Codex front door and T3 Code Quota Hub already answer on CodexSwap's local proxy.",
                 systemImage: "network",
                 action: .openGateway
             )
