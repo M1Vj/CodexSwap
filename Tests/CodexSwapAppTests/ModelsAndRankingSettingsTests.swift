@@ -680,6 +680,72 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         )
         XCTAssertTrue(legacyVerifiedRefresh)
         XCTAssertFalse(legacyTracker.hasUnresolvedRecoveryErrors)
+
+        // 6. Manual Refresh Usage stays strictly read-only and NEVER silently adopts unrecovered state:
+        //    only deliberate confirmation when disk == live parity holds may invoke explicit adoption.
+        let manualTracker = EngineMutationLifecycleTracker()
+        let manualErr = "Account ranking failed and partial priority changes could not be rolled back for alpha."
+        let manualOp = try XCTUnwrap(manualTracker.launch(cutoverActive: false) { manualErr })
+        manualTracker.claimFinishedOperation(manualOp, errorMessage: await manualOp.task.value)
+        XCTAssertTrue(manualTracker.hasUnresolvedRecoveryErrors)
+
+        var confirmPrompts = 0
+        var explicitAdoptCalls = 0
+        var userConfirms = false
+        var readOnlySucceeds = false
+        var parityAllowsAdopt = false
+
+        func triggerManualRefresh() async -> Bool {
+            await manualTracker.reconcileManualRefresh(
+                runReadOnlyReconciliation: {
+                    await manualTracker.reconcileAuthoritatively { readOnlySucceeds }
+                },
+                canExplicitlyAdopt: { parityAllowsAdopt },
+                confirmExplicitAdoption: {
+                    confirmPrompts += 1
+                    return userConfirms
+                },
+                runExplicitAdoption: {
+                    explicitAdoptCalls += 1
+                    return await manualTracker.reconcileAuthoritatively { true }
+                }
+            )
+        }
+
+        // (a) Parity broken / offline -> no prompt, stays locked.
+        let r1 = await triggerManualRefresh()
+        XCTAssertFalse(r1)
+        XCTAssertEqual(confirmPrompts, 0)
+        XCTAssertEqual(explicitAdoptCalls, 0)
+        XCTAssertTrue(manualTracker.hasUnresolvedRecoveryErrors)
+
+        // (b) Parity holds, user clicks "Keep Locked" -> prompted once, NO explicit adoption, stays locked!
+        parityAllowsAdopt = true
+        userConfirms = false
+        let r2 = await triggerManualRefresh()
+        XCTAssertFalse(r2)
+        XCTAssertEqual(confirmPrompts, 1)
+        XCTAssertEqual(explicitAdoptCalls, 0)
+        XCTAssertTrue(manualTracker.hasUnresolvedRecoveryErrors)
+        XCTAssertNil(manualTracker.launch(cutoverActive: false) { nil })
+
+        // (c) Parity holds, user clicks "Adopt Current Order" -> deliberate confirmation unlocks!
+        userConfirms = true
+        let r3 = await triggerManualRefresh()
+        XCTAssertTrue(r3)
+        XCTAssertEqual(confirmPrompts, 2)
+        XCTAssertEqual(explicitAdoptCalls, 1)
+        XCTAssertFalse(manualTracker.hasUnresolvedRecoveryErrors)
+
+        // (d) When read-only verification succeeds directly (e.g. external repair), NO prompt is shown.
+        let repairedOp = try XCTUnwrap(manualTracker.launch(cutoverActive: false) { manualErr })
+        manualTracker.claimFinishedOperation(repairedOp, errorMessage: await repairedOp.task.value)
+        readOnlySucceeds = true
+        let r4 = await triggerManualRefresh()
+        XCTAssertTrue(r4)
+        XCTAssertEqual(confirmPrompts, 2, "Read-only recovery must not prompt for explicit adoption")
+        XCTAssertEqual(explicitAdoptCalls, 1)
+        XCTAssertFalse(manualTracker.hasUnresolvedRecoveryErrors)
     }
 
     func testTerminationDrainCoordinatorCompletesDetachedRollbackWhileMainThreadBlocks() {

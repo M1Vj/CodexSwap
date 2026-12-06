@@ -481,7 +481,25 @@ public actor GatewayCodexAccounts {
         if let existingRecord,
            existingRecord.credentialName == targetEntry.name,
            Self.verifiedPinnedAlias(for: existingRecord, in: currentEntries, snapshotAccounts: snapshot.accounts) != nil {
-            try await management.setPriority(existingRecord.previousPriority, for: targetCredential)
+            do {
+                try await management.setPriority(existingRecord.previousPriority, for: targetCredential)
+            } catch {
+                let restored = await Self.restorePriority(
+                    existingRecord.pinnedPriority,
+                    for: targetCredential,
+                    using: management
+                )
+                if !restored {
+                    recordPendingRecovery(
+                        expectedPriorities: [targetEntry.name: existingRecord.pinnedPriority],
+                        requiresExplicitAdoption: false
+                    )
+                    if error is CancellationError {
+                        throw GatewayError.unavailable
+                    }
+                }
+                throw error
+            }
             deletePinRecord()
             if targetCredential.canManage || targetCredential.hasAuthIndex {
                 _ = await Task.detached {
@@ -541,27 +559,60 @@ public actor GatewayCodexAccounts {
         }
 
         if willRestoreOld, let oldCredential, let existingRecord {
-            try await management.setPriority(existingRecord.previousPriority, for: oldCredential)
+            do {
+                try await management.setPriority(existingRecord.previousPriority, for: oldCredential)
+            } catch {
+                let restored = await Self.restorePriority(
+                    existingRecord.pinnedPriority,
+                    for: oldCredential,
+                    using: management
+                )
+                if !restored {
+                    deletePinRecord()
+                    recordPendingRecovery(
+                        expectedPriorities: [existingRecord.credentialName: existingRecord.pinnedPriority],
+                        requiresExplicitAdoption: true
+                    )
+                    if error is CancellationError {
+                        throw GatewayError.unavailable
+                    }
+                }
+                throw error
+            }
         }
 
         do {
             try await management.setPriority(pinnedPriority, for: targetCredential)
         } catch {
+            let targetRolledBack = await Self.restorePriority(
+                targetPriority,
+                for: targetCredential,
+                using: management
+            )
+            var expectedPriorities: [String: Int] = [:]
+            var requiresExplicitAdoption = false
+            if !targetRolledBack {
+                expectedPriorities[targetEntry.name] = targetPriority
+            }
             if willRestoreOld, let oldCredential, let existingRecord {
-                let rolledBack = await Task.detached {
-                    do {
-                        try await management.setPriority(existingRecord.pinnedPriority, for: oldCredential)
-                        return true
-                    } catch {
-                        return false
-                    }
-                }.value
-                if !rolledBack {
+                let oldRolledBack = await Self.restorePriority(
+                    existingRecord.pinnedPriority,
+                    for: oldCredential,
+                    using: management
+                )
+                if !oldRolledBack {
                     deletePinRecord()
-                    recordPendingRecovery(
-                        expectedPriorities: oldCredential.credentialName.map { [$0: existingRecord.pinnedPriority] } ?? [:],
-                        requiresExplicitAdoption: true
-                    )
+                    expectedPriorities[existingRecord.credentialName] = existingRecord.pinnedPriority
+                    requiresExplicitAdoption = true
+                }
+            }
+            if !expectedPriorities.isEmpty || requiresExplicitAdoption {
+                recordPendingRecovery(
+                    expectedPriorities: expectedPriorities,
+                    requiresExplicitAdoption: requiresExplicitAdoption
+                )
+                if error is CancellationError {
+                    throw GatewayError.unavailable
                 }
             }
             throw error
@@ -575,45 +626,31 @@ public actor GatewayCodexAccounts {
         do {
             try writePinRecord(newRecord)
         } catch {
-            let targetRolledBack = await Task.detached {
-                do {
-                    try await management.setPriority(targetPriority, for: targetCredential)
-                    return true
-                } catch {
-                    return false
-                }
-            }.value
-            if willRestoreOld, let oldCredential, let existingRecord, targetRolledBack {
-                let oldRolledBack = await Task.detached {
-                    do {
-                        try await management.setPriority(existingRecord.pinnedPriority, for: oldCredential)
-                        return true
-                    } catch {
-                        return false
-                    }
-                }.value
+            let targetRolledBack = await Self.restorePriority(
+                targetPriority,
+                for: targetCredential,
+                using: management
+            )
+            var expected: [String: Int] = [:]
+            if !targetRolledBack {
+                expected[targetEntry.name] = targetPriority
+            }
+            if willRestoreOld, let oldCredential, let existingRecord {
+                let oldRolledBack = targetRolledBack
+                    ? await Self.restorePriority(existingRecord.pinnedPriority, for: oldCredential, using: management)
+                    : false
                 if !oldRolledBack {
-                    deletePinRecord()
-                    recordPendingRecovery(
-                        expectedPriorities: oldCredential.credentialName.map { [$0: existingRecord.pinnedPriority] } ?? [:],
-                        requiresExplicitAdoption: true
-                    )
+                    expected[existingRecord.credentialName] = existingRecord.pinnedPriority
                 }
-            } else {
+            }
+            if !expected.isEmpty || !targetRolledBack {
                 deletePinRecord()
-                var expected: [String: Int] = [:]
-                if !targetRolledBack, let targetName = targetCredential.credentialName {
-                    expected[targetName] = targetPriority
-                }
-                if willRestoreOld, let oldCredential, let existingRecord, let oldName = oldCredential.credentialName {
-                    expected[oldName] = existingRecord.pinnedPriority
-                }
-                if !expected.isEmpty || !targetRolledBack {
-                    recordPendingRecovery(
-                        expectedPriorities: expected,
-                        requiresExplicitAdoption: true
-                    )
-                }
+                recordPendingRecovery(
+                    expectedPriorities: expected,
+                    requiresExplicitAdoption: true
+                )
+            } else if !willRestoreOld {
+                deletePinRecord()
             }
             throw GatewayError.settingsUnavailable
         }
@@ -1618,6 +1655,21 @@ public actor GatewayCodexAccounts {
         }
     }
 
+    private static func restorePriority(
+        _ priority: Int,
+        for credential: GatewayAccount,
+        using management: GatewayAccountManagement
+    ) async -> Bool {
+        await Task.detached {
+            do {
+                try await management.setPriority(priority, for: credential)
+                return true
+            } catch {
+                return false
+            }
+        }.value
+    }
+
     private static func rollbackEntries(
         _ targets: [RollbackEntry],
         using management: GatewayAccountManagement
@@ -1657,13 +1709,29 @@ public actor GatewayCodexAccounts {
         }.value
     }
 
+    /// Performs a read-only check verifying live gateway reachability and disk-vs-live
+    /// parity (without modifying `pendingRecovery`), used to decide whether explicit user
+    /// adoption of the live order may be offered.
+    public func canExplicitlyAdoptRoutingState() async -> Bool {
+        await evaluateAuthoritativeRoutingState(explicitAdoption: true, consumePendingRecovery: false)
+    }
+
     /// Performs a fresh live gateway management readback and verifies that on-disk Codex
     /// credential priorities, disabled flags, pin records, and any unrecovered rollback
     /// expectations agree before clearing a recovery gate.
-    /// - Parameter explicitAdoption: Pass `true` only for an explicit user reconciliation
-    ///   action (such as manual Refresh Usage) to adopt verified live/disk parity when an
-    ///   earlier rollback left priorities changed.
+    /// - Parameter explicitAdoption: Pass `true` ONLY after an explicit user confirmation
+    ///   adopting the verified consistent live/disk state.
     public func verifyAuthoritativeRoutingState(explicitAdoption: Bool = false) async -> Bool {
+        await evaluateAuthoritativeRoutingState(
+            explicitAdoption: explicitAdoption,
+            consumePendingRecovery: true
+        )
+    }
+
+    private func evaluateAuthoritativeRoutingState(
+        explicitAdoption: Bool,
+        consumePendingRecovery: Bool
+    ) async -> Bool {
         guard !mutationInFlight else { return false }
         let generationBefore = mutationGeneration
         let snapshot: GatewaySnapshot
@@ -1688,6 +1756,11 @@ public actor GatewayCodexAccounts {
         guard !Task.isCancelled, !mutationInFlight, mutationGeneration == generationBefore else {
             return false
         }
+        // Fail closed if the live gateway reports Codex credentials while on-disk reading
+        // returned empty (e.g. transient permission/directory read failure).
+        if !liveCodexAccounts.isEmpty && currentEntries.isEmpty {
+            return false
+        }
         var diskByName: [String: Entry] = [:]
         for entry in currentEntries {
             diskByName[entry.name] = entry
@@ -1699,12 +1772,31 @@ public actor GatewayCodexAccounts {
                 return false
             }
         }
-        if let pin = readPinRecord(),
-           Self.verifiedPinnedAlias(for: pin, in: currentEntries, snapshotAccounts: snapshot.accounts) == nil {
+        let pinRecord = readPinRecord()
+        let hasStalePinRecord: Bool
+        if let pin = pinRecord {
+            hasStalePinRecord = Self.verifiedPinnedAlias(
+                for: pin,
+                in: currentEntries,
+                snapshotAccounts: snapshot.accounts
+            ) == nil
+        } else {
+            hasStalePinRecord = false
+        }
+        if hasStalePinRecord && !explicitAdoption {
             return false
         }
 
         if let pending = pendingRecovery {
+            // Every unrecovered target still present in the live gateway must have verified disk parity.
+            for credentialName in pending.expectedPriorities.keys {
+                if let live = liveByName[credentialName] {
+                    guard let disk = diskByName[credentialName],
+                          disk.account.priority == max(0, live.priority ?? 0) else {
+                        return false
+                    }
+                }
+            }
             if !explicitAdoption {
                 if pending.requiresExplicitAdoption {
                     return false
@@ -1718,7 +1810,14 @@ public actor GatewayCodexAccounts {
                     }
                 }
             }
-            pendingRecovery = nil
+            if consumePendingRecovery {
+                if hasStalePinRecord {
+                    deletePinRecord()
+                }
+                pendingRecovery = nil
+            }
+        } else if hasStalePinRecord && explicitAdoption && consumePendingRecovery {
+            deletePinRecord()
         }
         return true
     }

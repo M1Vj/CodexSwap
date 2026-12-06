@@ -269,6 +269,25 @@ final class EngineMutationLifecycleTracker {
         }
     }
 
+    /// Manual refresh reconciliation flow: always verifies read-only first, and ONLY offers
+    /// deliberate user confirmation to adopt verified live/disk parity when unresolved
+    /// rollback expectations remain after read-only verification.
+    @discardableResult
+    func reconcileManualRefresh(
+        runReadOnlyReconciliation: @MainActor () async -> Bool,
+        canExplicitlyAdopt: @MainActor () async -> Bool,
+        confirmExplicitAdoption: @MainActor () -> Bool,
+        runExplicitAdoption: @MainActor () async -> Bool
+    ) async -> Bool {
+        if await runReadOnlyReconciliation() {
+            return true
+        }
+        guard hasUnresolvedRecoveryErrors else { return true }
+        guard await canExplicitlyAdopt() else { return false }
+        guard confirmExplicitAdoption() else { return false }
+        return await runExplicitAdoption()
+    }
+
     /// Captures a reconciliation epoch only when no engine mutations are still running.
     func beginAuthoritativeReconciliation() -> UInt64? {
         guard inFlightOps.isEmpty else { return nil }

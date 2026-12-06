@@ -1090,6 +1090,93 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
             let explicitVerify = await source.verifyAuthoritativeRoutingState(explicitAdoption: true)
             XCTAssertTrue(explicitVerify, "Explicit adoption on consistent reachable state must unlock")
         }
+
+        // 3. First-pin apply-then-error (both disk & live reflect promoted priority, no pin record)
+        //    and unpin apply-then-error MUST stay fenced until repaired or explicitly adopted,
+        //    and unreadable/empty disk directory MUST fail closed even for explicit adoption.
+        do {
+            let (root, auth, store) = try fixture()
+            let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 1, auth: auth, store: store)
+            let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 2, auth: auth, store: store)
+            let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta])
+            let gatewaySource = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+            let engine = AppEngine(
+                store: store,
+                settingsStore: SettingsStore(url: root.appendingPathComponent("settings.json")),
+                configManager: CodexConfigManager(codexHome: root, supportDir: root),
+                supportDir: root,
+                gatewayAccounts: gatewaySource
+            )
+
+            // First pin persists alpha=3 on both disk & live, throws, AND fails compensating rollback back to 1.
+            await mock.setPostPersistHook { name, priority in
+                if name == "alpha.json" && priority == 3 {
+                    throw GatewayError.unavailable
+                }
+            }
+            await mock.setPriorityHook { name, priority in
+                if name == "alpha.json" && priority == 1 {
+                    throw GatewayError.unavailable
+                }
+            }
+            let pinError = await engine.toggleStickyAccount("alpha", expectedEngine: .gateway)
+            XCTAssertNotNil(pinError)
+
+            // Clear fault hooks; disk == live both say alpha=3, yet read-only verification MUST stay false!
+            await mock.setPostPersistHook(nil)
+            await mock.setPriorityHook(nil)
+            let readOnlyAfterFirstPinFault = await engine.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            XCTAssertFalse(readOnlyAfterFirstPinFault, "First-pin apply-then-error must NOT auto-clear when priority stays promoted")
+
+            // Read-only canExplicitlyAdopt check returns true without consuming pendingRecovery.
+            let canAdopt = await engine.canExplicitlyAdoptGatewayRoutingState()
+            XCTAssertTrue(canAdopt)
+            let stillFencedAfterCheck = await engine.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            XCTAssertFalse(stillFencedAfterCheck, "canExplicitlyAdopt must remain read-only")
+
+            // Simulate empty/unreadable disk directory while live gateway has accounts -> fail closed!
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: auth.path)
+            defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: auth.path) }
+            let emptyDiskReadOnly = await engine.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            let emptyDiskCanAdopt = await engine.canExplicitlyAdoptGatewayRoutingState()
+            let emptyDiskExplicit = await engine.verifyAuthoritativeRoutingState(explicitAdoption: true)
+            XCTAssertFalse(emptyDiskReadOnly)
+            XCTAssertFalse(emptyDiskCanAdopt)
+            XCTAssertFalse(emptyDiskExplicit)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: auth.path)
+
+            // Repair alpha back to expected prior priority 1 -> automatic verification unlocks!
+            try updateCredentialPriority(auth.appendingPathComponent("alpha.json"), priority: 1)
+            await mock.setAccountPriority(name: "alpha.json", priority: 1)
+            let unlockedAfterRepair = await engine.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            XCTAssertTrue(unlockedAfterRepair)
+
+            // Now pin alpha cleanly, then fault unpin with apply-then-error + failed rollback.
+            let cleanPinErr = await engine.toggleStickyAccount("alpha", expectedEngine: .gateway)
+            XCTAssertNil(cleanPinErr)
+            await mock.setPostPersistHook { name, priority in
+                if name == "alpha.json" && priority == 1 {
+                    throw GatewayError.unavailable
+                }
+            }
+            await mock.setPriorityHook { name, priority in
+                if name == "alpha.json" && priority == 3 {
+                    throw GatewayError.unavailable
+                }
+            }
+            let unpinErr = await engine.toggleStickyAccount("alpha", expectedEngine: .gateway)
+            XCTAssertNotNil(unpinErr)
+            await mock.setPostPersistHook(nil)
+            await mock.setPriorityHook(nil)
+            let readOnlyAfterUnpinFault = await engine.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            XCTAssertFalse(readOnlyAfterUnpinFault, "Unpin apply-then-error must stay fenced until repaired")
+            let canAdoptAfterUnpin = await engine.canExplicitlyAdoptGatewayRoutingState()
+            XCTAssertTrue(canAdoptAfterUnpin)
+            let adoptedAfterUnpin = await engine.verifyAuthoritativeRoutingState(explicitAdoption: true)
+            XCTAssertTrue(adoptedAfterUnpin, "Deliberate explicit adoption clears stale pin record once disk==live holds")
+            let pinAfterAdoption = await gatewaySource.pinnedAlias()
+            XCTAssertNil(pinAfterAdoption)
+        }
     }
 
     // MARK: - Helpers

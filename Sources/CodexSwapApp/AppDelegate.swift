@@ -1626,8 +1626,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
-    private func reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: Bool = false) async {
-        _ = await mutationLifecycle.reconcileRecoveryState(
+    @discardableResult
+    private func reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: Bool = false) async -> Bool {
+        await mutationLifecycle.reconcileRecoveryState(
             isGatewayMode: { self.latest.routingEngine == .gateway },
             isBlockedByLifecycle: { self.preparingToTerminate || self.cutoverActive },
             refreshGatewayAuthoritatively: { await self.gateway.refreshGatewayAccountsAuthoritatively() },
@@ -1636,6 +1637,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self.engine.verifyAuthoritativeRoutingState(explicitAdoption: explicitAdoption)
             }
         )
+    }
+
+    private func confirmAdoptVerifiedRoutingState() -> Bool {
+        guard !preparingToTerminate, !cutoverActive else { return false }
+        let ordered = latest.accounts.enumerated().map { idx, account in
+            let pinMark = latest.stickyAlias == account.alias ? " [pinned]" : ""
+            return "#\(idx + 1) \(account.alias) (priority \(account.priority))\(pinMark)"
+        }
+        let orderSummary = ordered.isEmpty
+            ? "No Codex accounts found."
+            : ordered.joined(separator: "\n")
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Adopt current account priorities?"
+        alert.informativeText = """
+        An earlier account update could not be rolled back automatically. The gateway is reachable and its live priorities match disk:
+
+        \(orderSummary)
+
+        Adopt this verified order to resume account updates and quitting?
+        """
+        alert.addButton(withTitle: "Adopt Current Order")
+        alert.addButton(withTitle: "Keep Locked")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     private func togglePinnedAccountFromMenu(_ alias: String) {
@@ -1896,7 +1922,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await self.engine.refreshAllUsage()
             guard !self.preparingToTerminate else { return }
             if self.mutationLifecycle.hasUnresolvedRecoveryErrors {
-                await self.reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: true)
+                await self.mutationLifecycle.reconcileManualRefresh(
+                    runReadOnlyReconciliation: {
+                        await self.reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: false)
+                    },
+                    canExplicitlyAdopt: {
+                        guard !self.preparingToTerminate, !self.cutoverActive,
+                              self.latest.routingEngine == .gateway else { return false }
+                        return await self.engine.canExplicitlyAdoptGatewayRoutingState()
+                    },
+                    confirmExplicitAdoption: {
+                        self.confirmAdoptVerifiedRoutingState()
+                    },
+                    runExplicitAdoption: {
+                        await self.reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: true)
+                    }
+                )
             } else {
                 await self.refreshSnapshot()
             }

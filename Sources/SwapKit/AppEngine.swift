@@ -1059,6 +1059,15 @@ public actor AppEngine {
         return !Task.isCancelled
     }
 
+    /// Read-only check indicating whether live gateway reachability and disk-vs-live parity
+    /// hold so the UI may offer explicit user confirmation to adopt the current order.
+    public func canExplicitlyAdoptGatewayRoutingState() async -> Bool {
+        if let currentGatewayAccounts = gatewayAccounts {
+            return await currentGatewayAccounts.canExplicitlyAdoptRoutingState()
+        }
+        return false
+    }
+
     public func refreshResetCreditStatuses(aliases: Set<String>? = nil) async {
         await refreshResetCreditsAndEmitSnapshot(aliases: aliases)
     }
@@ -1558,7 +1567,9 @@ public actor AppEngine {
                 return nil
             } catch {
                 emit(.snapshotChanged)
-                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+                return (error as? GatewayCodexAccountsError)?.errorDescription
+                    ?? (error as? GatewayError)?.localizedDescription
+                    ?? "The gateway request failed."
             }
         }
         needsLoginNotified.remove(alias)
@@ -1588,7 +1599,9 @@ public actor AppEngine {
                 return nil
             } catch {
                 emit(.snapshotChanged)
-                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+                return (error as? GatewayCodexAccountsError)?.errorDescription
+                    ?? (error as? GatewayError)?.localizedDescription
+                    ?? "The gateway request failed."
             }
         } else {
             await store.setRoutingEnabled(alias, enabled: enabled)
