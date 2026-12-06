@@ -114,10 +114,16 @@ final class StandaloneCredentialRenewalTests: XCTestCase {
         async let secondResult = second.renew(fixture.account, store: fixture.store)
         let results = await [firstResult, secondResult]
 
-        XCTAssertTrue(results.allSatisfy {
-            if case .renewed = $0 { return true }
-            return false
-        })
+        // Report categories only; a renewed result can contain credential data.
+        let categories = results.map { result -> String in
+            switch result {
+            case .renewed: return "renewed"
+            case .notOwned: return "notOwned"
+            case .unavailable: return "unavailable"
+            case .invalidated: return "invalidated"
+            }
+        }
+        XCTAssertEqual(categories, ["renewed", "renewed"], "Both callers must observe renewal")
         let callCount = await stub.callCount()
         let stored = await fixture.store.account("standalone")
         XCTAssertEqual(callCount, 1)
