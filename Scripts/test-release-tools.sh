@@ -19,7 +19,6 @@ expect_failure() {
 cd "$ROOT"
 
 version="$(bash Scripts/version.sh VERSION)"
-[[ "$version" == "0.2.0" ]] || fail "expected VERSION 0.2.0, got $version"
 
 bash Scripts/test-version.sh
 bash Scripts/test-render-cask.sh
@@ -33,7 +32,7 @@ CODEXSWAP_BUNDLE_OPENCODE_PROXY="$bundle" DIST_DIR="$TMP/dist" BUILD_NUMBER=42 S
   CODEXSWAP_BUNDLE_OPENCODE_PROXY="$bundle" DIST_DIR="$TMP/dist" BUILD_NUMBER=42 Scripts/build-app.sh
 }
 plist="$TMP/dist/CodexSwap.app/Contents/Info.plist"
-[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "0.2.0" ]] || fail "bundle short version does not match VERSION"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" == "$version" ]] || fail "bundle short version does not match VERSION"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")" == "42" ]] || fail "bundle build number does not match BUILD_NUMBER"
 
 for binary in CodexSwap swapd codexswap-alpha-mcp codexswap-gateway; do
@@ -89,13 +88,20 @@ grep -Fq 'run_alpha_mcp_smoke "$APP/Contents/MacOS/codexswap-alpha-mcp"' Scripts
 grep -Fq 'alarm $seconds' Scripts/verify-release.sh \
   || fail "verify-release.sh Alpha MCP smoke must have a bounded timeout"
 
-expect_failure env RELEASE_TAG=v9.9.9 bash Scripts/package-release.sh --dry-run
+archive_name="CodexSwap-v${version}-macOS-universal.zip"
+archive_path="$(RELEASE_TAG="v$version" DIST_DIR="$TMP/dist" bash Scripts/package-release.sh --dry-run)"
+[[ "$archive_path" == "$TMP/dist/$archive_name" ]] || fail "archive name does not match VERSION"
+
+# Use a guaranteed different tag even when VERSION is 9.9.9.
+wrong_tag=v9.9.9
+if [[ "$wrong_tag" == "v$version" ]]; then wrong_tag=v0.0.0; fi
+expect_failure env RELEASE_TAG="$wrong_tag" bash Scripts/package-release.sh --dry-run
 expect_failure env -u APPLE_API_KEY_ID -u APPLE_API_ISSUER_ID -u APPLE_API_KEY_PATH bash Scripts/notarize-release.sh "$TMP/missing.zip"
 
-printf '%064d  CodexSwap-v0.2.0-macOS-universal.zip\n' 0 > "$TMP/release.sha256"
+printf '%064d  %s\n' 0 "$archive_name" > "$TMP/release.sha256"
 bash Scripts/render-cask.sh --checksum "$TMP/release.sha256" --output "$TMP/codexswap.rb"
 bash Scripts/verify-cask.sh "$TMP/codexswap.rb"
-grep -Fq 'version "0.2.0"' "$TMP/codexswap.rb" || fail "rendered cask version is wrong"
+grep -Fxq "  version \"$version\"" "$TMP/codexswap.rb" || fail "rendered cask version is wrong"
 grep -Fq 'sha256 "0000000000000000000000000000000000000000000000000000000000000000"' "$TMP/codexswap.rb" || fail "rendered cask checksum is wrong"
 grep -Fq 'app "CodexSwap.app"' "$TMP/codexswap.rb" || fail "rendered cask does not install the app"
 grep -Fq 'macos: :sonoma' "$TMP/codexswap.rb" || fail "rendered cask has the wrong macOS requirement"
