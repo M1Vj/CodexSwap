@@ -67,10 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cutoverCommands: Task<Void, Never>?
     private var cutoverActive = false
     private var pinToggleTask: Task<Void, Never>?
-    private var activePinEngineOp: Task<String?, Never>?
     private var rankingTask: Task<Void, Never>?
-    private var activeRankingEngineOp: Task<String?, Never>?
+    private let mutationLifecycle = EngineMutationLifecycleTracker()
     private var rankingCoalescer = RankingRequestCoalescer()
+    private var preparingToTerminate: Bool { mutationLifecycle.preparingToTerminate }
     private weak var activeRosterView: MenuAccountRosterView?
     private var pendingMenuRebuild = false
     private var snapshotRefreshTask: Task<Void, Never>?
@@ -81,7 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cutoverPromptActive = false
     private var cutoverProgress: Task<Void, Never>?
     private var quitBlockedAlertVisible = false
-    private var preparingToTerminate = false
     /// The engine owns the live store internally. This app-side handle uses the
     /// same default persistence path for settings-only writes until the engine
     /// exposes a dedicated usage-limit action. AccountStore serializes the
@@ -233,34 +232,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateCancel
         }
         if preparingToTerminate { return .terminateLater }
-        preparingToTerminate = true
+        let pendingEngineOps = mutationLifecycle.beginTermination()
         startupTask?.cancel()
         cutoverCommands?.cancel()
         pinToggleTask?.cancel()
         pinToggleTask = nil
-        let pendingPinOp = activePinEngineOp
-        pendingPinOp?.cancel()
         rankingTask?.cancel()
         rankingTask = nil
-        let pendingRankingOp = activeRankingEngineOp
-        pendingRankingOp?.cancel()
         rankingCoalescer.reset()
         gateway.cancelSignInForLifecycle()
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
         snapshotRefreshCoalescer.reset()
         cancelGatewayUsageAutoRefresh(clearAttempts: false)
-        let pendingEngineDrains: [Task<Void, Never>] = [pendingRankingOp, pendingPinOp].compactMap { op in
-            guard let op else { return nil }
-            return Task.detached { _ = await op.value }
-        }
         Task { @MainActor [weak self] in
-            let drainedInTime = await TerminationDrainCoordinator.awaitPendingTasks(pendingEngineDrains)
+            let drainOutcome = await TerminationDrainCoordinator.awaitPendingOperations(pendingEngineOps)
             guard let self else {
                 sender.reply(toApplicationShouldTerminate: true)
                 return
             }
-            if !drainedInTime {
+            switch drainOutcome {
+            case .clean:
+                await self.cutover.shutdownLocalProxyForTermination()
+                sender.reply(toApplicationShouldTerminate: true)
+            case .timedOut:
                 DiagnosticsLog.shared.record(
                     component: .app,
                     operation: .lifecycle,
@@ -268,66 +263,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     level: .error,
                     code: .timeout
                 )
-                self.preparingToTerminate = false
+                self.mutationLifecycle.cancelTermination()
                 sender.reply(toApplicationShouldTerminate: false)
                 self.showMenuActionError(
                     title: "Account update still finishing",
-                    message: "An in-flight account ranking rollback did not finish before the quit deadline. Wait a moment or refresh accounts, then try quitting again."
+                    message: "An in-flight account update did not finish before the quit deadline. Wait a moment or refresh accounts, then try quitting again."
                 )
-                return
+            case let .failed(errors):
+                DiagnosticsLog.shared.record(
+                    component: .app,
+                    operation: .lifecycle,
+                    outcome: .failed,
+                    level: .error
+                )
+                self.mutationLifecycle.cancelTermination()
+                await self.refreshSnapshot()
+                if self.latest.routingEngine == .gateway {
+                    self.gateway.refreshGatewayAccounts()
+                }
+                sender.reply(toApplicationShouldTerminate: false)
+                self.showMenuActionError(
+                    title: "Account update needs attention before quitting",
+                    message: errors.joined(separator: "\n")
+                )
             }
-            if self.activeRankingEngineOp == pendingRankingOp {
-                self.activeRankingEngineOp = nil
-            }
-            if self.activePinEngineOp == pendingPinOp {
-                self.activePinEngineOp = nil
-            }
-            await self.cutover.shutdownLocalProxyForTermination()
-            sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         let gatewaySupervisor = gateway.prepareForQuit()
+        let pendingEngineOps = mutationLifecycle.beginTermination()
         startupTask?.cancel()
         cutoverCommands?.cancel()
         cutoverProgress?.cancel()
         pinToggleTask?.cancel()
         pinToggleTask = nil
-        let pendingPinOp = activePinEngineOp
-        pendingPinOp?.cancel()
-        activePinEngineOp = nil
         rankingTask?.cancel()
         rankingTask = nil
-        let pendingRankingOp = activeRankingEngineOp
-        pendingRankingOp?.cancel()
-        activeRankingEngineOp = nil
         rankingCoalescer.reset()
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
         snapshotRefreshCoalescer.reset()
         cancelGatewayUsageAutoRefresh(clearAttempts: false)
-        let pendingEngineDrains: [Task<Void, Never>] = [pendingRankingOp, pendingPinOp].compactMap { op in
-            guard let op else { return nil }
-            return Task.detached { _ = await op.value }
-        }
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
         // Wait for any in-flight non-@MainActor engine rollback before stopping the gateway and local proxy.
         let sem = DispatchSemaphore(value: 0)
-        Task.detached { [engine, gatewaySupervisor, cutover, pendingEngineDrains] in
-            let drainedInTime = await TerminationDrainCoordinator.awaitPendingTasks(
-                pendingEngineDrains,
+        Task.detached { [engine, gatewaySupervisor, cutover, pendingEngineOps] in
+            let drainOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
+                pendingEngineOps,
                 timeoutNanoseconds: 2_500_000_000
             )
-            if !drainedInTime {
+            switch drainOutcome {
+            case .clean:
+                break
+            case .timedOut:
                 DiagnosticsLog.shared.record(
                     component: .app,
                     operation: .lifecycle,
                     outcome: .failed,
                     level: .error,
                     code: .timeout
+                )
+            case .failed:
+                DiagnosticsLog.shared.record(
+                    component: .app,
+                    operation: .lifecycle,
+                    outcome: .failed,
+                    level: .error
                 )
             }
             async let gatewayShutdown: Void = gatewaySupervisor.stop()
@@ -450,18 +454,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshotRefreshCoalescer.reset()
         let pendingAutoRefresh = gatewayUsageAutoRefreshTask
         cancelGatewayUsageAutoRefresh(clearAttempts: true)
-        pinToggleTask?.cancel()
-        activePinEngineOp?.cancel()
+        let pendingPin = pinToggleTask
+        pendingPin?.cancel()
         let pendingRanking = rankingTask
         pendingRanking?.cancel()
-        activeRankingEngineOp?.cancel()
         rankingTask = nil
         rankingCoalescer.reset()
+        let pendingEngineOps = mutationLifecycle.cancelAndSnapshotForCutover()
         await gateway.pauseForCutover()
         await pendingSnapshot?.value
         await pendingAutoRefresh?.value
-        await pinToggleTask?.value
+        await pendingPin?.value
         await pendingRanking?.value
+        for op in pendingEngineOps {
+            _ = await op.value
+        }
         cutoverProgress = startCutoverProgressUpdates()
         let result = await cutover.run(
             operation,
@@ -1598,9 +1605,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func togglePinnedAccountFromMenu(_ alias: String) {
-        guard !preparingToTerminate else { return }
+        guard !preparingToTerminate, !mutationLifecycle.hasInFlightOperation else { return }
         let expectedEngine = latest.routingEngine
-        let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil)
+        let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil || mutationLifecycle.hasInFlightOperation)
         guard gate.canBegin(
             engine: expectedEngine,
             cutoverActive: cutoverActive,
@@ -1612,14 +1619,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pinToggleTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.pinToggleTask = nil }
-            let op = Task.detached {
-                await engine.toggleStickyAccount(alias, expectedEngine: expectedEngine)
-            }
-            self.activePinEngineOp = op
+            guard let op = self.mutationLifecycle.launch(
+                cutoverActive: self.cutoverActive,
+                operation: {
+                    await engine.toggleStickyAccount(alias, expectedEngine: expectedEngine)
+                }
+            ) else { return }
             let errorMessage = await op.value
-            if self.activePinEngineOp == op {
-                self.activePinEngineOp = nil
-            }
             guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
             if errorMessage != nil {
                 self.menu.cancelTracking()
@@ -1665,7 +1671,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applyRanking(_ orderedAliases: [String], fromMenu: Bool) {
-        if preparingToTerminate {
+        // Fence new ranking mutations whenever termination is active OR a prior detached
+        // engine operation is still settling outside the active ranking drain loop.
+        let externallyFenced = preparingToTerminate || (rankingTask == nil && mutationLifecycle.hasInFlightOperation)
+        if externallyFenced {
             if fromMenu {
                 pendingMenuRebuild = false
                 rebuildMenu()
@@ -1714,18 +1723,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 while let next = self.rankingCoalescer.nextRequest(generation: generation) {
-                    guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
-                    let op = Task.detached {
-                        await engine.applyRanking(
-                            next.orderedAliases,
-                            expectedEngine: next.expectedEngine
-                        )
+                    guard let op = self.mutationLifecycle.launch(
+                        cutoverActive: self.cutoverActive,
+                        operation: {
+                            await engine.applyRanking(
+                                next.orderedAliases,
+                                expectedEngine: next.expectedEngine
+                            )
+                        }
+                    ) else {
+                        if next.fromMenu {
+                            self.rebuildMenu()
+                        }
+                        return
                     }
-                    self.activeRankingEngineOp = op
                     let errorMessage = await op.value
-                    if self.activeRankingEngineOp == op {
-                        self.activeRankingEngineOp = nil
-                    }
                     guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate,
                           self.rankingCoalescer.generation == generation else { return }
                     if errorMessage != nil && next.fromMenu {

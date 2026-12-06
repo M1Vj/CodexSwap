@@ -146,28 +146,91 @@ struct RankingRequestCoalescer: Equatable, Sendable {
     }
 }
 
+/// Outcome of draining in-flight engine mutation operations during quit.
+enum TerminationDrainOutcome: Equatable, Sendable {
+    case clean
+    case timedOut
+    case failed([String])
+}
+
+/// Tracks active non-`@MainActor` engine mutation operations (ranking and pin writes)
+/// so cutover and quit can drain them without main-thread deadlocks, fence conflicting
+/// mutations while a timed-out operation is still settling, and reject pre-start spawns
+/// when cancelled before the wrapper runs.
+@MainActor
+final class EngineMutationLifecycleTracker {
+    private var inFlightOps: [UUID: Task<String?, Never>] = [:]
+    private(set) var preparingToTerminate = false
+
+    var hasInFlightOperation: Bool { !inFlightOps.isEmpty }
+    var inFlightCount: Int { inFlightOps.count }
+
+    /// Spawns a detached non-`@MainActor` engine mutation only if caller is not cancelled,
+    /// cutover and termination are inactive, and no prior tracked mutation is still settling.
+    func launch(
+        cutoverActive: Bool,
+        isCallerCancelled: Bool = Task.isCancelled,
+        operation: @escaping @Sendable () async -> String?
+    ) -> Task<String?, Never>? {
+        guard !isCallerCancelled, !cutoverActive, !preparingToTerminate, inFlightOps.isEmpty else {
+            return nil
+        }
+        let id = UUID()
+        let task = Task.detached {
+            await operation()
+        }
+        inFlightOps[id] = task
+        Task { @MainActor [weak self] in
+            _ = await task.value
+            self?.inFlightOps.removeValue(forKey: id)
+        }
+        return task
+    }
+
+    func beginTermination() -> [Task<String?, Never>] {
+        preparingToTerminate = true
+        let ops = Array(inFlightOps.values)
+        for op in ops {
+            op.cancel()
+        }
+        return ops
+    }
+
+    func cancelTermination() {
+        preparingToTerminate = false
+    }
+
+    func cancelAndSnapshotForCutover() -> [Task<String?, Never>] {
+        let ops = Array(inFlightOps.values)
+        for op in ops {
+            op.cancel()
+        }
+        return ops
+    }
+}
+
 /// Awaits cancelled in-flight non-`@MainActor` mutation tasks (such as ranking rollback
 /// writes) before termination tears down the gateway or local proxy, bounded by a real
-/// deadline that returns immediately if a task remains unfinished.
+/// deadline that returns immediately if a task remains unfinished and propagates any
+/// non-nil failure/incomplete-rollback error messages.
 enum TerminationDrainCoordinator {
-    @discardableResult
-    static func awaitPendingTasks(
-        _ tasks: [Task<Void, Never>],
+    static func awaitPendingOperations(
+        _ ops: [Task<String?, Never>],
         timeoutNanoseconds: UInt64 = 5_000_000_000
-    ) async -> Bool {
-        guard !tasks.isEmpty else { return true }
+    ) async -> TerminationDrainOutcome {
+        guard !ops.isEmpty else { return .clean }
         final class Settler: @unchecked Sendable {
             private let lock = NSLock()
             private var settled = false
-            private var continuation: CheckedContinuation<Bool, Never>?
+            private var continuation: CheckedContinuation<TerminationDrainOutcome, Never>?
 
-            func install(_ continuation: CheckedContinuation<Bool, Never>) {
+            func install(_ continuation: CheckedContinuation<TerminationDrainOutcome, Never>) {
                 lock.lock()
                 self.continuation = continuation
                 lock.unlock()
             }
 
-            func settle(_ completedInTime: Bool) {
+            func settle(_ outcome: TerminationDrainOutcome) {
                 lock.lock()
                 guard !settled, let continuation = self.continuation else {
                     lock.unlock()
@@ -176,7 +239,7 @@ enum TerminationDrainCoordinator {
                 settled = true
                 self.continuation = nil
                 lock.unlock()
-                continuation.resume(returning: completedInTime)
+                continuation.resume(returning: outcome)
             }
         }
         let settler = Settler()
@@ -185,14 +248,17 @@ enum TerminationDrainCoordinator {
             let timerTask = Task.detached {
                 try? await Task.sleep(nanoseconds: timeoutNanoseconds)
                 guard !Task.isCancelled else { return }
-                settler.settle(false)
+                settler.settle(.timedOut)
             }
             Task.detached {
-                for task in tasks {
-                    await task.value
+                var errors: [String] = []
+                for op in ops {
+                    if let message = await op.value, !message.isEmpty {
+                        errors.append(message)
+                    }
                 }
                 timerTask.cancel()
-                settler.settle(true)
+                settler.settle(errors.isEmpty ? .clean : .failed(errors))
             }
         }
     }

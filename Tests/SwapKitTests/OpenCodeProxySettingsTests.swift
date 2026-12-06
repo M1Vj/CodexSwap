@@ -264,9 +264,58 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         XCTAssertEqual(models.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol", "gpt-5.6-sol"])
     }
 
-    func testStrippingPreservesGenuineSiblingAliasesAndStripsProvenanceIdentifiedLegacyClones() throws {
-        // 1. Two genuine versioned aliases sharing the same product display_name + description
-        //    (without clone markers or known dispatcher provenance) MUST be preserved intact.
+    func testStrippingPreservesGenuineCanonicalAndSiblingAliasesAndStripsProvenanceClones() throws {
+        // 1. Three-row genuine control: canonical `family` alongside `family-latest` and
+        //    `family-stable` sharing display_name, description, and even template metadata —
+        //    all three genuine rows MUST survive while ONLY the explicit marker clone is stripped.
+        let threeRowGenuinePlusMarkedClone: [String: Any] = [
+            "client_version": "0.101.0",
+            "models": [
+                [
+                    "slug": "family",
+                    "display_name": "Family",
+                    "description": "Shared family description.",
+                    "comp_hash": "abc123",
+                    "base_instructions": "Be concise.",
+                    "visibility": "list",
+                ],
+                [
+                    "slug": "family-latest",
+                    "display_name": "Family",
+                    "description": "Shared family description.",
+                    "comp_hash": "abc123",
+                    "base_instructions": "Be concise.",
+                    "visibility": "list",
+                ],
+                [
+                    "slug": "family-stable",
+                    "display_name": "Family",
+                    "description": "Shared family description.",
+                    "comp_hash": "abc123",
+                    "base_instructions": "Be concise.",
+                    "visibility": "list",
+                ],
+                [
+                    "slug": "marked-proxy-model",
+                    "display_name": "marked-proxy-model",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
+                    DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                    "visibility": "list",
+                    "list": true,
+                ],
+            ],
+        ]
+        let threeRowInput = try JSONSerialization.data(withJSONObject: threeRowGenuinePlusMarkedClone)
+        let threeRowResult = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: threeRowInput))
+        let threeRowRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: threeRowResult) as? [String: Any])
+        let threeRowModels = try XCTUnwrap(threeRowRoot["models"] as? [[String: Any]])
+        XCTAssertEqual(
+            threeRowModels.compactMap { $0["slug"] as? String },
+            ["family", "family-latest", "family-stable"],
+            "Canonical row + versioned aliases sharing label/description must all be preserved"
+        )
+
+        // 2. Two genuine sibling aliases without a canonical peer are also preserved intact.
         let genuineSiblings: [String: Any] = [
             "client_version": "0.101.0",
             "models": [
@@ -290,13 +339,38 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         let siblingResult = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: siblingInput))
         let siblingRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: siblingResult) as? [String: Any])
         let siblingModels = try XCTUnwrap(siblingRoot["models"] as? [[String: Any]])
-        XCTAssertEqual(
-            siblingModels.compactMap { $0["slug"] as? String },
-            ["family-latest", "family-stable"],
-            "Ambiguous genuine sibling aliases must never be erased without clone provenance"
-        )
+        XCTAssertEqual(siblingModels.compactMap { $0["slug"] as? String }, ["family-latest", "family-stable"])
 
-        // 2. Unmarked clone-only singleton without provenance stays untouched (fail-safe),
+        // 3. Exact legacy byte-clone carrying internal Codex template fields (mirroring pre-PR
+        //    Gateway/models.json) strips cleanly alongside canonical peer, while an unrelated
+        //    genuine entry sharing only display_name + description without template clone proof survives.
+        let legacyTemplateVsGenuine: [String: Any] = [
+            "models": [
+                [
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "description": "Latest frontier coding model.",
+                    "comp_hash": "hash-sol",
+                    "base_instructions": "You are Codex.",
+                    "visibility": "list",
+                ],
+                [
+                    "slug": "big-pickle",
+                    "display_name": "GPT-6.2-Sol",
+                    "description": "Latest frontier coding model.",
+                    "comp_hash": "hash-sol",
+                    "base_instructions": "You are Codex.",
+                    "visibility": "list",
+                ],
+            ],
+        ]
+        let legacyTemplateInput = try JSONSerialization.data(withJSONObject: legacyTemplateVsGenuine)
+        let legacyTemplateStripped = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: legacyTemplateInput))
+        let legacyTemplateRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: legacyTemplateStripped) as? [String: Any])
+        let legacyTemplateModels = try XCTUnwrap(legacyTemplateRoot["models"] as? [[String: Any]])
+        XCTAssertEqual(legacyTemplateModels.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol"])
+
+        // 4. Unmarked clone-only singleton without provenance stays untouched (fail-safe),
         //    while passing trusted knownDispatcherSlugs strips it cleanly to an empty catalog.
         let singleLegacyOnly: [String: Any] = [
             "client_version": "0.101.0",
@@ -521,8 +595,8 @@ final class OpenCodeProxySettingsTests: XCTestCase {
 
         let mixedPayload = try JSONSerialization.data(withJSONObject: [
             "models": [
-                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
-                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship", "comp_hash": "hash-sol"],
+                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship", "comp_hash": "hash-sol"],
                 [
                     "slug": "deepseek-v4.1-flash-free",
                     "display_name": "deepseek-v4.1-flash-free",
@@ -569,6 +643,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
                     "display_name": "GPT-6.2-Sol",
                     "description": "Flagship Codex model",
                     "visibility": "list",
+                    "list": true,
                 ],
                 [
                     "slug": "deepseek-v4.1-flash-free",
@@ -613,8 +688,8 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         let modelsURL = dir.appendingPathComponent("models.json")
         let polluted: [String: Any] = [
             "models": [
-                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
-                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship", "comp_hash": "hash-sol"],
+                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship", "comp_hash": "hash-sol"],
                 [
                     "slug": "deepseek-v4.1-flash-free",
                     "description": DispatcherUpstream.dispatcherCloneDescription,
@@ -674,8 +749,8 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         let modelsFile = gatewayDir.appendingPathComponent("models.json")
         let mixed: [String: Any] = [
             "models": [
-                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
-                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship", "comp_hash": "hash-sol"],
+                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship", "comp_hash": "hash-sol"],
                 [
                     "slug": "deepseek-v4.1-flash-free",
                     "description": DispatcherUpstream.dispatcherCloneDescription,

@@ -284,21 +284,53 @@ public struct DispatcherUpstream: Sendable {
         return try? JSONSerialization.data(withJSONObject: root)
     }
 
-    private struct LegacyCloneFingerprint: Hashable {
-        let displayName: String
-        let description: String
+    private struct LegacyTemplateSignature: Hashable {
+        let canonicalSlugLowercased: String
+        let normalizedTemplateJSON: Data
+        let canonicalHasListTrue: Bool
+        let hasInternalTemplateFields: Bool
     }
+
+    private static let internalTemplateMetadataKeys: Set<String> = [
+        "base_instructions",
+        "comp_hash",
+        "supported_reasoning_levels",
+    ]
 
     private static func normalizedAlphanumericLowercase(_ value: String) -> String {
         String(value.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
-    /// Removes dispatcher-cloned entries (both marker-tagged and legacy template-cloned
-    /// entries whose `display_name` + `description` duplicate a canonical matching-slug
-    /// model) from a Codex `/models` catalog payload. Returns `nil` for malformed or empty
-    /// payloads, returns `catalogData` untouched if zero entries were removed, and returns
-    /// an empty sanitized catalog (`models: []`, preserving any other top-level JSON fields)
-    /// when every model entry was a dispatcher clone.
+    private static func normalizedTemplateBody(for entry: [String: Any]) -> Data? {
+        var stripped = entry
+        stripped.removeValue(forKey: "slug")
+        stripped.removeValue(forKey: "list")
+        stripped.removeValue(forKey: "visibility")
+        return try? JSONSerialization.data(withJSONObject: stripped, options: [.sortedKeys])
+    }
+
+    private static func isVersionedAlias(_ slugLowercased: String, of canonicalSlugLowercased: String) -> Bool {
+        guard slugLowercased.hasPrefix(canonicalSlugLowercased),
+              slugLowercased.count > canonicalSlugLowercased.count else {
+            return false
+        }
+        let nextChar = slugLowercased[slugLowercased.index(slugLowercased.startIndex, offsetBy: canonicalSlugLowercased.count)]
+        return nextChar == "-" || nextChar == "_" || nextChar == "." || nextChar == "/" || nextChar == ":"
+    }
+
+    /// Removes dispatcher-cloned entries from a Codex `/models` catalog payload using:
+    /// 1. Explicit clone provenance (`dispatcherCloneMarkerKey == true` or `dispatcherCloneDescription`),
+    /// 2. Trusted dispatcher slug provenance (`knownDispatcherSlugs`), or
+    /// 3. Exact legacy template-clone matching (pre-marker entries whose entire non-slug/list/visibility
+    ///    payload is byte-for-byte identical to a canonical peer, whose slug is not a versioned alias of
+    ///    that peer, and that either carry a synthetic `list: true` flag absent on the peer or duplicate
+    ///    internal Codex template metadata such as `comp_hash`/`base_instructions`).
+    ///
+    /// Genuine versioned aliases (including a 3-row `family` / `family-latest` / `family-stable` set
+    /// sharing a display name and description) are preserved intact. Returns `nil` for malformed or empty
+    /// payloads, returns `catalogData` untouched if zero entries were removed, and returns an empty
+    /// sanitized catalog (`models: []`, preserving any other top-level JSON fields) when every model
+    /// entry was a clone.
     public static func strippingClonedDispatcherEntries(
         from catalogData: Data,
         knownDispatcherSlugs: Set<String> = []
@@ -315,7 +347,7 @@ public struct DispatcherUpstream: Sendable {
                 .filter { !$0.isEmpty }
         )
 
-        var canonicalFingerprints: Set<LegacyCloneFingerprint> = []
+        var canonicalTemplatesByBody: [Data: [LegacyTemplateSignature]] = [:]
 
         for entry in models {
             let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
@@ -323,15 +355,17 @@ public struct DispatcherUpstream: Sendable {
             guard !isExplicitClone else { continue }
             let slug = (entry["slug"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let displayName = (entry["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let description = (entry["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let normSlug = normalizedAlphanumericLowercase(slug)
             let normDisplayName = normalizedAlphanumericLowercase(displayName)
-            guard !normSlug.isEmpty, normSlug == normDisplayName else { continue }
-            if !displayName.isEmpty, !description.isEmpty {
-                canonicalFingerprints.insert(
-                    LegacyCloneFingerprint(displayName: displayName, description: description)
-                )
-            }
+            guard !normSlug.isEmpty, normSlug == normDisplayName,
+                  let body = normalizedTemplateBody(for: entry) else { continue }
+            let signature = LegacyTemplateSignature(
+                canonicalSlugLowercased: slug.lowercased(),
+                normalizedTemplateJSON: body,
+                canonicalHasListTrue: (entry["list"] as? Bool) == true,
+                hasInternalTemplateFields: internalTemplateMetadataKeys.contains { entry[$0] != nil }
+            )
+            canonicalTemplatesByBody[body, default: []].append(signature)
         }
 
         let filtered = models.filter { entry in
@@ -341,20 +375,29 @@ public struct DispatcherUpstream: Sendable {
 
             let slug = (entry["slug"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let displayName = (entry["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let description = (entry["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let normSlug = normalizedAlphanumericLowercase(slug)
             let normDisplayName = normalizedAlphanumericLowercase(displayName)
             if !normSlug.isEmpty, normSlug == normDisplayName {
                 return true
             }
 
-            if !slug.isEmpty, normalizedKnownSlugs.contains(slug.lowercased()) {
+            let slugLower = slug.lowercased()
+            if !slugLower.isEmpty, normalizedKnownSlugs.contains(slugLower) {
                 return false
             }
 
-            if !displayName.isEmpty, !description.isEmpty {
-                let fp = LegacyCloneFingerprint(displayName: displayName, description: description)
-                if canonicalFingerprints.contains(fp) {
+            if !slugLower.isEmpty,
+               let body = normalizedTemplateBody(for: entry),
+               let matchingPeers = canonicalTemplatesByBody[body] {
+                let entryHasSyntheticListTrue = (entry["list"] as? Bool) == true
+                let isLegacyTemplateClone = matchingPeers.contains { peer in
+                    guard !Self.isVersionedAlias(slugLower, of: peer.canonicalSlugLowercased) else {
+                        return false
+                    }
+                    let hasSyntheticListMismatch = entryHasSyntheticListTrue && !peer.canonicalHasListTrue
+                    return hasSyntheticListMismatch || peer.hasInternalTemplateFields
+                }
+                if isLegacyTemplateClone {
                     return false
                 }
             }

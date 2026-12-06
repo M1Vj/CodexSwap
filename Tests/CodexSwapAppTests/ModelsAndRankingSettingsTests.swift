@@ -235,7 +235,8 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         )
     }
 
-    func testTerminationDrainCoordinatorAwaitsDelayedRankingRollbackAndEnforcesTrueDeadline() async {
+    @MainActor
+    func testTerminationDrainAndMutationLifecycleEnforceDeadlineFailurePropagationFencingAndPreStartCancel() async throws {
         final class Timeline: @unchecked Sendable {
             private let lock = NSLock()
             private var entries: [String] = []
@@ -245,6 +246,12 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
             func snapshot() -> [String] {
                 lock.lock(); defer { lock.unlock() }; return entries
             }
+        }
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func increment() { lock.lock(); count += 1; lock.unlock() }
+            var value: Int { lock.lock(); defer { lock.unlock() }; return count }
         }
         final class Gate: @unchecked Sendable {
             private let lock = NSLock()
@@ -283,43 +290,117 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
             }
         }
 
-        // 1. Delayed non-@MainActor rollback completes BEFORE shutdown runs.
+        // 1. Delayed rollback inside an inner uncancelled detached task (mirroring GatewayCodexAccounts)
+        //    completes cleanly BEFORE shutdown runs.
+        let cleanTracker = EngineMutationLifecycleTracker()
         let timeline = Timeline()
-        let rankingEngineOp = Task.detached {
-            try? await Task.sleep(nanoseconds: 60_000_000)
-            timeline.append("rollback-complete")
-        }
-        rankingEngineOp.cancel()
-        let drain = Task.detached { await rankingEngineOp.value }
-
-        let finishedInTime = await TerminationDrainCoordinator.awaitPendingTasks(
-            [drain],
+        let op1 = try XCTUnwrap(cleanTracker.launch(cutoverActive: false) {
+            await Task.detached {
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                timeline.append("rollback-complete")
+            }.value
+            return nil
+        })
+        let cleanOps = cleanTracker.beginTermination()
+        XCTAssertEqual(cleanOps.count, 1)
+        let startedClean = Date()
+        let cleanOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
+            cleanOps,
             timeoutNanoseconds: 2_000_000_000
         )
+        let cleanElapsed = Date().timeIntervalSince(startedClean)
         timeline.append("gateway-stop")
-        XCTAssertTrue(finishedInTime)
+        XCTAssertEqual(cleanOutcome, .clean)
+        XCTAssertGreaterThanOrEqual(cleanElapsed, 0.04, "Must genuinely await inner uncancelled rollback")
         XCTAssertEqual(timeline.snapshot(), ["rollback-complete", "gateway-stop"])
+        _ = await op1.value
 
-        // 2. Real bounded deadline returns IMMEDIATELY while an intentionally held mutation
-        //    is still unfinished, then lets the gate release cleanly afterwards.
+        // 2. Incomplete rollback finishing BEFORE the deadline propagates `.failed([message])`
+        //    so quit is cancelled and recovery error is surfaced (never silently `.clean`).
+        let failedTracker = EngineMutationLifecycleTracker()
+        let incompleteMsg = "Account ranking failed and partial priority changes could not be rolled back for alpha."
+        let failOp = try XCTUnwrap(failedTracker.launch(cutoverActive: false) {
+            await Task.detached {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }.value
+            return incompleteMsg
+        })
+        let failOps = failedTracker.beginTermination()
+        let failOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
+            failOps,
+            timeoutNanoseconds: 2_000_000_000
+        )
+        XCTAssertEqual(failOutcome, .failed([incompleteMsg]))
+        _ = await failOp.value
+
+        // 3. Timed-out quit returns `.timedOut` promptly while held mutation stays unfinished,
+        //    keeps the original handle tracked, fences new pin/rank work, lets cutover await it,
+        //    and lets a retry quit drain the exact same handle once released.
+        let fencedTracker = EngineMutationLifecycleTracker()
         let gate = Gate()
-        let heldTask = Task.detached {
+        let fencedCounter = Counter()
+        let heldOp = try XCTUnwrap(fencedTracker.launch(cutoverActive: false) {
             await gate.waitUntilReleased()
             gate.markFinished()
-        }
+            return nil
+        })
+
+        let firstQuitOps = fencedTracker.beginTermination()
         let startedAt = Date()
-        let timedOut = await TerminationDrainCoordinator.awaitPendingTasks(
-            [heldTask],
+        let timeoutOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
+            firstQuitOps,
             timeoutNanoseconds: 50_000_000
         )
         let elapsed = Date().timeIntervalSince(startedAt)
 
-        XCTAssertFalse(timedOut, "Deadline must report false when held task has not finished")
+        XCTAssertEqual(timeoutOutcome, .timedOut)
         XCTAssertLessThan(elapsed, 0.5, "Deadline must return promptly without waiting for held task (took \(elapsed)s)")
         XCTAssertFalse(gate.isFinished, "Held mutation must still be unfinished at deadline return")
+
+        // Quit cancels after timeout, reopening UI — original handle must STILL fence new mutations.
+        fencedTracker.cancelTermination()
+        XCTAssertTrue(fencedTracker.hasInFlightOperation)
+        XCTAssertEqual(fencedTracker.inFlightCount, 1)
+        let fencedAttempt = fencedTracker.launch(cutoverActive: false) {
+            fencedCounter.increment()
+            return nil
+        }
+        XCTAssertNil(fencedAttempt, "Conflicting pin/rank work must be fenced until timed-out op finishes")
+        XCTAssertEqual(fencedCounter.value, 0)
+
+        // Cutover snapshot still observes the exact original held op.
+        XCTAssertEqual(fencedTracker.cancelAndSnapshotForCutover().count, 1)
+
+        // Second quit drains the SAME original held op once released.
+        let retryQuitOps = fencedTracker.beginTermination()
+        XCTAssertEqual(retryQuitOps.count, 1)
         gate.release()
-        await heldTask.value
+        let retryOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
+            retryQuitOps,
+            timeoutNanoseconds: 1_000_000_000
+        )
+        XCTAssertEqual(retryOutcome, .clean)
         XCTAssertTrue(gate.isFinished)
+        _ = await heldOp.value
+        // Allow MainActor cleanup task to clear the finished op entry.
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertFalse(fencedTracker.hasInFlightOperation)
+
+        // 4. Pre-start cancellation before first @MainActor tick produces ZERO engine calls.
+        let preCancelTracker = EngineMutationLifecycleTracker()
+        let preCancelCalls = Counter()
+        let queuedPinWrapper = Task { @MainActor in
+            guard let op = preCancelTracker.launch(cutoverActive: false, operation: {
+                preCancelCalls.increment()
+                return nil
+            }) else { return }
+            _ = await op.value
+        }
+        queuedPinWrapper.cancel()
+        _ = preCancelTracker.beginTermination()
+        await queuedPinWrapper.value
+        XCTAssertEqual(preCancelCalls.value, 0, "Cancelled pre-start pin wrapper must never invoke the engine")
     }
 
     func testTerminationDrainCoordinatorCompletesDetachedRollbackWhileMainThreadBlocks() {
@@ -337,17 +418,18 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         // a detached task awaits a non-@MainActor engine rollback before stopping the gateway.
         let sem = DispatchSemaphore(value: 0)
         let detachedTimeline = Timeline()
-        let detachedOp = Task.detached {
+        let detachedOp = Task<String?, Never>.detached {
             try? await Task.sleep(nanoseconds: 40_000_000)
             detachedTimeline.append("detached-rollback-done")
+            return nil
         }
         let startedBlocked = Date()
         Task.detached {
-            let ok = await TerminationDrainCoordinator.awaitPendingTasks(
+            let outcome = await TerminationDrainCoordinator.awaitPendingOperations(
                 [detachedOp],
                 timeoutNanoseconds: 1_500_000_000
             )
-            if ok {
+            if outcome == .clean {
                 detachedTimeline.append("gateway-stopped")
             }
             sem.signal()
