@@ -401,7 +401,8 @@ public actor GatewaySupervisor {
                 let client = try CLIProxyAPIClient(
                     configuration: settings.connection, managementKey: key, embeddedInstanceSecret: instance.secret
                 )
-                let knownSlugs = await DispatcherCatalogCache.shared.probeKnownDispatcherSlugs()
+                // Use cached dispatcher provenance only (zero network requests when OpenCode Proxy is disabled).
+                let knownSlugs = await DispatcherCatalogCache.shared.cachedKnownDispatcherSlugs()
                 _ = try? sanitizeExistingModelCatalogIfNeeded(knownDispatcherSlugs: knownSlugs)
                 let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
                 process = child

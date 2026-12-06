@@ -310,14 +310,16 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         )
         let cleanElapsed = Date().timeIntervalSince(startedClean)
         timeline.append("gateway-stop")
-        XCTAssertEqual(cleanOutcome, .clean)
+        guard case .clean = cleanOutcome else {
+            return XCTFail("Expected .clean drain outcome")
+        }
         XCTAssertGreaterThanOrEqual(cleanElapsed, 0.04, "Must genuinely await inner uncancelled rollback")
         XCTAssertEqual(timeline.snapshot(), ["rollback-complete", "gateway-stop"])
-        _ = await op1.value
+        _ = await op1.task.value
 
         // 2. Pre-deadline incomplete rollback delivers `replyToTerminate(false)` BEFORE any
-        //    held async snapshot refresh completes, and keeps `preparingToTerminate == true`
-        //    until refusal is delivered so no repeated quit can race ahead of refusal.
+        //    held async snapshot refresh completes, keeps `preparingToTerminate == true`
+        //    until refusal is delivered, and retains the recovery gate until explicitly reconciled.
         let failedTracker = EngineMutationLifecycleTracker()
         let incompleteMsg = "Account ranking failed and partial priority changes could not be rolled back for alpha."
         let failOp = try XCTUnwrap(failedTracker.launch(cutoverActive: false) {
@@ -358,14 +360,23 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertFalse(failedTracker.preparingToTerminate)
         // Refusal was already delivered while async snapshot refresh is still held!
         XCTAssertEqual(failTimeline.snapshot(), ["replied-false", "alert-shown"])
+        XCTAssertTrue(failedTracker.hasUnresolvedRecoveryErrors, "Displaying recovery error must NOT clear recovery gate")
         heldRefreshGate.release()
         await refreshTask?.value
         XCTAssertEqual(failTimeline.snapshot(), ["replied-false", "alert-shown", "refresh-finished"])
-        _ = await failOp.value
+        _ = await failOp.task.value
 
-        // 3. Timed-out quit -> held op later finishes with incomplete rollback -> its handle
-        //    disappears (`inFlightCount == 0`) -> retry quit STILL detects retained recovery error
-        //    and blocks teardown instead of taking `.clean`!
+        // Authoritative reconciliation clears the gate, and yielding afterwards proves ZERO
+        // ghost re-insertion from `launch()`'s completion observer!
+        let failEpoch = try XCTUnwrap(failedTracker.beginAuthoritativeReconciliation())
+        XCTAssertTrue(failedTracker.completeAuthoritativeReconciliation(epoch: failEpoch, succeeded: true))
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertFalse(failedTracker.hasUnresolvedRecoveryErrors, "Completion observer must not re-insert claimed error")
+
+        // 3. Timed-out quit -> held op finishes late with incomplete rollback -> handle disappears ->
+        //    BOTH consecutive quit attempts AND an alternating cutover attempt AND conflicting
+        //    pin/rank launches ALL stay blocked until authoritative reconciliation succeeds!
         let lateFailTracker = EngineMutationLifecycleTracker()
         let lateGate = Gate()
         let lateErrMsg = "Partial rollback failure for team-work."
@@ -400,33 +411,80 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         })
         XCTAssertEqual(fencedCounter.value, 0)
 
-        // Now release held op with incomplete rollback error and wait until its handle is gone.
+        // Release held op with incomplete rollback error and wait until its handle is gone.
         lateGate.release()
-        _ = await lateOp.value
+        _ = await lateOp.task.value
         await Task.yield()
         try await Task.sleep(nanoseconds: 25_000_000)
         XCTAssertEqual(lateFailTracker.inFlightCount, 0, "Handle is gone after op finishes")
         XCTAssertTrue(lateFailTracker.hasUnresolvedRecoveryErrors, "Unresolved recovery error must persist")
 
-        // Retry quit sees 0 running handles yet STILL blocks teardown with `.failed([lateErrMsg])`!
-        let retryPending = lateFailTracker.beginTermination()
-        XCTAssertTrue(retryPending.isEmpty)
-        var retryReplies: [Bool] = []
-        var retrySurfacedErrors: [String] = []
-        let retryOutcome = await lateFailTracker.settleQuit(
-            pendingOps: retryPending,
+        // Retry quit #1 (unreconciled) -> blocks teardown!
+        let retry1Pending = lateFailTracker.beginTermination()
+        XCTAssertTrue(retry1Pending.isEmpty)
+        var retry1Replies: [Bool] = []
+        let retry1Outcome = await lateFailTracker.settleQuit(
+            pendingOps: retry1Pending,
             timeoutNanoseconds: 1_000_000_000,
-            replyToTerminate: { retryReplies.append($0) },
-            onCleanBeforeReply: { XCTFail("Late failed rollback must block retry quit") },
+            replyToTerminate: { retry1Replies.append($0) },
+            onCleanBeforeReply: { XCTFail("Unreconciled recovery error must block retry quit #1") },
             onTimedOutAfterRefusal: { XCTFail("Should surface retained failure, not timeout") },
-            onFailedAfterRefusal: { retrySurfacedErrors = $0 }
+            onFailedAfterRefusal: { _ in }
         )
-        XCTAssertEqual(retryOutcome, .failed([lateErrMsg]))
-        XCTAssertEqual(retryReplies, [false])
-        XCTAssertEqual(retrySurfacedErrors, [lateErrMsg])
+        XCTAssertEqual(retry1Outcome, .failed([lateErrMsg]))
+        XCTAssertEqual(retry1Replies, [false])
+
+        // Retry quit #2 (STILL unreconciled!) -> MUST STILL block teardown!
+        let retry2Pending = lateFailTracker.beginTermination()
+        var retry2Replies: [Bool] = []
+        let retry2Outcome = await lateFailTracker.settleQuit(
+            pendingOps: retry2Pending,
+            timeoutNanoseconds: 1_000_000_000,
+            replyToTerminate: { retry2Replies.append($0) },
+            onCleanBeforeReply: { XCTFail("Showing the error once must NOT clear recovery gate for retry quit #2") },
+            onTimedOutAfterRefusal: { XCTFail("Should surface retained failure, not timeout") },
+            onFailedAfterRefusal: { _ in }
+        )
+        XCTAssertEqual(retry2Outcome, .failed([lateErrMsg]))
+        XCTAssertEqual(retry2Replies, [false])
+
+        // Alternating cutover attempt (STILL unreconciled!) -> MUST STILL abort with 0 cutover calls!
+        let altCutoverPending = lateFailTracker.cancelAndSnapshotForCutover()
+        let altCutoverErrors = await lateFailTracker.drainAndCheckCutoverPrecondition(pendingOps: altCutoverPending)
+        XCTAssertEqual(altCutoverErrors, [lateErrMsg])
+
+        // Conflicting mutation launch while unreconciled -> STILL fenced!
+        XCTAssertNil(lateFailTracker.launch(cutoverActive: false) {
+            fencedCounter.increment()
+            return nil
+        })
+        XCTAssertEqual(fencedCounter.value, 0)
+
+        // Failed reconciliation keeps everything blocked; successful reconciliation unlocks quit, cutover & launches!
+        let lateEpoch = try XCTUnwrap(lateFailTracker.beginAuthoritativeReconciliation())
+        XCTAssertFalse(lateFailTracker.completeAuthoritativeReconciliation(epoch: lateEpoch, succeeded: false))
+        XCTAssertTrue(lateFailTracker.hasUnresolvedRecoveryErrors)
+
+        XCTAssertTrue(lateFailTracker.completeAuthoritativeReconciliation(epoch: lateEpoch, succeeded: true))
+        XCTAssertFalse(lateFailTracker.hasUnresolvedRecoveryErrors)
+        let unlockedCutoverErrors = await lateFailTracker.drainAndCheckCutoverPrecondition(
+            pendingOps: lateFailTracker.cancelAndSnapshotForCutover()
+        )
+        XCTAssertTrue(unlockedCutoverErrors.isEmpty)
+        var cleanAfterRecoveryReplies: [Bool] = []
+        let cleanAfterRecoveryOutcome = await lateFailTracker.settleQuit(
+            pendingOps: lateFailTracker.beginTermination(),
+            timeoutNanoseconds: 1_000_000_000,
+            replyToTerminate: { cleanAfterRecoveryReplies.append($0) },
+            onCleanBeforeReply: {},
+            onTimedOutAfterRefusal: { XCTFail("Should succeed cleanly after reconciliation") },
+            onFailedAfterRefusal: { _ in XCTFail("Should succeed cleanly after reconciliation") }
+        )
+        XCTAssertEqual(cleanAfterRecoveryOutcome, .clean)
+        XCTAssertEqual(cleanAfterRecoveryReplies, [true])
 
         // 4. Cutover precondition aborts with ZERO cutover.run calls when a held op finishes
-        //    with an incomplete rollback error.
+        //    with an incomplete rollback error, and after reconciliation no ghost error re-appears.
         let cutoverTracker = EngineMutationLifecycleTracker()
         let cutoverGate = Gate()
         let cutoverErr = "Incomplete ranking rollback for plus-work."
@@ -444,7 +502,12 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         }
         XCTAssertEqual(cutoverBlockingErrors, [cutoverErr])
         XCTAssertEqual(cutoverRunCount, 0, "Cutover must not run after an incomplete rollback")
-        _ = await cutoverOp.value
+        _ = await cutoverOp.task.value
+        let cutoverEpoch = try XCTUnwrap(cutoverTracker.beginAuthoritativeReconciliation())
+        XCTAssertTrue(cutoverTracker.completeAuthoritativeReconciliation(epoch: cutoverEpoch, succeeded: true))
+        await Task.yield()
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertFalse(cutoverTracker.hasUnresolvedRecoveryErrors, "Observer must not ghost-reinsert claimed cutover error")
 
         // 5. Pre-start cancellation before first @MainActor tick produces ZERO engine calls.
         let preCancelTracker = EngineMutationLifecycleTracker()
@@ -454,7 +517,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
                 preCancelCalls.increment()
                 return nil
             }) else { return }
-            _ = await op.value
+            _ = await op.task.value
         }
         queuedPinWrapper.cancel()
         _ = preCancelTracker.beginTermination()
@@ -477,18 +540,21 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         // a detached task awaits a non-@MainActor engine rollback before stopping the gateway.
         let sem = DispatchSemaphore(value: 0)
         let detachedTimeline = Timeline()
-        let detachedOp = Task<String?, Never>.detached {
-            try? await Task.sleep(nanoseconds: 40_000_000)
-            detachedTimeline.append("detached-rollback-done")
-            return nil
-        }
+        let detachedOp = TrackedEngineOperation(
+            id: UUID(),
+            task: Task<String?, Never>.detached {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                detachedTimeline.append("detached-rollback-done")
+                return nil
+            }
+        )
         let startedBlocked = Date()
         Task.detached {
             let outcome = await TerminationDrainCoordinator.awaitPendingOperations(
                 [detachedOp],
                 timeoutNanoseconds: 1_500_000_000
             )
-            if outcome == .clean {
+            if case .clean = outcome {
                 detachedTimeline.append("gateway-stopped")
             }
             sem.signal()

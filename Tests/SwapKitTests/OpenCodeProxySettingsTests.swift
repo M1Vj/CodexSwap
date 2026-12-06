@@ -333,6 +333,39 @@ final class OpenCodeProxySettingsTests: XCTestCase {
             "Canonical row plus both prefixed and non-prefixed genuine aliases must all be preserved"
         )
 
+        // 1b. Differing-`list` genuine pair: hidden/unlisted canonical `family` alongside a
+        //     genuine listed `latest-family` (`list: true`) sharing identical other fields and
+        //     empty knownDispatcherSlugs — BOTH MUST be preserved (`list: true` is not provenance).
+        let differingListPair: [String: Any] = [
+            "models": [
+                [
+                    "slug": "family",
+                    "display_name": "Family",
+                    "description": "Shared family description.",
+                    "comp_hash": "abc123",
+                    "visibility": "hide",
+                    "list": NSNull(),
+                ],
+                [
+                    "slug": "latest-family",
+                    "display_name": "Family",
+                    "description": "Shared family description.",
+                    "comp_hash": "abc123",
+                    "visibility": "list",
+                    "list": true,
+                ],
+            ],
+        ]
+        let diffListInput = try JSONSerialization.data(withJSONObject: differingListPair)
+        let diffListResult = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: diffListInput))
+        let diffListRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: diffListResult) as? [String: Any])
+        let diffListModels = try XCTUnwrap(diffListRoot["models"] as? [[String: Any]])
+        XCTAssertEqual(
+            diffListModels.compactMap { $0["slug"] as? String },
+            ["family", "latest-family"],
+            "Differing list flag without clone provenance must never erase genuine aliases"
+        )
+
         // 2. Unmarked clone-only entry without provenance stays untouched (fail-safe against
         //    deleting genuine aliases), while passing trusted knownDispatcherSlugs strips it cleanly.
         let singleLegacyOnly: [String: Any] = [
@@ -749,13 +782,62 @@ final class OpenCodeProxySettingsTests: XCTestCase {
 
     // MARK: - ProxyServer catalog sanitization when OpenCode Proxy is disabled
 
+    func testDispatcherCatalogCacheKnownSlugsFailClosedAndSubtractGenuineCodexSlugs() async throws {
+        let server = LocalTestHTTPServer(
+            responseBody: #"{"object":"list","data":[{"id":"gpt-6.2-sol"},{"id":"big-pickle"},{"id":"deepseek-v4.1-flash-free"}]}"#
+        )
+        let url = try await server.start()
+
+        // 1. Empty / unloaded CodexCatalogSlugCache -> BOTH cachedKnownDispatcherSlugs()
+        //    and probeKnownDispatcherSlugs() fail closed (`[]`) even when dispatcher advertises models.
+        let emptyCodexCache = CodexCatalogSlugCache(loader: { [] })
+        let failClosedCache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: url.absoluteString),
+            codexSlugs: emptyCodexCache
+        )
+        _ = await failClosedCache.liveRosterSnapshot(httpClient: HTTPClient.shared)
+        let cachedWhileEmpty = await failClosedCache.cachedKnownDispatcherSlugs()
+        XCTAssertTrue(cachedWhileEmpty.isEmpty, "cachedKnownDispatcherSlugs must fail closed when Codex slugs are unavailable")
+        let probedWhileEmpty = await failClosedCache.probeKnownDispatcherSlugs(httpClient: HTTPClient.shared)
+        XCTAssertTrue(probedWhileEmpty.isEmpty, "probeKnownDispatcherSlugs must fail closed when Codex slugs are unavailable")
+
+        // 2. Loaded CodexCatalogSlugCache -> colliding genuine Codex slug ("gpt-6.2-sol") is
+        //    subtracted from BOTH cachedKnownDispatcherSlugs() and probeKnownDispatcherSlugs().
+        let loadedCodexCache = CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+        let cache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: url.absoluteString),
+            codexSlugs: loadedCodexCache
+        )
+        // Before Codex slugs load, peekSlugs() is empty so cachedKnownDispatcherSlugs fails closed.
+        _ = await cache.liveRosterSnapshot(httpClient: HTTPClient.shared)
+        let cachedBeforeCodexLoad = await cache.cachedKnownDispatcherSlugs()
+        XCTAssertTrue(cachedBeforeCodexLoad.isEmpty)
+
+        // Load Codex slugs -> cachedKnownDispatcherSlugs & probeKnownDispatcherSlugs exclude gpt-6.2-sol.
+        _ = await cache.knownCodexSlugs()
+        let cachedAfterCodexLoad = await cache.cachedKnownDispatcherSlugs()
+        XCTAssertEqual(cachedAfterCodexLoad, Set(["big-pickle", "deepseek-v4.1-flash-free"]))
+
+        let probedOnline = await cache.probeKnownDispatcherSlugs(httpClient: HTTPClient.shared)
+        XCTAssertEqual(probedOnline, Set(["big-pickle", "deepseek-v4.1-flash-free"]))
+
+        // 3. Offline fallback: stop dispatcher server & invalidate cache -> probeKnownDispatcherSlugs
+        //    falls back cleanly to everSeenDispatcherSlugs minus genuine Codex slugs.
+        await server.stop()
+        await cache.invalidate()
+        let probedOffline = await cache.probeKnownDispatcherSlugs(httpClient: HTTPClient.shared)
+        XCTAssertEqual(probedOffline, Set(["big-pickle", "deepseek-v4.1-flash-free"]))
+    }
+
     func testProxyServerStripsStaleClonesFromCodexModelsCatalogWhenProxyDisabled() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("proxy-catalog-strip-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let pollutedJSON = #"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":null},{"slug":"big-pickle","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":true}]}"#
+        let pollutedJSON = #"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":null},{"slug":"big-pickle","display_name":"big-pickle","description":"Routed via local OpenCode Proxy","codexswap_dispatcher_clone":true,"visibility":"list","list":true}]}"#
         let upstream = LocalTestHTTPServer(responseBody: pollutedJSON)
         let upstreamURL = try await upstream.start()
         defer { Task { await upstream.stop() } }
@@ -791,7 +873,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
 
         // Gateway upstream returns a polluted catalog (and 400 on /responses if traffic falls through to Codex gateway).
-        let pollutedCatalog = #"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":null},{"slug":"stale-clone","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":true}]}"#
+        let pollutedCatalog = #"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":null},{"slug":"stale-clone","display_name":"stale-clone","description":"Routed via local OpenCode Proxy","codexswap_dispatcher_clone":true,"visibility":"list","list":true}]}"#
         let gatewayServer = LocalTestHTTPServer(responseBody: pollutedCatalog, status: .ok)
         let gatewayURL = try await gatewayServer.start()
         defer { Task { await gatewayServer.stop() } }

@@ -278,17 +278,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         outcome: .failed,
                         level: .error
                     )
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        await self.refreshSnapshot()
-                        if self.latest.routingEngine == .gateway {
-                            self.gateway.refreshGatewayAccounts()
-                        }
-                    }
                     self.showMenuActionError(
                         title: "Account update needs attention before quitting",
                         message: errors.joined(separator: "\n")
                     )
+                    Task { @MainActor [weak self] in
+                        await self?.reconcileAuthoritativeStateAfterRecoveryFailure()
+                    }
                 }
             )
         }
@@ -474,10 +470,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !blockingErrors.isEmpty {
             cutoverActive = false
             gateway.setCutoverOperation(nil)
-            await refreshSnapshot()
-            if latest.routingEngine == .gateway {
-                gateway.refreshGatewayAccounts()
-            }
+            gateway.reloadAfterCutover(allowsGatewayStartup: cutover.allowsGatewayStartup())
+            await reconcileAuthoritativeStateAfterRecoveryFailure()
             rebuildMenu()
             showMenuActionError(
                 title: "Resolve account update before switching engines",
@@ -1620,8 +1614,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
+    private func reconcileAuthoritativeStateAfterRecoveryFailure() async {
+        guard let epoch = mutationLifecycle.beginAuthoritativeReconciliation() else { return }
+        await refreshSnapshot()
+        let authoritativeOK: Bool
+        if latest.routingEngine == .gateway {
+            gateway.refreshGatewayAccounts()
+            authoritativeOK = gateway.snapshot.status == .reachable
+        } else {
+            authoritativeOK = true
+        }
+        _ = mutationLifecycle.completeAuthoritativeReconciliation(
+            epoch: epoch,
+            succeeded: authoritativeOK
+        )
+    }
+
     private func togglePinnedAccountFromMenu(_ alias: String) {
-        guard !preparingToTerminate, !mutationLifecycle.hasInFlightOperation else { return }
+        guard !preparingToTerminate,
+              !mutationLifecycle.hasInFlightOperation,
+              !mutationLifecycle.hasUnresolvedRecoveryErrors else { return }
         let expectedEngine = latest.routingEngine
         let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil || mutationLifecycle.hasInFlightOperation)
         guard gate.canBegin(
@@ -1641,18 +1653,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     await engine.toggleStickyAccount(alias, expectedEngine: expectedEngine)
                 }
             ) else { return }
-            let errorMessage = await op.value
+            let errorMessage = await op.task.value
+            self.mutationLifecycle.claimFinishedOperation(op, errorMessage: errorMessage)
             guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
             if errorMessage != nil {
                 self.menu.cancelTracking()
             }
-            await self.refreshSnapshot()
-            if expectedEngine == .gateway {
-                self.gateway.refreshGatewayAccounts()
+            if errorMessage != nil {
+                await self.reconcileAuthoritativeStateAfterRecoveryFailure()
+            } else {
+                await self.refreshSnapshot()
+                if expectedEngine == .gateway {
+                    self.gateway.refreshGatewayAccounts()
+                }
             }
             if let errorMessage {
                 guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
-                self.mutationLifecycle.acknowledgeRecoveryError(errorMessage)
                 self.showMenuActionError(title: "Couldn’t update pin for \(alias)", message: errorMessage)
             }
         }
@@ -1688,9 +1704,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applyRanking(_ orderedAliases: [String], fromMenu: Bool) {
-        // Fence new ranking mutations whenever termination is active OR a prior detached
-        // engine operation is still settling outside the active ranking drain loop.
-        let externallyFenced = preparingToTerminate || (rankingTask == nil && mutationLifecycle.hasInFlightOperation)
+        // Fence new ranking mutations whenever termination is active, an unreconciled
+        // recovery error is pending, OR a prior detached op is still settling.
+        let externallyFenced = preparingToTerminate
+            || mutationLifecycle.hasUnresolvedRecoveryErrors
+            || (rankingTask == nil && mutationLifecycle.hasInFlightOperation)
         if externallyFenced {
             if fromMenu {
                 pendingMenuRebuild = false
@@ -1754,22 +1772,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         return
                     }
-                    let errorMessage = await op.value
+                    let errorMessage = await op.task.value
+                    self.mutationLifecycle.claimFinishedOperation(op, errorMessage: errorMessage)
                     guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate,
                           self.rankingCoalescer.generation == generation else { return }
                     if errorMessage != nil && next.fromMenu {
                         self.menu.cancelTracking()
                     }
-                    await self.refreshSnapshot()
                     if errorMessage != nil {
+                        await self.reconcileAuthoritativeStateAfterRecoveryFailure()
                         self.rebuildMenu()
-                    }
-                    if next.expectedEngine == .gateway || self.latest.routingEngine == .gateway {
-                        self.gateway.refreshGatewayAccounts()
+                    } else {
+                        await self.refreshSnapshot()
+                        if next.expectedEngine == .gateway || self.latest.routingEngine == .gateway {
+                            self.gateway.refreshGatewayAccounts()
+                        }
                     }
                     if let errorMessage {
                         guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
-                        self.mutationLifecycle.acknowledgeRecoveryError(errorMessage)
                         if next.fromMenu {
                             self.showMenuActionError(title: "Couldn’t update account ranking", message: errorMessage)
                         } else {
@@ -1867,7 +1887,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             await self.engine.refreshAllUsage()
             guard !self.preparingToTerminate else { return }
-            await self.refreshSnapshot()
+            if self.mutationLifecycle.hasUnresolvedRecoveryErrors {
+                await self.reconcileAuthoritativeStateAfterRecoveryFailure()
+            } else {
+                await self.refreshSnapshot()
+            }
             if startedInGatewayMode,
                !self.cutoverActive,
                self.latest.routingEngine == .gateway,

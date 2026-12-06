@@ -507,7 +507,8 @@ public actor AppEngine {
             },
             loadModels: { [weak self] in
                 guard let self else { return [] }
-                return await self.loadQuotaHubModels()
+                let cachedSlugs = await DispatcherCatalogCache.shared.cachedKnownDispatcherSlugs()
+                return await self.loadQuotaHubModels(knownDispatcherSlugs: cachedSlugs)
             },
             cachedCredits: { alias in
                 await quotaResetCoordinator.cachedCreditSnapshots()[alias]

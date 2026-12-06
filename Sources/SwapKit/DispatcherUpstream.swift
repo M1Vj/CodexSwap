@@ -288,27 +288,17 @@ public struct DispatcherUpstream: Sendable {
         String(value.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
 
-    private static func normalizedTemplateBody(for entry: [String: Any]) -> Data? {
-        var stripped = entry
-        stripped.removeValue(forKey: "slug")
-        stripped.removeValue(forKey: "list")
-        stripped.removeValue(forKey: "visibility")
-        return try? JSONSerialization.data(withJSONObject: stripped, options: [.sortedKeys])
-    }
-
     /// Removes dispatcher-cloned entries from a Codex `/models` catalog payload using
-    /// strictly explicit/trusted provenance (never heuristic label/description matching):
-    /// 1. Explicit clone marker (`dispatcherCloneMarkerKey == true` or `dispatcherCloneDescription`),
-    /// 2. Trusted non-canonical dispatcher slug provenance (`knownDispatcherSlugs`), or
-    /// 3. Pre-marker synthetic `list: true` clone injection (a non-canonical entry whose entire
-    ///    non-slug/list/visibility payload is byte-identical to a canonical peer AND carries a
-    ///    synthetic `list: true` flag that is absent/false on the canonical peer).
+    /// strictly explicit or trusted provenance (zero label/description/list heuristics):
+    /// 1. Explicit clone marker (`dispatcherCloneMarkerKey == true` or `dispatcherCloneDescription`), or
+    /// 2. Trusted non-canonical dispatcher slug provenance (`knownDispatcherSlugs`).
     ///
-    /// Genuine entries sharing identical `display_name`, `description`, template metadata, and
-    /// `list` status — including both prefixed (`family-latest`) and non-prefixed (`latest-family`)
-    /// aliases — are ALWAYS preserved intact. Returns `nil` for malformed or empty payloads,
-    /// returns `catalogData` untouched if zero entries were removed, and returns an empty sanitized
-    /// catalog (`models: []`, preserving any other top-level JSON fields) when every entry was a clone.
+    /// Unproven entries — including genuine prefixed (`family-latest`) and non-prefixed
+    /// (`latest-family`) aliases sharing identical template metadata or differing `list` flags
+    /// with a canonical peer — are ALWAYS preserved intact. Returns `nil` for malformed or empty
+    /// payloads, returns `catalogData` untouched if zero entries were removed, and returns an empty
+    /// sanitized catalog (`models: []`, preserving any other top-level JSON fields) when every entry
+    /// was a clone.
     public static func strippingClonedDispatcherEntries(
         from catalogData: Data,
         knownDispatcherSlugs: Set<String> = []
@@ -325,22 +315,6 @@ public struct DispatcherUpstream: Sendable {
                 .filter { !$0.isEmpty }
         )
 
-        // Bodies of canonical genuine models that do NOT carry a synthetic `list: true` flag.
-        var canonicalNonListedBodies: Set<Data> = []
-        for entry in models {
-            let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
-                || (entry["description"] as? String) == dispatcherCloneDescription
-            guard !isExplicitClone else { continue }
-            let slug = (entry["slug"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let displayName = (entry["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let normSlug = normalizedAlphanumericLowercase(slug)
-            let normDisplayName = normalizedAlphanumericLowercase(displayName)
-            guard !normSlug.isEmpty, normSlug == normDisplayName,
-                  (entry["list"] as? Bool) != true,
-                  let body = normalizedTemplateBody(for: entry) else { continue }
-            canonicalNonListedBodies.insert(body)
-        }
-
         let filtered = models.filter { entry in
             let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
                 || (entry["description"] as? String) == dispatcherCloneDescription
@@ -356,12 +330,6 @@ public struct DispatcherUpstream: Sendable {
 
             let slugLower = slug.lowercased()
             if !slugLower.isEmpty, normalizedKnownSlugs.contains(slugLower) {
-                return false
-            }
-
-            if (entry["list"] as? Bool) == true,
-               let body = normalizedTemplateBody(for: entry),
-               canonicalNonListedBodies.contains(body) {
                 return false
             }
 
