@@ -781,4 +781,47 @@ final class MenuAccountRosterDragTests: XCTestCase {
         XCTAssertTrue(titles.contains("zeta@example.test · Team"))
         XCTAssertTrue(titles.contains("alpha@example.test"))
     }
+
+    func testEscapeDuringLegacyDoubleClickGraceFiresPointerTrackingEndedOnceAndCancelsClick() async throws {
+        var selectCalls: [String] = []
+        var trackingEndedCount = 0
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360,
+            isEnabled: true,
+            allowsReorder: true,
+            doubleClickGraceInterval: 0.05,
+            onSelect: { selectCalls.append($0) },
+            onDoubleClick: { _ in },
+            onReorder: { _ in }
+        )
+        roster.onPointerTrackingEnded = { trackingEndedCount += 1 }
+
+        let targetY = roster.rowContainers[0].frame.midY
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 40, y: targetY), clickCount: 1, eventNumber: 300))
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 40, y: targetY), clickCount: 1, eventNumber: 301))
+        XCTAssertTrue(roster.isTrackingPointer)
+        XCTAssertEqual(trackingEndedCount, 0)
+
+        let esc = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            characters: "\u{1B}",
+            charactersIgnoringModifiers: "\u{1B}",
+            isARepeat: false,
+            keyCode: 53
+        ))
+        roster.keyDown(with: esc)
+
+        XCTAssertFalse(roster.isTrackingPointer)
+        XCTAssertEqual(trackingEndedCount, 1, "Escape during single-click grace must flush queued menu rebuilds once")
+
+        try await Task.sleep(nanoseconds: 90_000_000)
+        XCTAssertTrue(selectCalls.isEmpty)
+        XCTAssertEqual(trackingEndedCount, 1)
+    }
 }

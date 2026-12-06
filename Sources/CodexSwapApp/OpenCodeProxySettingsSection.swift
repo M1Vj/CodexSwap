@@ -95,13 +95,94 @@ enum OpenCodeProxySettingsPresentation {
     }
 }
 
+/// Pure, unit-testable hydration + edit-gating state for OpenCode Proxy settings.
+/// Blocks edits until the initial settings read hydrates from disk so an early toggle
+/// click can never overwrite saved model exclusions or filter flags with defaults.
+struct OpenCodeProxySettingsDraft: Equatable, Sendable {
+    private(set) var hasHydrated = false
+    private(set) var enabled = SwapKit.Settings.default.openCodeProxyModelsEnabled
+    private(set) var freeModelsOnly = SwapKit.Settings.default.openCodeProxyFreeModelsOnly
+    private(set) var excludedModels: [String] = SwapKit.Settings.default.openCodeProxyExcludedModels
+    private(set) var editGeneration = SettingsEditGeneration()
+
+    var reloadToken: UInt { editGeneration.generation }
+
+    @discardableResult
+    mutating func applyHydration(_ settings: SwapKit.Settings, token: UInt) -> Bool {
+        guard editGeneration.canApplyReload(token) else { return false }
+        enabled = settings.openCodeProxyModelsEnabled
+        freeModelsOnly = settings.openCodeProxyFreeModelsOnly
+        excludedModels = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(settings.openCodeProxyExcludedModels)
+        hasHydrated = true
+        return true
+    }
+
+    mutating func setEnabled(_ value: Bool) -> (token: UInt, snapshot: OpenCodeProxyModelSettings)? {
+        guard hasHydrated else { return nil }
+        enabled = value
+        return nextPersistPayload()
+    }
+
+    mutating func setFreeModelsOnly(_ value: Bool) -> (token: UInt, snapshot: OpenCodeProxyModelSettings)? {
+        guard hasHydrated else { return nil }
+        freeModelsOnly = value
+        return nextPersistPayload()
+    }
+
+    mutating func setModel(_ modelID: String, enabled isEnabled: Bool) -> (token: UInt, snapshot: OpenCodeProxyModelSettings)? {
+        guard hasHydrated else { return nil }
+        let key = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        var next = excludedModels.filter {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != key
+        }
+        if !isEnabled {
+            next.append(modelID)
+        }
+        excludedModels = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(next)
+        return nextPersistPayload()
+    }
+
+    mutating func enableAll() -> (token: UInt, snapshot: OpenCodeProxyModelSettings)? {
+        guard hasHydrated else { return nil }
+        excludedModels = []
+        return nextPersistPayload()
+    }
+
+    mutating func hideNonChat(in discovered: [BridgedModel]) -> (token: UInt, snapshot: OpenCodeProxyModelSettings)? {
+        guard hasHydrated else { return nil }
+        let nonChatIDs = discovered
+            .map(\.modelID)
+            .filter { DispatcherUpstream.isNonChatModelID($0) }
+        excludedModels = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(excludedModels + nonChatIDs)
+        return nextPersistPayload()
+    }
+
+    @discardableResult
+    mutating func markPersisted(_ token: UInt) -> Bool {
+        editGeneration.markPersisted(token)
+    }
+
+    func isCurrentGeneration(_ token: UInt) -> Bool {
+        editGeneration.generation == token
+    }
+
+    private mutating func nextPersistPayload() -> (token: UInt, snapshot: OpenCodeProxyModelSettings) {
+        let token = editGeneration.markEdited()
+        let snapshot = OpenCodeProxyModelSettings(
+            modelsEnabled: enabled,
+            freeModelsOnly: freeModelsOnly,
+            excludedModels: excludedModels
+        )
+        return (token, snapshot)
+    }
+}
+
 /// Manages exposure and filtering of models discovered from the local OpenCode Proxy.
 struct OpenCodeProxySettingsSection: View {
     let onSettingsChanged: @Sendable (SwapKit.Settings) -> Void
 
-    @State private var enabled = SwapKit.Settings.default.openCodeProxyModelsEnabled
-    @State private var freeModelsOnly = SwapKit.Settings.default.openCodeProxyFreeModelsOnly
-    @State private var excludedModels: [String] = SwapKit.Settings.default.openCodeProxyExcludedModels
+    @State private var draft = OpenCodeProxySettingsDraft()
     @State private var discoveredModels: [BridgedModel] = []
     @State private var reservedCodexSlugs: Set<String> = []
     @State private var rosterReachable = false
@@ -109,7 +190,6 @@ struct OpenCodeProxySettingsSection: View {
     @State private var isRefreshingRoster = false
     @State private var search = ""
     @State private var persistenceMessage: String?
-    @State private var editGeneration = SettingsEditGeneration()
     @State private var rosterRefreshTask: Task<Void, Never>?
     @State private var rosterRefreshGeneration: UInt = 0
     @State private var usageRefreshRevision: UInt = 0
@@ -121,9 +201,9 @@ struct OpenCodeProxySettingsSection: View {
     private var exposedCount: Int {
         OpenCodeProxySettingsPresentation.exposedModels(
             discovered: discoveredModels,
-            enabled: enabled,
-            freeModelsOnly: freeModelsOnly,
-            excludedModels: excludedModels,
+            enabled: draft.enabled,
+            freeModelsOnly: draft.freeModelsOnly,
+            excludedModels: draft.excludedModels,
             reservedCodexSlugs: reservedCodexSlugs
         ).count
     }
@@ -131,18 +211,18 @@ struct OpenCodeProxySettingsSection: View {
     private var visibleRows: [OpenCodeProxySettingsPresentation.Row] {
         OpenCodeProxySettingsPresentation.visibleRows(
             discovered: discoveredModels,
-            enabled: enabled,
-            freeModelsOnly: freeModelsOnly,
-            excludedModels: excludedModels,
+            enabled: draft.enabled,
+            freeModelsOnly: draft.freeModelsOnly,
+            excludedModels: draft.excludedModels,
             search: search,
             reservedCodexSlugs: reservedCodexSlugs
         )
     }
 
     private var hasUnhiddenNonChatModels: Bool {
-        guard !freeModelsOnly else { return false }
+        guard !draft.freeModelsOnly else { return false }
         let excluded = Set(
-            SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(excludedModels)
+            SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(draft.excludedModels)
                 .map { $0.lowercased() }
         )
         return discoveredModels.contains { model in
@@ -181,24 +261,27 @@ struct OpenCodeProxySettingsSection: View {
             }
 
             Toggle("Expose OpenCode Proxy models in Codex", isOn: Binding(
-                get: { enabled },
+                get: { draft.enabled },
                 set: { newValue in
-                    enabled = newValue
-                    persist()
+                    if let payload = draft.setEnabled(newValue) {
+                        persist(payload.snapshot, token: payload.token)
+                    }
                 }
             ))
+            .disabled(!draft.hasHydrated)
             Text("When off, Codex only sees genuine Codex models and no traffic routes to the local OpenCode Proxy.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             Toggle("Free chat models only", isOn: Binding(
-                get: { freeModelsOnly },
+                get: { draft.freeModelsOnly },
                 set: { newValue in
-                    freeModelsOnly = newValue
-                    persist()
+                    if let payload = draft.setFreeModelsOnly(newValue) {
+                        persist(payload.snapshot, token: payload.token)
+                    }
                 }
             ))
-            .disabled(!enabled)
+            .disabled(!draft.hasHydrated || !draft.enabled)
             Text("Filters out paid duplicates, embeddings, image, video, and transcription models.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -218,6 +301,7 @@ struct OpenCodeProxySettingsSection: View {
         }
         .task {
             await reload()
+            guard !Task.isCancelled else { return }
             startRosterRefresh(forceInvalidate: false)
         }
         .onDisappear {
@@ -225,21 +309,26 @@ struct OpenCodeProxySettingsSection: View {
             rosterRefreshTask = nil
         }
 
-        if enabled {
+        if draft.hasHydrated && draft.enabled {
             SettingsSection(title: "Discovered Models") {
                 HStack(spacing: 8) {
                     SearchField(text: $search, prompt: "Filter discovered models")
                     Spacer()
-                    if !excludedModels.isEmpty {
+                    if !draft.excludedModels.isEmpty {
                         Button("Enable All") {
-                            excludedModels = []
-                            persist()
+                            if let payload = draft.enableAll() {
+                                persist(payload.snapshot, token: payload.token)
+                            }
                         }
+                        .disabled(!draft.hasHydrated)
                     }
                     if hasUnhiddenNonChatModels {
                         Button("Hide Non-Chat") {
-                            hideNonChatModels()
+                            if let payload = draft.hideNonChat(in: discoveredModels) {
+                                persist(payload.snapshot, token: payload.token)
+                            }
                         }
+                        .disabled(!draft.hasHydrated)
                     }
                 }
 
@@ -323,13 +412,15 @@ struct OpenCodeProxySettingsSection: View {
             Toggle("", isOn: Binding(
                 get: { !row.isExcluded && !row.isBlockedByFreeOnly && !row.isReservedForCodex },
                 set: { isEnabled in
-                    setModel(row.modelID, enabled: isEnabled)
+                    if let payload = draft.setModel(row.modelID, enabled: isEnabled) {
+                        persist(payload.snapshot, token: payload.token)
+                    }
                 }
             ))
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(row.isBlockedByFreeOnly || row.isReservedForCodex)
+            .disabled(!draft.hasHydrated || row.isBlockedByFreeOnly || row.isReservedForCodex)
             .accessibilityLabel("Expose \(row.modelID)")
         }
         .padding(.vertical, 2)
@@ -344,34 +435,11 @@ struct OpenCodeProxySettingsSection: View {
             .background(Capsule().fill(tint.opacity(0.14)))
     }
 
-    private func setModel(_ modelID: String, enabled isEnabled: Bool) {
-        let key = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !key.isEmpty else { return }
-        var next = excludedModels.filter {
-            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != key
-        }
-        if !isEnabled {
-            next.append(modelID)
-        }
-        excludedModels = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(next)
-        persist()
-    }
-
-    private func hideNonChatModels() {
-        let nonChatIDs = discoveredModels
-            .map(\.modelID)
-            .filter { DispatcherUpstream.isNonChatModelID($0) }
-        excludedModels = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(excludedModels + nonChatIDs)
-        persist()
-    }
-
     private func reload() async {
-        let token = editGeneration.generation
+        let token = draft.reloadToken
         let settings = await SettingsStoreBridge.openCodeProxyPersistence.current()
-        guard editGeneration.canApplyReload(token) else { return }
-        enabled = settings.openCodeProxyModelsEnabled
-        freeModelsOnly = settings.openCodeProxyFreeModelsOnly
-        excludedModels = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(settings.openCodeProxyExcludedModels)
+        guard !Task.isCancelled else { return }
+        _ = draft.applyHydration(settings, token: token)
     }
 
     private func startRosterRefresh(forceInvalidate: Bool) {
@@ -411,14 +479,8 @@ struct OpenCodeProxySettingsSection: View {
         }
     }
 
-    private func persist() {
-        let token = editGeneration.markEdited()
+    private func persist(_ snapshot: OpenCodeProxyModelSettings, token: UInt) {
         let operationID = PersistSequence.allocate()
-        let snapshot = OpenCodeProxyModelSettings(
-            modelsEnabled: enabled,
-            freeModelsOnly: freeModelsOnly,
-            excludedModels: excludedModels
-        )
         let callback = onSettingsChanged
         Task { @MainActor in
             do {
@@ -426,13 +488,13 @@ struct OpenCodeProxySettingsSection: View {
                     snapshot,
                     operationID: operationID
                 )
-                guard accepted, editGeneration.markPersisted(token) else { return }
+                guard accepted, draft.markPersisted(token) else { return }
                 persistenceMessage = nil
                 usageRefreshRevision &+= 1
                 let current = await SettingsStoreBridge.openCodeProxyPersistence.current()
                 callback(current)
             } catch {
-                guard editGeneration.generation == token else { return }
+                guard draft.isCurrentGeneration(token) else { return }
                 persistenceMessage = "OpenCode Proxy settings could not be saved. Your changes remain visible; try again."
             }
         }

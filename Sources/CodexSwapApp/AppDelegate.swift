@@ -234,8 +234,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preparingToTerminate = true
         startupTask?.cancel()
         cutoverCommands?.cancel()
-        pinToggleTask?.cancel()
-        rankingTask?.cancel()
+        let pendingPin = pinToggleTask
+        pendingPin?.cancel()
+        pinToggleTask = nil
+        let pendingRanking = rankingTask
+        pendingRanking?.cancel()
         rankingTask = nil
         rankingCoalescer.reset()
         gateway.cancelSignInForLifecycle()
@@ -243,7 +246,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshotRefreshTask = nil
         snapshotRefreshCoalescer.reset()
         cancelGatewayUsageAutoRefresh(clearAttempts: false)
+        let pendingTasks = [pendingRanking, pendingPin].compactMap { $0 }
         Task { @MainActor [weak self] in
+            await TerminationDrainCoordinator.awaitPendingTasks(pendingTasks)
             guard let self else {
                 sender.reply(toApplicationShouldTerminate: true)
                 return
@@ -259,19 +264,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startupTask?.cancel()
         cutoverCommands?.cancel()
         cutoverProgress?.cancel()
-        pinToggleTask?.cancel()
-        rankingTask?.cancel()
+        let pendingPin = pinToggleTask
+        pendingPin?.cancel()
+        pinToggleTask = nil
+        let pendingRanking = rankingTask
+        pendingRanking?.cancel()
         rankingTask = nil
         rankingCoalescer.reset()
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
         snapshotRefreshCoalescer.reset()
         cancelGatewayUsageAutoRefresh(clearAttempts: false)
+        let pendingTasks = [pendingRanking, pendingPin].compactMap { $0 }
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
-        // The engine, gateway and bundled local proxy stop concurrently within one bounded wait.
+        // Wait for any in-flight ranking/pin rollback before stopping the gateway and local proxy.
         let sem = DispatchSemaphore(value: 0)
-        Task.detached { [engine, gatewaySupervisor, cutover] in
+        Task.detached { [engine, gatewaySupervisor, cutover, pendingTasks] in
+            await TerminationDrainCoordinator.awaitPendingTasks(
+                pendingTasks,
+                timeoutNanoseconds: 2_500_000_000
+            )
             async let gatewayShutdown: Void = gatewaySupervisor.stop()
             async let localProxyShutdown: Void = cutover.shutdownLocalProxyForTermination()
             await engine.stop()

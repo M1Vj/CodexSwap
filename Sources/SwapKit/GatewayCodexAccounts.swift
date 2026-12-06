@@ -1390,6 +1390,7 @@ public actor GatewayCodexAccounts {
 
         let allAliases = Set(currentEntries.map(\.account.alias))
         let enabledAliases = Set(currentEntries.filter { $0.account.routingEnabled }.map(\.account.alias))
+        let initialEnabledNames = Set(currentEntries.filter { $0.account.routingEnabled }.map(\.name))
         let resolvedInitialEntries: [Entry]
         if uniqueRequested == allAliases {
             resolvedInitialEntries = requestedEntries
@@ -1405,7 +1406,8 @@ public actor GatewayCodexAccounts {
         guard snapshot.status == .reachable else { throw GatewayError.unavailable }
 
         let liveEntries = await entries()
-        guard Set(liveEntries.map(\.name)) == Set(resolvedInitialEntries.map(\.name)) else {
+        guard Set(liveEntries.map(\.name)) == Set(resolvedInitialEntries.map(\.name)),
+              Set(liveEntries.filter { $0.account.routingEnabled }.map(\.name)) == initialEnabledNames else {
             throw GatewayError.accountConflict
         }
         struct PlannedEntry {
@@ -1472,15 +1474,22 @@ public actor GatewayCodexAccounts {
             updatedPinRecord = nil
         }
 
-        var mutated: [(alias: String, credential: GatewayAccount, previousPriority: Int)] = []
-        var attempted: (alias: String, credential: GatewayAccount, previousPriority: Int)?
+        struct RollbackEntry: Sendable {
+            let alias: String
+            let credential: GatewayAccount
+            let previousPriority: Int
+            let hadPreExistingDrift: Bool
+        }
+        var mutated: [RollbackEntry] = []
+        var attempted: RollbackEntry?
         do {
             for item in plan where item.needsWrite {
                 try Task.checkCancellation()
-                let entryRecord = (
+                let entryRecord = RollbackEntry(
                     alias: item.entry.account.alias,
                     credential: item.credential,
-                    previousPriority: item.currentEffectivePriority
+                    previousPriority: item.livePriority,
+                    hadPreExistingDrift: item.diskPriority != item.livePriority
                 )
                 attempted = entryRecord
                 try await management.setPriority(item.targetPriority, for: item.credential)
@@ -1496,11 +1505,19 @@ public actor GatewayCodexAccounts {
                 let toRollback = rollbackTargets
                 let unrecoveredAliases: [String] = await Task.detached {
                     var failed: [String] = []
+                    var seen = Set<String>()
                     for entry in toRollback {
                         do {
                             try await management.setPriority(entry.previousPriority, for: entry.credential)
+                            // When disk and live gateway priorities already disagreed before mutation,
+                            // a single priority write cannot restore both distinct pre-existing values.
+                            if entry.hadPreExistingDrift, seen.insert(entry.alias).inserted {
+                                failed.append(entry.alias)
+                            }
                         } catch {
-                            failed.append(entry.alias)
+                            if seen.insert(entry.alias).inserted {
+                                failed.append(entry.alias)
+                            }
                         }
                     }
                     return failed
@@ -1525,11 +1542,17 @@ public actor GatewayCodexAccounts {
                         let toRollback = Array(mutated.reversed())
                         let unrecoveredAliases: [String] = await Task.detached {
                             var failed: [String] = []
+                            var seen = Set<String>()
                             for entry in toRollback {
                                 do {
                                     try await management.setPriority(entry.previousPriority, for: entry.credential)
+                                    if entry.hadPreExistingDrift, seen.insert(entry.alias).inserted {
+                                        failed.append(entry.alias)
+                                    }
                                 } catch {
-                                    failed.append(entry.alias)
+                                    if seen.insert(entry.alias).inserted {
+                                        failed.append(entry.alias)
+                                    }
                                 }
                             }
                             return failed

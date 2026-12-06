@@ -164,25 +164,43 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
         XCTAssertEqual(SettingsPresentation.matchGatewayAccount(for: aliceRow, in: [gwAlice, gwBob])?.id, "gw-alice")
         XCTAssertEqual(SettingsPresentation.matchGatewayAccount(for: bobRow, in: [gwAlice, gwBob])?.id, "gw-bob")
 
-        // 3. Fallback to email + planType when gateway omits accountID.
+        // 3. Verified email + accountID match succeeds even when gateway omits planType.
+        let gwVerifiedNoPlan = GatewayAccount(
+            id: "gw-verified-noplan", provider: "codex", email: "user@example.com",
+            accountID: "acct-team-1", planType: nil
+        )
+        XCTAssertEqual(
+            SettingsPresentation.matchGatewayAccount(for: presentation.accounts[1], in: [gwVerifiedNoPlan])?.id,
+            "gw-verified-noplan"
+        )
+
+        // 4. Omitted accountID or omitted email on gateway refuses to bind a writable chip
+        //    when the row knows its workspace accountID / email (prevents Team A <-> Team B
+        //    or Alice <-> Bob cross-binding on incomplete snapshots).
         let gwPlusNoID = GatewayAccount(id: "gw-plus-noid", provider: "codex", email: "user@example.com", planType: "PLUS")
         let gwTeamNoID = GatewayAccount(id: "gw-team-noid", provider: "codex", email: "user@example.com", planType: "TEAM")
+        XCTAssertNil(
+            SettingsPresentation.matchGatewayAccount(for: presentation.accounts[1], in: [gwPlusNoID, gwTeamNoID])
+        )
+        let gwIDOnly = GatewayAccount(id: "gw-id-only", provider: "codex", email: nil, accountID: "acct-team-1")
+        XCTAssertNil(
+            SettingsPresentation.matchGatewayAccount(for: presentation.accounts[1], in: [gwIDOnly])
+        )
+        let soloRowWithID = makeRow(alias: "solo", email: "solo@example.com", accountID: "acct-solo", planType: "plus")
+        let gwEmailOnly = GatewayAccount(id: "gw-email-only", provider: "codex", email: "SOLO@example.com")
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: soloRowWithID, in: [gwEmailOnly]))
+
+        // 5. Legacy row without accountID verifies email + planType when planType is known,
+        //    and refuses a candidate that omits planType; legacy row with neither matches unique email.
+        let legacyTeamNoID = makeRow(alias: "legacy-team", email: "user@example.com", accountID: "", planType: "team")
         XCTAssertEqual(
-            SettingsPresentation.matchGatewayAccount(for: presentation.accounts[1], in: [gwPlusNoID, gwTeamNoID])?.id,
+            SettingsPresentation.matchGatewayAccount(for: legacyTeamNoID, in: [gwPlusNoID, gwTeamNoID])?.id,
             "gw-team-noid"
         )
-
-        // 4. Fallback to unique accountID when gateway omits email.
-        let gwIDOnly = GatewayAccount(id: "gw-id-only", provider: "codex", email: nil, accountID: "acct-team-1")
-        XCTAssertEqual(
-            SettingsPresentation.matchGatewayAccount(for: presentation.accounts[1], in: [gwIDOnly])?.id,
-            "gw-id-only"
-        )
-
-        // 5. Fallback to unique email when gateway omits both accountID and planType.
-        let soloRow = makeRow(alias: "solo", email: "solo@example.com", accountID: "acct-solo", planType: "plus")
-        let gwEmailOnly = GatewayAccount(id: "gw-email-only", provider: "codex", email: "SOLO@example.com")
-        XCTAssertEqual(SettingsPresentation.matchGatewayAccount(for: soloRow, in: [gwEmailOnly])?.id, "gw-email-only")
+        let gwUserEmailOnly = GatewayAccount(id: "gw-user-email-only", provider: "codex", email: "user@example.com")
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: legacyTeamNoID, in: [gwUserEmailOnly]))
+        let legacyEmailOnlyRow = makeRow(alias: "solo-legacy", email: "solo@example.com", accountID: "", planType: nil)
+        XCTAssertEqual(SettingsPresentation.matchGatewayAccount(for: legacyEmailOnlyRow, in: [gwEmailOnly])?.id, "gw-email-only")
 
         // 6. Ambiguous matches return nil rather than guessing.
         let gwSharedNoEmailA = GatewayAccount(id: "gw-shared-a", provider: "codex", email: nil, accountID: "acct-team-shared")
@@ -191,7 +209,7 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
 
         let gwDupEmailA = GatewayAccount(id: "gw-dup-a", provider: "codex", email: "dup@example.com")
         let gwDupEmailB = GatewayAccount(id: "gw-dup-b", provider: "codex", email: "dup@example.com")
-        let dupRow = makeRow(alias: "dup", email: "dup@example.com", accountID: "acct-missing", planType: nil)
+        let dupRow = makeRow(alias: "dup", email: "dup@example.com", accountID: "", planType: nil)
         XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: dupRow, in: [gwDupEmailA, gwDupEmailB]))
 
         // Non-codex only -> nil.
@@ -861,6 +879,134 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
         let cleared = await mock.clearAffinityNames
         XCTAssertEqual(Set(cleared), Set(["first.json", "second.json", "third.json"]))
         XCTAssertFalse(cleared.contains("claude.json"))
+    }
+
+    func testApplyRankingRejectsEnabledPausedSwapDuringManagementProvider() async throws {
+        let (root, auth, store) = try fixture()
+        let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 3, auth: auth, store: store)
+        let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 2, auth: auth, store: store)
+        let gamma = try await addCodexAccount(alias: "gamma", fileName: "gamma.json", priority: 1, disabled: true, auth: auth, store: store)
+        let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta, gamma])
+        await mock.setSessionHook { [auth] in
+            // Flip beta -> paused and gamma -> enabled while managementProvider() is suspended.
+            for (name, disabled) in [("beta.json", true), ("gamma.json", false)] {
+                let url = auth.appendingPathComponent(name)
+                if var json = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any] {
+                    json["disabled"] = disabled
+                    let bytes = try JSONSerialization.data(withJSONObject: json)
+                    try bytes.write(to: url, options: .atomic)
+                }
+            }
+        }
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        do {
+            try await source.applyRanking(["beta", "alpha"])
+            XCTFail("Expected accountConflict when routing-enabled subset changed during managementProvider()")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .accountConflict)
+        }
+        let calls = await mock.setPriorityCalls
+        XCTAssertTrue(calls.isEmpty, "no priority writes may execute after enabled/paused subset swap")
+    }
+
+    func testApplyRankingWithPreExistingDiskLiveDriftAndMidBatchErrorReportsIncompleteRollback() async throws {
+        let (root, auth, store) = try fixture()
+        let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 2, auth: auth, store: store)
+        let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 1, auth: auth, store: store)
+        let gamma = try await addCodexAccount(alias: "gamma", fileName: "gamma.json", priority: 0, auth: auth, store: store)
+        let driftMock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta, gamma])
+        // Simulate pre-existing disk/live drift on alpha: disk=2, live=0.
+        await driftMock.setAccountPriority(name: "alpha.json", priority: 0)
+        // First write (alpha -> 3) succeeds; second write (beta -> 2) fails, triggering rollback.
+        await driftMock.setPriorityHook { name, priority in
+            if name == "beta.json" && priority == 2 {
+                throw GatewayError.unavailable
+            }
+        }
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: driftMock.provider)
+
+        do {
+            try await source.applyRanking(["alpha", "beta", "gamma"])
+            XCTFail("Expected rankingRollbackIncomplete because pre-existing (2, 0) drift on alpha cannot be split-restored")
+        } catch let error as GatewayCodexAccountsError {
+            guard case let .rankingRollbackIncomplete(_, unrecoveredAliases) = error else {
+                return XCTFail("Unexpected error case: \(error)")
+            }
+            XCTAssertTrue(unrecoveredAliases.contains("alpha"))
+        }
+        let calls = await driftMock.setPriorityCalls
+        XCTAssertTrue(calls.contains(.init(name: "alpha.json", priority: 3)))
+        XCTAssertTrue(calls.contains(.init(name: "alpha.json", priority: 0)))
+    }
+
+    func testApplyRankingWritePinRecordAndRollbackDoubleFaultReportsIncompleteRollback() async throws {
+        final class LockedFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set(_ newValue: Bool) { lock.lock(); value = newValue; lock.unlock() }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let (root, auth, store) = try fixture()
+        let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 0, auth: auth, store: store)
+        let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 0, auth: auth, store: store)
+        let gamma = try await addCodexAccount(alias: "gamma", fileName: "gamma.json", priority: 0, auth: auth, store: store)
+        let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta, gamma])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        _ = try await source.togglePin(alias: "alpha")
+        await mock.resetLogs()
+
+        let pinURL = root.appendingPathComponent("gateway-pin.json")
+        let failRollbacks = LockedFlag()
+        await mock.setPostPersistHook { name, _ in
+            if name == "beta.json" {
+                try? FileManager.default.removeItem(at: pinURL)
+                try FileManager.default.createDirectory(at: pinURL, withIntermediateDirectories: false)
+                failRollbacks.set(true)
+            }
+        }
+        await mock.setPriorityHook { _, _ in
+            if failRollbacks.get() {
+                throw GatewayError.unavailable
+            }
+        }
+        defer { try? FileManager.default.removeItem(at: pinURL) }
+
+        do {
+            try await source.applyRanking(["alpha", "gamma", "beta"])
+            XCTFail("Expected rankingRollbackIncomplete when both writePinRecord and compensating rollback fail")
+        } catch let error as GatewayCodexAccountsError {
+            guard case let .rankingRollbackIncomplete(_, unrecoveredAliases) = error else {
+                return XCTFail("Unexpected error case: \(error)")
+            }
+            XCTAssertEqual(Set(unrecoveredAliases), Set(["alpha", "beta", "gamma"]))
+        }
+    }
+
+    func testAppEngineGatewayModeApplyRankingForwardsIncompleteRollbackDescription() async throws {
+        let (root, auth, store) = try fixture()
+        let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 2, auth: auth, store: store)
+        let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 1, auth: auth, store: store)
+        let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta])
+        await mock.setPriorityHook { name, priority in
+            if name == "alpha.json" || (name == "beta.json" && priority == 1) {
+                throw GatewayError.unavailable
+            }
+        }
+        let gatewaySource = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+        let engine = AppEngine(
+            store: store,
+            settingsStore: SettingsStore(url: root.appendingPathComponent("settings.json")),
+            configManager: CodexConfigManager(codexHome: root, supportDir: root),
+            supportDir: root,
+            gatewayAccounts: gatewaySource
+        )
+
+        let errorMessage = await engine.applyRanking(["beta", "alpha"], expectedEngine: .gateway)
+        let message = try XCTUnwrap(errorMessage)
+        XCTAssertTrue(message.contains("could not be rolled back"), "Got: \(message)")
+        XCTAssertTrue(message.contains("alpha") && message.contains("beta"), "Got: \(message)")
     }
 
     // MARK: - Helpers

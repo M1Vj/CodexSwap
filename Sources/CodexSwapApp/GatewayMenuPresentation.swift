@@ -146,6 +146,34 @@ struct RankingRequestCoalescer: Equatable, Sendable {
     }
 }
 
+/// Awaits cancelled in-flight mutation tasks (such as ranking rollback writes)
+/// before termination tears down the gateway or local proxy, bounded by a timeout
+/// so app quit can never hang forever.
+enum TerminationDrainCoordinator {
+    @discardableResult
+    static func awaitPendingTasks(
+        _ tasks: [Task<Void, Never>],
+        timeoutNanoseconds: UInt64 = 5_000_000_000
+    ) async -> Bool {
+        guard !tasks.isEmpty else { return true }
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for task in tasks {
+                    await task.value
+                }
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                return false
+            }
+            let completedInTime = await group.next() ?? false
+            group.cancelAll()
+            return completedInTime
+        }
+    }
+}
+
 struct SnapshotRefreshCoalescer: Equatable {
     private(set) var generation: UInt64 = 0
     private(set) var isRunning = false

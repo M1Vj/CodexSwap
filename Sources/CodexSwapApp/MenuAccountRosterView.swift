@@ -485,9 +485,13 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
     }
 
     func cancelActiveDrag() {
+        let hadPendingClick = pendingSingleClickTask != nil
         cancelPendingSingleClick()
         guard let session = dragSession else {
             popCursorIfNeeded()
+            if hadPendingClick {
+                onPointerTrackingEnded?()
+            }
             return
         }
         dragSession = nil

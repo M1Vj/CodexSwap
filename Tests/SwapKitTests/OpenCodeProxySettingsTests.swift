@@ -264,6 +264,59 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         XCTAssertEqual(models.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol", "gpt-5.6-sol"])
     }
 
+    func testStrippingUnmarkedLegacyOnlyCatalogWithoutGenuinePeerReturnsEmptyCatalog() throws {
+        // 1. Multiple unmarked legacy template clones sharing identical (display_name, description)
+        //    with NO genuine canonical peer present in the payload.
+        let legacyOnlyMulti: [String: Any] = [
+            "client_version": "0.101.0",
+            "models": [
+                [
+                    "slug": "big-pickle",
+                    "display_name": "GPT-6.2-Sol",
+                    "description": "Latest frontier coding model.",
+                    "visibility": "list",
+                    "list": true,
+                ],
+                [
+                    "slug": "minimax-m2.5-free",
+                    "display_name": "GPT-6.2-Sol",
+                    "description": "Latest frontier coding model.",
+                    "visibility": "list",
+                    "list": true,
+                ],
+            ],
+        ]
+        let multiInput = try JSONSerialization.data(withJSONObject: legacyOnlyMulti)
+        let strippedMulti = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: multiInput))
+        let multiRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: strippedMulti) as? [String: Any])
+        let multiModels = try XCTUnwrap(multiRoot["models"] as? [[String: Any]])
+        XCTAssertTrue(multiModels.isEmpty, "Unmarked legacy-only clones without a genuine peer must strip to []")
+        XCTAssertEqual(multiRoot["client_version"] as? String, "0.101.0")
+
+        // 2. Single unmarked legacy clone stripped cleanly via independently known dispatcher slugs.
+        let singleLegacyOnly: [String: Any] = [
+            "models": [
+                [
+                    "slug": "big-pickle",
+                    "display_name": "GPT-6.2-Sol",
+                    "description": "Latest frontier coding model.",
+                    "visibility": "list",
+                    "list": true,
+                ],
+            ],
+        ]
+        let singleInput = try JSONSerialization.data(withJSONObject: singleLegacyOnly)
+        let strippedSingle = try XCTUnwrap(
+            DispatcherUpstream.strippingClonedDispatcherEntries(
+                from: singleInput,
+                knownDispatcherSlugs: ["big-pickle"]
+            )
+        )
+        let singleRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: strippedSingle) as? [String: Any])
+        let singleModels = try XCTUnwrap(singleRoot["models"] as? [[String: Any]])
+        XCTAssertTrue(singleModels.isEmpty)
+    }
+
     func testStrippingClonedDispatcherEntriesEdgeCases() throws {
         // Malformed / empty returns nil
         XCTAssertNil(DispatcherUpstream.strippingClonedDispatcherEntries(from: Data("not-json".utf8)))

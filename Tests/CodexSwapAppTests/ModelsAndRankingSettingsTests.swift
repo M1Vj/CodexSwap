@@ -234,4 +234,90 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
             "Team"
         )
     }
+
+    func testTerminationDrainCoordinatorAwaitsDelayedRankingRollbackBeforeShutdown() async {
+        final class Timeline: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [String] = []
+            func append(_ value: String) {
+                lock.lock(); entries.append(value); lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock(); defer { lock.unlock() }; return entries
+            }
+        }
+        let timeline = Timeline()
+
+        // Simulate a cancelled ranking task running an uncancelled detached rollback write.
+        let rankingTask = Task<Void, Never> {
+            await Task.detached {
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                timeline.append("rollback-complete")
+            }.value
+        }
+        rankingTask.cancel()
+
+        let finishedInTime = await TerminationDrainCoordinator.awaitPendingTasks(
+            [rankingTask],
+            timeoutNanoseconds: 2_000_000_000
+        )
+        timeline.append("gateway-stop")
+
+        XCTAssertTrue(finishedInTime)
+        XCTAssertEqual(timeline.snapshot(), ["rollback-complete", "gateway-stop"])
+
+        // Bounded timeout returns false without hanging if a task never exits.
+        let hungTask = Task<Void, Never> {
+            await Task.detached {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+            }.value
+        }
+        let timedOut = await TerminationDrainCoordinator.awaitPendingTasks(
+            [hungTask],
+            timeoutNanoseconds: 40_000_000
+        )
+        XCTAssertFalse(timedOut)
+    }
+
+    func testOpenCodeProxySettingsDraftBlocksEditsBeforeDelayedHydrationAndPreservesSavedExclusions() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SettingsStore(url: dir.appendingPathComponent("settings.json"))
+        _ = try await store.updatePersisting { settings in
+            settings.openCodeProxyModelsEnabled = true
+            settings.openCodeProxyFreeModelsOnly = true
+            settings.openCodeProxyExcludedModels = ["paid-model", "embed-v1"]
+        }
+        let coordinator = OpenCodeProxySettingsPersistenceCoordinator(store: store, writeDelayNanoseconds: 40_000_000)
+
+        var draft = OpenCodeProxySettingsDraft()
+        XCTAssertFalse(draft.hasHydrated)
+        // Early click while hydration is still in flight MUST be ignored (no default overwrite).
+        XCTAssertNil(draft.setEnabled(false))
+        XCTAssertNil(draft.setFreeModelsOnly(false))
+        XCTAssertNil(draft.setModel("other-model", enabled: false))
+        XCTAssertNil(draft.enableAll())
+
+        let token = draft.reloadToken
+        let loaded = await coordinator.current()
+        XCTAssertTrue(draft.applyHydration(loaded, token: token))
+        XCTAssertTrue(draft.hasHydrated)
+        XCTAssertEqual(draft.freeModelsOnly, true)
+        XCTAssertEqual(draft.excludedModels, ["paid-model", "embed-v1"])
+
+        // Now toggling the master switch preserves saved freeModelsOnly and excludedModels.
+        let payload = try XCTUnwrap(draft.setEnabled(false))
+        XCTAssertEqual(payload.snapshot.modelsEnabled, false)
+        XCTAssertEqual(payload.snapshot.freeModelsOnly, true)
+        XCTAssertEqual(payload.snapshot.excludedModels, ["paid-model", "embed-v1"])
+        let accepted = try await coordinator.persist(payload.snapshot)
+        XCTAssertTrue(accepted)
+
+        let persisted = await coordinator.current()
+        XCTAssertFalse(persisted.openCodeProxyModelsEnabled)
+        XCTAssertTrue(persisted.openCodeProxyFreeModelsOnly)
+        XCTAssertEqual(persisted.openCodeProxyExcludedModels, ["paid-model", "embed-v1"])
+    }
 }
