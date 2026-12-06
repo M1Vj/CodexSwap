@@ -78,6 +78,74 @@ struct MenuPinToggleGate: Equatable {
     }
 }
 
+struct RankingRequest: Equatable, Sendable {
+    let orderedAliases: [String]
+    let expectedEngine: CodexRoutingEngine
+    let fromMenu: Bool
+}
+
+enum RankingEnqueueDecision: Equatable, Sendable {
+    case rejected(shouldRevertMenu: Bool, alertMessage: String?)
+    case startDrain(generation: UInt64)
+    case coalesced
+}
+
+struct RankingRequestCoalescer: Equatable, Sendable {
+    private(set) var generation: UInt64 = 0
+    private(set) var isRunning = false
+    private(set) var pending: RankingRequest?
+
+    mutating func enqueue(
+        _ request: RankingRequest,
+        cutoverActive: Bool,
+        gatewaySettingsLocked: Bool,
+        gatewayLockReason: String?,
+        gatewayReachable: Bool,
+        accountOperationInFlight: Bool
+    ) -> RankingEnqueueDecision {
+        if cutoverActive {
+            return .rejected(shouldRevertMenu: request.fromMenu, alertMessage: nil)
+        }
+        if request.expectedEngine == .gateway {
+            if gatewaySettingsLocked || !gatewayReachable || accountOperationInFlight {
+                let message = request.fromMenu
+                    ? nil
+                    : (gatewayLockReason ?? "The embedded gateway isn’t ready to update rankings right now.")
+                return .rejected(shouldRevertMenu: request.fromMenu, alertMessage: message)
+            }
+        }
+        pending = request
+        if isRunning {
+            return .coalesced
+        }
+        generation &+= 1
+        isRunning = true
+        return .startDrain(generation: generation)
+    }
+
+    mutating func nextRequest(generation expectedGeneration: UInt64) -> RankingRequest? {
+        guard generation == expectedGeneration else { return nil }
+        guard let next = pending else {
+            isRunning = false
+            return nil
+        }
+        pending = nil
+        return next
+    }
+
+    mutating func finishDrain(generation expectedGeneration: UInt64) {
+        guard generation == expectedGeneration else { return }
+        isRunning = false
+        pending = nil
+    }
+
+    mutating func reset() {
+        generation &+= 1
+        isRunning = false
+        pending = nil
+    }
+}
+
 struct SnapshotRefreshCoalescer: Equatable {
     private(set) var generation: UInt64 = 0
     private(set) var isRunning = false
@@ -423,6 +491,14 @@ struct GatewayMenuPresentation {
         ].compactMap { $0 }.joined(separator: " · ")
     }
 
+    static func menuDisplayIdentity(for account: GatewayAccount, among peers: [GatewayAccount]) -> String? {
+        guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
+            return nil
+        }
+        let disambiguated = GatewayAccountListPresentation.disambiguatedIdentity(account, among: peers)
+        return disambiguated != account.id ? disambiguated : email
+    }
+
     static func accountAccessibilityLabel(
         provider: String,
         account: GatewayAccount,
@@ -500,9 +576,7 @@ struct GatewayMenuPresentation {
             heading.isEnabled = false
             list.addItem(heading)
             for account in group.accounts {
-                let disambiguated = GatewayAccountListPresentation.disambiguatedIdentity(account, among: group.accounts)
-                let hasDisplayIdentity = (account.email?.isEmpty == false) || (account.workspacePlanLabel != nil)
-                let displayIdentity: String? = hasDisplayIdentity ? disambiguated : nil
+                let displayIdentity = Self.menuDisplayIdentity(for: account, among: group.accounts)
                 let row = GatewayAccountRow(provider: provider, account: account, displayIdentity: displayIdentity)
                 let view = MenuFluidContainer(content: row, initialWidth: 360)
                 let item = NSMenuItem(title: displayIdentity ?? provider, action: nil, keyEquivalent: "")

@@ -304,10 +304,31 @@ public struct SettingsPresentation: Sendable, Equatable {
         for row: AccountSettingsRow,
         in accounts: [GatewayAccount]
     ) -> GatewayAccount? {
-        let codex = accounts.filter { $0.provider.lowercased() == "codex" }
         let rowEmail = row.email.trimmingCharacters(in: .whitespacesAndNewlines)
         let rowAccountID = row.accountID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rowPlan = row.planType?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rowPlan = row.planType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        // Reject any Codex candidate that contradicts a known non-empty identity field
+        // on the row so partial snapshots can never cross-bind Plus↔Team or Alice↔Bob.
+        let codex = accounts.filter { account in
+            guard account.provider.lowercased() == "codex" else { return false }
+            let accountEmail = account.email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !rowEmail.isEmpty && !accountEmail.isEmpty,
+               accountEmail.lowercased() != rowEmail.lowercased() {
+                return false
+            }
+            let accountID = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !rowAccountID.isEmpty && !accountID.isEmpty,
+               accountID != rowAccountID {
+                return false
+            }
+            let accountPlan = account.planType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !rowPlan.isEmpty && !accountPlan.isEmpty,
+               accountPlan.lowercased() != rowPlan.lowercased() {
+                return false
+            }
+            return true
+        }
 
         if !rowEmail.isEmpty && !rowAccountID.isEmpty {
             let matches = codex.filter { account in
@@ -320,14 +341,14 @@ public struct SettingsPresentation: Sendable, Equatable {
             if matches.count == 1 { return matches[0] }
         }
 
-        if !rowEmail.isEmpty, let plan = rowPlan, !plan.isEmpty {
+        if !rowEmail.isEmpty && !rowPlan.isEmpty {
             let matches = codex.filter { account in
                 guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines),
                       let accountPlan = account.planType?.trimmingCharacters(in: .whitespacesAndNewlines) else {
                     return false
                 }
                 return email.lowercased() == rowEmail.lowercased()
-                    && accountPlan.lowercased() == plan.lowercased()
+                    && accountPlan.lowercased() == rowPlan.lowercased()
             }
             if matches.count == 1 { return matches[0] }
         }

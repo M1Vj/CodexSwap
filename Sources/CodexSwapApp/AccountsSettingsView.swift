@@ -162,8 +162,10 @@ private struct RankingSheet: View {
                                 Text(row.alias)
                                     .font(.body.weight(.medium))
                                     .lineLimit(1)
-                                if let plan = GatewayAccount.formatPlanLabel(row.planType),
-                                   !row.alias.localizedCaseInsensitiveContains(plan) {
+                                if let plan = MenuAccountPresentation.deduplicatedPlanBadge(
+                                    planType: row.planType,
+                                    alias: row.alias
+                                ) {
                                     Text(plan)
                                         .font(.caption2.weight(.medium))
                                         .padding(.horizontal, 5)
@@ -196,8 +198,37 @@ private struct RankingSheet: View {
                         if !row.routingEnabled {
                             TintedStatusLabel("Paused", systemImage: "pause.circle.fill", tint: .orange)
                         }
+                        HStack(spacing: 4) {
+                            Button {
+                                moveRow(at: index, delta: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == 0)
+                            .help("Move \(row.alias) up")
+                            .accessibilityLabel("Move \(row.alias) up")
+
+                            Button {
+                                moveRow(at: index, delta: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index >= order.count - 1)
+                            .help("Move \(row.alias) down")
+                            .accessibilityLabel("Move \(row.alias) down")
+                        }
                     }
                     .padding(.vertical, 2)
+                    .modifier(RankingRowMoveAccessibilityModifier(
+                        canMoveUp: index > 0,
+                        canMoveDown: index < order.count - 1,
+                        onMoveUp: { moveRow(at: index, delta: -1) },
+                        onMoveDown: { moveRow(at: index, delta: 1) }
+                    ))
                 }
                 .onMove { source, destination in
                     order.move(fromOffsets: source, toOffset: destination)
@@ -220,6 +251,38 @@ private struct RankingSheet: View {
         }
         .frame(minWidth: 480, idealWidth: 520, minHeight: 420, idealHeight: 500)
         .onAppear { order = model.presentation.accounts }
+    }
+
+    private func moveRow(at index: Int, delta: Int) {
+        let target = index + delta
+        guard order.indices.contains(index), order.indices.contains(target) else { return }
+        let moved = order.remove(at: index)
+        order.insert(moved, at: target)
+    }
+}
+
+private struct RankingRowMoveAccessibilityModifier: ViewModifier {
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch (canMoveUp, canMoveDown) {
+        case (true, true):
+            content
+                .accessibilityAction(named: "Move up", onMoveUp)
+                .accessibilityAction(named: "Move down", onMoveDown)
+        case (true, false):
+            content
+                .accessibilityAction(named: "Move up", onMoveUp)
+        case (false, true):
+            content
+                .accessibilityAction(named: "Move down", onMoveDown)
+        case (false, false):
+            content
+        }
     }
 }
 
@@ -311,7 +374,15 @@ private struct AccountCard: View {
                 StatusChip(text: planLabel, tint: planLabel.lowercased() == "team" ? .blue : .secondary)
             }
             if let gatewayAccount {
-                GatewayPriorityWeightChip(account: gatewayAccount, gateway: gateway)
+                let gatewayDisplayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(
+                    gatewayAccount,
+                    among: gateway.snapshot.accounts
+                )
+                GatewayPriorityWeightChip(
+                    account: gatewayAccount,
+                    displayIdentity: gatewayDisplayIdentity,
+                    gateway: gateway
+                )
             }
             if account.isDraining {
                 StatusChip(text: "Draining by others", tint: .orange)

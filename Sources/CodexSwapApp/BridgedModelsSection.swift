@@ -1,209 +1,7 @@
 import SwiftUI
 import SwapKit
 
-/// Manages non-Codex models served through the proxy's translation lane. Requests
-/// naming an enabled model here bypass Codex accounts entirely and are translated
-/// to the entry's OpenAI-compatible Chat Completions endpoint.
-struct BridgedModelsSection: View {
-    let onPersistenceResult: (Bool) -> Void
-    @State private var entries: [BridgedModel] = []
-    @State private var loaded = false
-    @State private var persistenceMessage: String?
-    @State private var editGeneration = SettingsEditGeneration()
-
-    init(onPersistenceResult: @escaping (Bool) -> Void) {
-        self.onPersistenceResult = onPersistenceResult
-    }
-
-    var body: some View {
-        SettingsSection(title: "Free & Bridged Models") {
-            Text("Requests for these models are answered by their own gateway instead of your Codex accounts, so they never consume quota. The base URL should end at the version segment (for example https://opencode.ai/zen/v1).")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            ForEach($entries) { $entry in
-                BridgedModelRow(entry: $entry) { persist() }
-            }
-            .onDelete { offsets in
-                entries.remove(atOffsets: offsets)
-                persist()
-            }
-
-            HStack {
-                Button("Add Model") {
-                    entries.append(
-                        BridgedModel(
-                            modelID: "",
-                            displayName: "",
-                            baseURL: "",
-                            enabled: false
-                        )
-                    )
-                    persist()
-                }
-                Spacer()
-                if !entries.isEmpty {
-                    Button("Reset to Defaults") {
-                        entries = Settings.default.bridgedModels
-                        persist()
-                    }
-                }
-            }
-
-            if entriesValidationMessage.hasPrefix("⚠") {
-                TintedStatusLabel(
-                    String(entriesValidationMessage.dropFirst(2)),
-                    systemImage: "exclamationmark.triangle.fill",
-                    tint: .orange,
-                    font: .callout,
-                    emphasized: true
-                )
-            } else {
-                Text(entriesValidationMessage)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let persistenceMessage {
-                TintedStatusLabel(persistenceMessage, systemImage: "exclamationmark.triangle.fill", tint: .orange,
-                                  emphasized: true)
-            }
-        }
-        .task { reload() }
-    }
-
-    private var entriesValidationMessage: String {
-        let duplicateIDs = Dictionary(grouping: entries.filter { !$0.modelID.isEmpty }, by: \.modelID)
-            .filter { $0.value.count > 1 }
-        if !duplicateIDs.isEmpty {
-            return "⚠ Duplicate model IDs: \(duplicateIDs.keys.sorted().joined(separator: ", "))"
-        }
-        let missingBase = entries.filter {
-            !$0.modelID.isEmpty && BridgedModel.validatedBaseURL($0.baseURL) == nil
-        }
-        if !missingBase.isEmpty {
-            return "⚠ Invalid base URL for: \(missingBase.map(\.modelID).joined(separator: ", "))"
-        }
-        return "Enabled models are matched by the request's model field."
-    }
-
-    private func reload() {
-        let token = editGeneration.generation
-        Task {
-            let settings = await SettingsStoreBridge.bridgedModelsPersistence.current()
-            await MainActor.run {
-                guard editGeneration.canApplyReload(token) else { return }
-                entries = settings.bridgedModels
-                loaded = true
-            }
-        }
-    }
-
-    private func persist() {
-        let token = editGeneration.markEdited()
-        let snapshot = entries
-        Task { @MainActor in
-            do {
-                let accepted = try await SettingsStoreBridge.bridgedModelsPersistence.persist(snapshot)
-                guard accepted else {
-                    onPersistenceResult(false)
-                    return
-                }
-                guard editGeneration.markPersisted(token) else {
-                    onPersistenceResult(false)
-                    return
-                }
-                persistenceMessage = nil
-                onPersistenceResult(true)
-            } catch {
-                guard editGeneration.generation == token else { return }
-                persistenceMessage = "Bridged model changes could not be saved. Your edits remain visible; try again."
-                onPersistenceResult(false)
-            }
-        }
-    }
-}
-
-private struct BridgedModelRow: View {
-    @Binding var entry: BridgedModel
-    let onChange: () -> Void
-
-    var body: some View {
-        GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Toggle(isOn: Binding(
-                        get: { entry.enabled },
-                        set: { enabled in
-                            entry.enabled = enabled
-                            onChange()
-                        }
-                    )) {
-                        Text(entry.displayName.isEmpty ? "(unnamed)" : entry.displayName)
-                            .font(.headline)
-                    }
-                    .toggleStyle(.switch)
-                    Spacer()
-                    Button(role: .destructive) {
-                        // Removal is handled by the parent list; kept minimal here.
-                    } label: {
-                        EmptyView()
-                    }
-                    .hidden()
-                }
-
-                LabeledContent("Model ID") {
-                    TextField("gateway-model-id", text: $entry.modelID)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: entry.modelID) { onChange() }
-                }
-                LabeledContent("Display Name") {
-                    TextField("optional", text: $entry.displayName)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: entry.displayName) { onChange() }
-                }
-                LabeledContent("Base URL") {
-                    TextField("https://provider.example/v1", text: $entry.baseURL)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: entry.baseURL) { onChange() }
-                }
-                LabeledContent("API Key") {
-                    SecureField("empty for free tiers", text: $entry.apiKey)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: entry.apiKey) { onChange() }
-                }
-                priceField("Input $/1M", keyPath: \.inputPricePerMillion)
-                priceField("Cached input $/1M", keyPath: \.cachedInputPricePerMillion)
-                priceField("Cache write $/1M", keyPath: \.cacheWriteInputPricePerMillion)
-                priceField("Output $/1M", keyPath: \.outputPricePerMillion)
-            }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private func priceField(
-        _ title: String,
-        keyPath: WritableKeyPath<BridgedModel, Double?>
-    ) -> some View {
-        LabeledContent(title) {
-            TextField("optional", text: Binding(
-                get: { entry[keyPath: keyPath].map { String($0) } ?? "" },
-                set: { raw in
-                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
-                        entry[keyPath: keyPath] = nil
-                    } else if let value = Double(trimmed), value.isFinite, value >= 0 {
-                        entry[keyPath: keyPath] = value
-                    }
-                    onChange()
-                }
-            ))
-            .textFieldStyle(.roundedBorder)
-        }
-    }
-}
-
-/// Live token usage for bridged models. These lanes consume no Codex quota;
+/// Live token usage for OpenCode Proxy and bridged models. These lanes consume no Codex quota;
 /// totals come from the proxy's own accounting, and estimated cost appears once
 /// a model's optional per-million pricing is filled in.
 enum BridgedUsagePresentation {
@@ -255,11 +53,13 @@ struct BridgedUsageRefreshState: Sendable, Equatable {
 
 struct BridgedUsageSection: View {
     let pricingRevision: UInt
+    var title: String = "OpenCode Proxy Usage"
+    var emptyMessage: String = "No OpenCode Proxy traffic recorded yet."
     @State private var snapshot: BridgedUsageStore.Snapshot?
     @State private var refresh = BridgedUsageRefreshState()
 
     var body: some View {
-        SettingsSection(title: "Bridged Model Usage") {
+        SettingsSection(title: title) {
             if let snapshot, !(snapshot.todayRows.isEmpty && snapshot.allTimeRows.isEmpty) {
                 usageTable(snapshot)
                 HStack {
@@ -272,7 +72,7 @@ struct BridgedUsageSection: View {
                     Spacer()
                 }
             } else {
-                Text("No bridged-model traffic recorded yet.")
+                Text(emptyMessage)
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

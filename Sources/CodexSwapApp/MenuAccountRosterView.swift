@@ -98,33 +98,42 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
 
     private(set) var items: [MenuRosterItem]
     private(set) var rowContainers: [MenuRowContainer] = []
+    private(set) var focusedIndex: Int?
+    private(set) var lastAccessibilityAnnouncement: String?
     private let isEnabled: Bool
     private let allowsReorder: Bool
+    private let doubleClickGraceInterval: TimeInterval
     private let onSelect: (String) -> Void
-    private let onDoubleClick: (String) -> Void
+    private let onDoubleClick: ((String) -> Void)?
     private let onReorder: ([String]) -> Void
 
     private let dropIndicatorLayer = CALayer()
     private var dragSession: MenuRosterDragSession?
     private var pressOffsetInRow: CGFloat = 0
-    private var cursorPushed = false
+    private nonisolated(unsafe) var cursorPushed = false
     private var hoveredIndex: Int?
+    private nonisolated(unsafe) var pendingSingleClickTask: Task<Void, Never>?
+    private var singleClickGeneration: UInt64 = 0
 
     var onDragStateChanged: ((Bool) -> Void)?
+    var onPointerTrackingEnded: (() -> Void)?
     var isDragging: Bool { dragSession?.isDragging == true }
+    var isTrackingPointer: Bool { dragSession != nil || isDragging || pendingSingleClickTask != nil }
 
     init(
         items: [MenuRosterItem],
         width: CGFloat,
         isEnabled: Bool,
         allowsReorder: Bool,
+        doubleClickGraceInterval: TimeInterval = NSEvent.doubleClickInterval,
         onSelect: @escaping (String) -> Void,
-        onDoubleClick: @escaping (String) -> Void,
+        onDoubleClick: ((String) -> Void)?,
         onReorder: @escaping ([String]) -> Void
     ) {
         self.items = items
         self.isEnabled = isEnabled
         self.allowsReorder = allowsReorder
+        self.doubleClickGraceInterval = doubleClickGraceInterval
         self.onSelect = onSelect
         self.onDoubleClick = onDoubleClick
         self.onReorder = onReorder
@@ -145,12 +154,15 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
         containers.reserveCapacity(items.count)
         for item in items {
             let alias = item.alias
+            let doubleClickHandler: (() -> Void)? = onDoubleClick == nil ? nil : { [weak self] in
+                self?.onDoubleClick?(alias)
+            }
             let container = MenuRowContainer(
                 row: item.row,
                 width: initialWidth,
                 isEnabled: isEnabled,
                 onSelect: { [weak self] in self?.onSelect(alias) },
-                onDoubleClick: { [weak self] in self?.onDoubleClick(alias) }
+                onDoubleClick: doubleClickHandler
             )
             container.forwardsEventsToParentRoster = true
             containers.append(container)
@@ -165,6 +177,22 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
 
         setAccessibilityElement(false)
         setAccessibilityRole(.group)
+    }
+
+    deinit {
+        pendingSingleClickTask?.cancel()
+        if cursorPushed {
+            cursorPushed = false
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    NSCursor.pop()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    NSCursor.pop()
+                }
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -255,32 +283,120 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
         guard isEnabled else { return }
         let point = convert(event.locationInWindow, from: nil)
         guard let index = rowIndex(atY: point.y) else { return }
+        focusedIndex = index
 
-        if event.clickCount == 2 {
+        if event.clickCount >= 2 {
+            cancelPendingSingleClick()
             cancelActiveDrag()
             dragSession = nil
-            onDoubleClick(items[index].alias)
+            if event.clickCount == 2, let onDoubleClick {
+                onDoubleClick(items[index].alias)
+            } else {
+                onPointerTrackingEnded?()
+            }
             return
         }
 
         if event.clickCount == 1 {
+            cancelPendingSingleClick()
             let rowFrame = rowContainers[index].frame
             pressOffsetInRow = point.y - rowFrame.minY
-            if !allowsReorder || items.count <= 1 {
-                dragSession = nil
-                if items[index].row.allowsSingleClickSelection {
-                    onSelect(items[index].alias)
-                }
-                return
-            }
             dragSession = MenuRosterDragSession(startIndex: index, startY: point.y)
+
+            if let window {
+                window.trackEvents(
+                    matching: [.leftMouseDragged, .leftMouseUp, .keyDown, .rightMouseDown],
+                    timeout: NSEvent.foreverDuration,
+                    mode: .eventTracking
+                ) { [weak self] trackedEvent, stop in
+                    guard let self, let trackedEvent, self.dragSession != nil else {
+                        stop.pointee = true
+                        return
+                    }
+                    switch trackedEvent.type {
+                    case .leftMouseDragged:
+                        let localPoint = self.convert(trackedEvent.locationInWindow, from: nil)
+                        self.handlePointerDragged(at: localPoint)
+                    case .leftMouseUp:
+                        let localPoint = self.convert(trackedEvent.locationInWindow, from: nil)
+                        self.handlePointerUp(at: localPoint, clickCount: trackedEvent.clickCount)
+                        stop.pointee = true
+                    case .rightMouseDown:
+                        self.handleCancelDrag()
+                        stop.pointee = true
+                    case .keyDown:
+                        if trackedEvent.keyCode == 53 {
+                            self.handleCancelDrag()
+                            stop.pointee = true
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        handlePointerDragged(at: point)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        handlePointerUp(at: point, clickCount: event.clickCount)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isEnabled else {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.keyCode {
+        case 53: // Escape
+            if dragSession != nil || pendingSingleClickTask != nil {
+                handleCancelDrag()
+                return
+            }
+        case 126: // Up arrow
+            if event.modifierFlags.contains(.option), allowsReorder, items.count > 1 {
+                if let current = focusedIndex ?? hoveredIndex, current > 0, items.indices.contains(current) {
+                    let alias = items[current].alias
+                    moveItemByAlias(alias, delta: -1)
+                    setKeyboardFocus(current - 1)
+                }
+                return
+            }
+            moveKeyboardFocus(delta: -1)
+            return
+        case 125: // Down arrow
+            if event.modifierFlags.contains(.option), allowsReorder, items.count > 1 {
+                if let current = focusedIndex ?? hoveredIndex, current < items.count - 1, items.indices.contains(current) {
+                    let alias = items[current].alias
+                    moveItemByAlias(alias, delta: 1)
+                    setKeyboardFocus(current + 1)
+                }
+                return
+            }
+            moveKeyboardFocus(delta: 1)
+            return
+        case 36, 76, 49: // Return, Enter, Space
+            if let current = focusedIndex ?? hoveredIndex,
+               items.indices.contains(current),
+               items[current].row.allowsSingleClickSelection {
+                cancelPendingSingleClick()
+                onSelect(items[current].alias)
+                return
+            }
+        default:
+            break
+        }
+        super.keyDown(with: event)
+    }
+
+    private func handlePointerDragged(at point: NSPoint) {
         guard isEnabled, allowsReorder, items.count > 1, var session = dragSession else { return }
         let wasDragging = session.isDragging
-        let point = convert(event.locationInWindow, from: nil)
         let heights = rowContainers.map(\.frame.height)
         guard rowContainers.indices.contains(session.startIndex) else { return }
         let draggedContainer = rowContainers[session.startIndex]
@@ -294,6 +410,7 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
         guard active else { return }
 
         if !wasDragging {
+            cancelPendingSingleClick()
             beginDragVisuals(for: session.startIndex)
         }
 
@@ -337,7 +454,7 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
         CATransaction.commit()
     }
 
-    override func mouseUp(with event: NSEvent) {
+    private func handlePointerUp(at point: NSPoint, clickCount: Int) {
         guard let session = dragSession else { return }
         dragSession = nil
 
@@ -348,22 +465,27 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
             } else {
                 layoutRows(animated: window != nil)
             }
-        } else if event.clickCount == 1,
-                  items.indices.contains(session.startIndex),
-                  items[session.startIndex].row.allowsSingleClickSelection {
-            onSelect(items[session.startIndex].alias)
+            onDragStateChanged?(false)
+            return
+        }
+
+        if clickCount == 1,
+           rowContainers.indices.contains(session.startIndex),
+           items.indices.contains(session.startIndex),
+           rowContainers[session.startIndex].frame.contains(point),
+           items[session.startIndex].row.allowsSingleClickSelection {
+            scheduleOrFireSingleClick(for: items[session.startIndex].alias)
+        } else {
+            onPointerTrackingEnded?()
         }
     }
 
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53, dragSession?.isDragging == true {
-            cancelActiveDrag()
-            return
-        }
-        super.keyDown(with: event)
+    private func handleCancelDrag() {
+        cancelActiveDrag()
     }
 
     func cancelActiveDrag() {
+        cancelPendingSingleClick()
         guard let session = dragSession else {
             popCursorIfNeeded()
             return
@@ -372,8 +494,59 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
         if session.isDragging {
             endDragVisuals(for: session.startIndex)
             layoutRows(animated: window != nil)
+            onDragStateChanged?(false)
         } else {
             popCursorIfNeeded()
+            onPointerTrackingEnded?()
+        }
+    }
+
+    private func scheduleOrFireSingleClick(for alias: String) {
+        cancelPendingSingleClick()
+        let delay = doubleClickGraceInterval
+        guard onDoubleClick != nil, delay > 0 else {
+            onSelect(alias)
+            onPointerTrackingEnded?()
+            return
+        }
+        let generation = singleClickGeneration
+        pendingSingleClickTask = Task { @MainActor [weak self] in
+            let nanos = UInt64(max(0, delay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard let self, !Task.isCancelled, self.singleClickGeneration == generation else { return }
+            self.pendingSingleClickTask = nil
+            self.onSelect(alias)
+            self.onPointerTrackingEnded?()
+        }
+    }
+
+    private func cancelPendingSingleClick() {
+        singleClickGeneration &+= 1
+        pendingSingleClickTask?.cancel()
+        pendingSingleClickTask = nil
+    }
+
+    private func moveKeyboardFocus(delta: Int) {
+        guard !items.isEmpty else { return }
+        let nextIndex: Int
+        if let current = focusedIndex ?? hoveredIndex {
+            nextIndex = min(max(0, current + delta), items.count - 1)
+        } else {
+            nextIndex = delta >= 0 ? 0 : items.count - 1
+        }
+        setKeyboardFocus(nextIndex)
+    }
+
+    private func setKeyboardFocus(_ index: Int?) {
+        focusedIndex = index
+        hoveredIndex = index
+        for (rowIdx, container) in rowContainers.enumerated() {
+            container.setMenuHighlighted(rowIdx == index)
+        }
+        if let index, rowContainers.indices.contains(index) {
+            toolTip = rowContainers[index].toolTip ?? rowContainers[index].currentRow.tooltipSummary
+        } else {
+            toolTip = nil
         }
     }
 
@@ -410,7 +583,6 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
         dragged.layer?.shadowRadius = 0
         dragged.layer?.shadowOffset = .zero
         dragged.updateRow(dragged.currentRow.updating(isDragging: false), width: bounds.width)
-        onDragStateChanged?(false)
     }
 
     private func popCursorIfNeeded() {
@@ -451,6 +623,17 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
         let target = index + delta
         guard items.indices.contains(target) else { return }
         applyReorder(from: index, to: target)
+        let newRank = target + 1
+        let announcement = "Moved \(alias) to rank #\(newRank)"
+        lastAccessibilityAnnouncement = announcement
+        NSAccessibility.post(
+            element: self,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: announcement,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
     }
 
     private func refreshMoveActions() {
@@ -507,10 +690,13 @@ final class MenuAccountRosterView: NSView, MenuWidthSynchronizable {
         let nextIndex = bounds.contains(point) ? rowIndex(atY: point.y) : nil
         guard nextIndex != hoveredIndex else { return }
         hoveredIndex = nextIndex
+        if let nextIndex {
+            focusedIndex = nextIndex
+        }
         for (index, container) in rowContainers.enumerated() {
             container.setMenuHighlighted(index == nextIndex)
         }
-        toolTip = nextIndex.map { rowContainers[$0].currentRow.accessibilitySummary }
+        toolTip = nextIndex.map { rowContainers[$0].toolTip ?? rowContainers[$0].currentRow.tooltipSummary }
     }
 
     private func clearHover() {

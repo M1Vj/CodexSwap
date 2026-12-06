@@ -231,11 +231,213 @@ final class MenuAccountRosterDragTests: XCTestCase {
         XCTAssertTrue(reorderedCalls.isEmpty)
     }
 
-    func testSingleClickBelowThresholdSelectsLegacyRowWithoutReordering() throws {
+    func testSingleClickBelowThresholdSelectsLegacyRowWithoutReordering() async throws {
         var reorderedCalls: [[String]] = []
         var selectCalls: [String] = []
         let roster = MenuAccountRosterView(
             items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360,
+            isEnabled: true,
+            allowsReorder: true,
+            doubleClickGraceInterval: 0.03,
+            onSelect: { selectCalls.append($0) },
+            onDoubleClick: { _ in },
+            onReorder: { reorderedCalls.append($0) }
+        )
+
+        let startY = roster.rowContainers[1].frame.midY
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 30, y: startY), eventNumber: 20))
+        XCTAssertTrue(roster.isTrackingPointer)
+        roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: NSPoint(x: 30, y: startY + 3.0), eventNumber: 21))
+        XCTAssertFalse(roster.isDragging)
+        XCTAssertTrue(roster.isTrackingPointer)
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 30, y: startY + 3.0), eventNumber: 22))
+        XCTAssertTrue(roster.isTrackingPointer, "Background menu rebuilds stay deferred until the pending single click settles")
+        XCTAssertTrue(selectCalls.isEmpty, "Single click should wait for double-click grace interval")
+
+        try await Task.sleep(nanoseconds: 70_000_000)
+
+        XCTAssertFalse(roster.isTrackingPointer)
+        XCTAssertEqual(selectCalls, ["beta"])
+        XCTAssertTrue(reorderedCalls.isEmpty)
+    }
+
+    func testReorderFiresBeforeDragStateChangedFalseAndIsTrackingPointerTracksLifecycle() throws {
+        var events: [String] = []
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta", "gamma"]),
+            width: 360,
+            isEnabled: true,
+            allowsReorder: true,
+            onSelect: { _ in },
+            onDoubleClick: { _ in },
+            onReorder: { order in events.append("reorder:\(order.joined(separator: ","))") }
+        )
+        roster.onDragStateChanged = { dragging in
+            events.append("drag:\(dragging)")
+        }
+
+        let row0MidY = roster.rowContainers[0].frame.midY
+        let row2MidY = roster.rowContainers[2].frame.midY
+
+        XCTAssertFalse(roster.isTrackingPointer)
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 40, y: row0MidY), eventNumber: 100))
+        XCTAssertTrue(roster.isTrackingPointer, "isTrackingPointer must be true immediately on mouseDown before 5pt threshold")
+        XCTAssertFalse(roster.isDragging)
+
+        roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: NSPoint(x: 40, y: row2MidY), eventNumber: 101))
+        XCTAssertTrue(roster.isDragging)
+        XCTAssertTrue(roster.isTrackingPointer)
+
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 40, y: row2MidY), eventNumber: 102))
+        XCTAssertFalse(roster.isDragging)
+        XCTAssertFalse(roster.isTrackingPointer)
+        XCTAssertEqual(events, ["drag:true", "reorder:beta,gamma,alpha", "drag:false"])
+
+        // Also verify cancelActiveDrag clears isTrackingPointer before drag threshold.
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 40, y: row0MidY), eventNumber: 103))
+        XCTAssertTrue(roster.isTrackingPointer)
+        roster.cancelActiveDrag()
+        XCTAssertFalse(roster.isTrackingPointer)
+    }
+
+    func testOffRowHorizontalReleaseCancelsLegacySelection() async throws {
+        var selectCalls: [String] = []
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360,
+            isEnabled: true,
+            allowsReorder: true,
+            doubleClickGraceInterval: 0.02,
+            onSelect: { selectCalls.append($0) },
+            onDoubleClick: { _ in },
+            onReorder: { _ in }
+        )
+
+        let row0MidY = roster.rowContainers[0].frame.midY
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 40, y: row0MidY), eventNumber: 110))
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 420, y: row0MidY), eventNumber: 111))
+
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(selectCalls.isEmpty, "Releasing horizontally outside row bounds must cancel single-click selection")
+    }
+
+    func testViewDidMoveToWindowMidDragCancelsCleanlyAndNotifiesDragEnd() throws {
+        var dragStates: [Bool] = []
+        var reorderedCalls: [[String]] = []
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta", "gamma"]),
+            width: 360,
+            isEnabled: true,
+            allowsReorder: true,
+            onSelect: { _ in },
+            onDoubleClick: { _ in },
+            onReorder: { reorderedCalls.append($0) }
+        )
+        roster.onDragStateChanged = { dragStates.append($0) }
+
+        let row0MidY = roster.rowContainers[0].frame.midY
+        let row2MidY = roster.rowContainers[2].frame.midY
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 40, y: row0MidY), eventNumber: 120))
+        roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: NSPoint(x: 40, y: row2MidY), eventNumber: 121))
+        XCTAssertTrue(roster.isDragging)
+
+        // Simulate menu close detaching the view (window == nil).
+        roster.viewDidMoveToWindow()
+
+        XCTAssertFalse(roster.isDragging)
+        XCTAssertFalse(roster.isTrackingPointer)
+        XCTAssertEqual(dragStates, [true, false])
+        XCTAssertTrue(reorderedCalls.isEmpty)
+        XCTAssertTrue(roster.rowContainers.allSatisfy { !$0.currentRow.isDragging })
+    }
+
+    func testLegacyDoubleClickSequenceNeverActivatesSingleClickInMultiRowOrSingleRow() async throws {
+        for aliases in [["alpha", "beta"], ["solo"]] {
+            var selectCalls: [String] = []
+            var doubleClickCalls: [String] = []
+            let allowsReorder = aliases.count > 1
+            let roster = MenuAccountRosterView(
+                items: makeItems(aliases: aliases, allowsSingleClick: true),
+                width: 360,
+                isEnabled: true,
+                allowsReorder: allowsReorder,
+                doubleClickGraceInterval: 0.04,
+                onSelect: { selectCalls.append($0) },
+                onDoubleClick: { doubleClickCalls.append($0) },
+                onReorder: { _ in }
+            )
+
+            let targetY = roster.rowContainers[0].frame.midY
+            // Click 1 down + up
+            roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 40, y: targetY), clickCount: 1, eventNumber: 130))
+            roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 40, y: targetY), clickCount: 1, eventNumber: 131))
+            XCTAssertTrue(selectCalls.isEmpty, "Click 1 must not immediately fire onSelect before double-click grace expires")
+            XCTAssertTrue(roster.isTrackingPointer, "Background menu rebuilds must stay deferred during the double-click grace window")
+
+            // Click 2 arrives within grace interval
+            roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 40, y: targetY), clickCount: 2, eventNumber: 132))
+            roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 40, y: targetY), clickCount: 2, eventNumber: 133))
+            XCTAssertFalse(roster.isTrackingPointer)
+
+            // Wait past the grace interval to prove click 1 was cancelled.
+            try await Task.sleep(nanoseconds: 80_000_000)
+
+            XCTAssertEqual(doubleClickCalls, [aliases[0]])
+            XCTAssertTrue(selectCalls.isEmpty, "Double-click must cancel deferred single-click for \(aliases)")
+        }
+    }
+
+    func testLegacyPendingSingleClickCancelsOnMenuCloseAndDragStart() async throws {
+        // 1. Menu close (viewDidMoveToWindow with window == nil) cancels pending click.
+        var selectCallsClose: [String] = []
+        let rosterClose = MenuAccountRosterView(
+            items: makeItems(aliases: ["solo"], allowsSingleClick: true),
+            width: 360,
+            isEnabled: true,
+            allowsReorder: false,
+            doubleClickGraceInterval: 0.04,
+            onSelect: { selectCallsClose.append($0) },
+            onDoubleClick: { _ in },
+            onReorder: { _ in }
+        )
+        let soloY = rosterClose.rowContainers[0].frame.midY
+        rosterClose.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: rosterClose, localPoint: NSPoint(x: 40, y: soloY), clickCount: 1, eventNumber: 140))
+        rosterClose.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: rosterClose, localPoint: NSPoint(x: 40, y: soloY), clickCount: 1, eventNumber: 141))
+        rosterClose.viewDidMoveToWindow()
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(selectCallsClose.isEmpty)
+
+        // 2. Starting a drag on another row cancels prior pending single-click.
+        var selectCallsDrag: [String] = []
+        var reorderedDrag: [[String]] = []
+        let rosterDrag = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360,
+            isEnabled: true,
+            allowsReorder: true,
+            doubleClickGraceInterval: 0.04,
+            onSelect: { selectCallsDrag.append($0) },
+            onDoubleClick: { _ in },
+            onReorder: { reorderedDrag.append($0) }
+        )
+        let row0Y = rosterDrag.rowContainers[0].frame.midY
+        let row1Y = rosterDrag.rowContainers[1].frame.midY
+        rosterDrag.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: rosterDrag, localPoint: NSPoint(x: 40, y: row0Y), clickCount: 1, eventNumber: 142))
+        rosterDrag.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: rosterDrag, localPoint: NSPoint(x: 40, y: row0Y), clickCount: 1, eventNumber: 143))
+        rosterDrag.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: rosterDrag, localPoint: NSPoint(x: 40, y: row1Y), clickCount: 1, eventNumber: 144))
+        rosterDrag.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: rosterDrag, localPoint: NSPoint(x: 40, y: row0Y), eventNumber: 145))
+        rosterDrag.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: rosterDrag, localPoint: NSPoint(x: 40, y: row0Y), eventNumber: 146))
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(selectCallsDrag.isEmpty)
+        XCTAssertEqual(reorderedDrag, [["beta", "alpha"]])
+    }
+
+    func testKeyboardNavigationOptionReorderVoiceOverAnnouncementAndAccessibilityHelp() throws {
+        var selectCalls: [String] = []
+        var reorderedCalls: [[String]] = []
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta", "gamma"], allowsSingleClick: true),
             width: 360,
             isEnabled: true,
             allowsReorder: true,
@@ -244,14 +446,44 @@ final class MenuAccountRosterDragTests: XCTestCase {
             onReorder: { reorderedCalls.append($0) }
         )
 
-        let startY = roster.rowContainers[1].frame.midY
-        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 30, y: startY), eventNumber: 20))
-        roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: NSPoint(x: 30, y: startY + 3.0), eventNumber: 21))
-        XCTAssertFalse(roster.isDragging)
-        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 30, y: startY + 3.0), eventNumber: 22))
+        // Accessibility help mentions reorder actions when move actions exist.
+        XCTAssertTrue(
+            roster.rowContainers[0].accessibilityHelp()?.contains("Use Move up or Move down actions to reorder.") == true
+        )
+        XCTAssertTrue(
+            roster.rowContainers[0].toolTip?.contains("Drag to reorder") == true
+        )
 
+        func keyEvent(code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: modifiers,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: code
+            ))
+        }
+
+        // Down arrow focuses row 0, second Down focuses row 1.
+        roster.keyDown(with: try keyEvent(code: 125))
+        XCTAssertEqual(roster.focusedIndex, 0)
+        roster.keyDown(with: try keyEvent(code: 125))
+        XCTAssertEqual(roster.focusedIndex, 1)
+
+        // Return activates focused row in Legacy mode.
+        roster.keyDown(with: try keyEvent(code: 36))
         XCTAssertEqual(selectCalls, ["beta"])
-        XCTAssertTrue(reorderedCalls.isEmpty)
+
+        // Option+Up moves beta from rank #2 to rank #1 and records VoiceOver announcement.
+        roster.keyDown(with: try keyEvent(code: 126, modifiers: [.option]))
+        XCTAssertEqual(roster.focusedIndex, 0)
+        XCTAssertEqual(reorderedCalls, [["beta", "alpha", "gamma"]])
+        XCTAssertEqual(roster.lastAccessibilityAnnouncement, "Moved beta to rank #1")
     }
 
     func testEscapeCancelsActiveDragWithoutEmittingReorder() throws {

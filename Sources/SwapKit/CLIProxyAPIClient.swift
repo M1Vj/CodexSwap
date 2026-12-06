@@ -122,7 +122,7 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectab
 
     public var customMirror: Mirror {
         Mirror(self, children: ["id": id, "provider": provider, "email": email as Any,
-                                "accountID": accountID as Any, "planType": planType as Any,
+                                "hasAccountID": accountID != nil, "planType": planType as Any,
                                 "disabled": disabled as Any, "priority": priority as Any,
                                 "weight": weight as Any, "status": status as Any,
                                 "statusMessage": statusMessage as Any, "canManage": canManage,

@@ -175,6 +175,37 @@ final class GatewayAccountListPresentationTests: XCTestCase {
         XCTAssertFalse(emailLessLabel.contains(", ,"), emailLessLabel)
     }
 
+    func testGivenSameEmailPlusAndTeamAccountsWhenBuildingRowAccessibilityLabelThenPlanDisambiguatesVoiceOver() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let plus = GatewayAccount(
+            id: "codex-plus",
+            provider: "codex",
+            email: "member@example.test",
+            disabled: false,
+            planType: "plus"
+        )
+        let team = GatewayAccount(
+            id: "codex-team",
+            provider: "codex",
+            email: "member@example.test",
+            disabled: false,
+            planType: "team"
+        )
+        let peers = [plus, team]
+
+        let plusLabel = GatewayAccountListPresentation.rowAccessibilityLabel(account: plus, peers: peers, now: now)
+        let teamLabel = GatewayAccountListPresentation.rowAccessibilityLabel(account: team, peers: peers, now: now)
+        XCTAssertTrue(plusLabel.contains("Codex · member@example.test · Plus"), plusLabel)
+        XCTAssertTrue(teamLabel.contains("Codex · member@example.test · Team"), teamLabel)
+
+        let explicitLabel = GatewayAccountListPresentation.rowAccessibilityLabel(
+            account: team,
+            displayIdentity: "member@example.test · Team",
+            now: now
+        )
+        XCTAssertTrue(explicitLabel.contains("Codex · member@example.test · Team"), explicitLabel)
+    }
+
     func testGivenMenuActionsWhenSettingsAddsRowsThenMenuDefaultsStayUnchanged() {
         XCTAssertEqual(GatewayMenuAccountAction.available(for: account("a", provider: "claude")),
                        [.setDisabled(true), .refresh, .remove])

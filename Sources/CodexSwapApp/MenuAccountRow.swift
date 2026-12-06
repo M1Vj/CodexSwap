@@ -133,6 +133,32 @@ struct MenuAccountRow: View {
         )
     }
 
+    var tooltipSummary: String {
+        var parts = ["#\(rank) \(alias)"]
+        if let planLabel, !planLabel.isEmpty {
+            parts.append(planLabel)
+        }
+        if !windows.isEmpty {
+            parts.append(windows.map { "\($0.label) \($0.usedPercent)%" }.joined(separator: " · "))
+        } else {
+            parts.append(emptyUsageCaption)
+        }
+        if !isEnabled {
+            parts.append(disabledReason ?? "Unavailable")
+        } else {
+            var hints: [String] = []
+            if showDragHandle {
+                hints.append("Drag to reorder")
+            }
+            if allowsSingleClickSelection {
+                hints.append("Click to select")
+            }
+            hints.append(isSticky ? "Double-click to release pin" : "Double-click to pin")
+            parts.append(hints.joined(separator: " · "))
+        }
+        return parts.joined(separator: " — ")
+    }
+
     var emptyUsageCaption: String {
         if needsLogin {
             return allowsSingleClick
@@ -283,6 +309,20 @@ enum MenuAccountPresentation {
     static func costText(_ estimate: Double?) -> String? {
         guard let estimate, estimate.isFinite, estimate >= 0 else { return nil }
         return String(format: "~$%.2f", estimate)
+    }
+
+    /// Returns a formatted plan badge only when the alias does not already contain the
+    /// plan name as a standalone word/delimiter-bounded token (so `"professor"` keeps
+    /// `"Pro"` and `"freeman"` keeps `"Free"`, while `"work-team"` suppresses `"Team"`).
+    static func deduplicatedPlanBadge(planType: String?, alias: String) -> String? {
+        guard let plan = GatewayAccount.formatPlanLabel(planType), !plan.isEmpty else {
+            return nil
+        }
+        let pattern = "(?<![A-Za-z0-9])\(NSRegularExpression.escapedPattern(for: plan))(?![A-Za-z0-9])"
+        if alias.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+            return nil
+        }
+        return plan
     }
 
     /// Stretches fluid custom views (and recurses into submenus) to match the resolved
@@ -576,16 +616,25 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
                 ))
             }
             setAccessibilityCustomActions(actions.isEmpty ? nil : actions)
+            var helpParts: [String] = []
             if onDoubleClick != nil, !row.allowsSingleClickSelection {
-                setAccessibilityHelp("Double-click or use Actions to \(row.isSticky ? "release" : "pin") manual override")
-            } else {
+                helpParts.append("Double-click or use Actions to \(row.isSticky ? "release" : "pin") manual override")
+            }
+            if onMoveUp != nil || onMoveDown != nil {
+                helpParts.append("Use Move up or Move down actions to reorder.")
+            }
+            if helpParts.isEmpty {
                 setAccessibilityHelp(nil)
+            } else if helpParts.count == 1 {
+                setAccessibilityHelp(helpParts[0])
+            } else {
+                setAccessibilityHelp("\(helpParts[0]). \(helpParts[1])")
             }
         } else {
             setAccessibilityCustomActions(nil)
             setAccessibilityHelp(nil)
         }
-        toolTip = row.accessibilitySummary
+        toolTip = row.tooltipSummary
     }
 
     func synchronizeToMenuWidth(_ width: CGFloat) {

@@ -80,4 +80,158 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         )
         XCTAssertEqual(filteredSearch.map(\.modelID), ["text-embedding-3-small"])
     }
+
+    func testOpenCodeProxySettingsPresentationExcludesAndFlagsReservedCodexSlugs() {
+        let discovered = [
+            BridgedModel(modelID: "deepseek-v4.1-flash-free", baseURL: "http://127.0.0.1:18080/zen/v1"),
+            BridgedModel(modelID: "gpt-6.1-sol", baseURL: "http://127.0.0.1:18080/zen/v1"),
+            BridgedModel(modelID: "GPT-6.2-Sol", baseURL: "http://127.0.0.1:18080/zen/v1"),
+        ]
+        let reserved: Set<String> = ["gpt-6.1-sol", "gpt-6.2-sol"]
+
+        let exposed = OpenCodeProxySettingsPresentation.exposedModels(
+            discovered: discovered,
+            enabled: true,
+            freeModelsOnly: false,
+            excludedModels: [],
+            reservedCodexSlugs: reserved
+        )
+        XCTAssertEqual(exposed.map(\.modelID), ["deepseek-v4.1-flash-free"])
+
+        let rows = OpenCodeProxySettingsPresentation.visibleRows(
+            discovered: discovered,
+            enabled: true,
+            freeModelsOnly: false,
+            excludedModels: [],
+            search: "",
+            reservedCodexSlugs: reserved
+        )
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.modelID, $0) })
+        XCTAssertEqual(byID["deepseek-v4.1-flash-free"]?.isReservedForCodex, false)
+        XCTAssertEqual(byID["deepseek-v4.1-flash-free"]?.isExposed, true)
+        XCTAssertEqual(byID["gpt-6.1-sol"]?.isReservedForCodex, true)
+        XCTAssertEqual(byID["gpt-6.1-sol"]?.isExposed, false)
+        XCTAssertEqual(byID["GPT-6.2-Sol"]?.isReservedForCodex, true)
+        XCTAssertEqual(byID["GPT-6.2-Sol"]?.isExposed, false)
+    }
+
+    func testRankingRequestCoalescerHandlesCoalescingCutoverRejectionAndReset() {
+        var coalescer = RankingRequestCoalescer()
+
+        // 1. Cutover rejection from menu reverts optimistic menu row order without alert.
+        let cutoverReject = coalescer.enqueue(
+            RankingRequest(orderedAliases: ["b", "a"], expectedEngine: .legacy, fromMenu: true),
+            cutoverActive: true,
+            gatewaySettingsLocked: false,
+            gatewayLockReason: nil,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        )
+        XCTAssertEqual(cutoverReject, .rejected(shouldRevertMenu: true, alertMessage: nil))
+
+        // 2. Gateway accountOperationInFlight rejects menu drop with revert, and settings drop with message.
+        let busyMenu = coalescer.enqueue(
+            RankingRequest(orderedAliases: ["b", "a"], expectedEngine: .gateway, fromMenu: true),
+            cutoverActive: false,
+            gatewaySettingsLocked: false,
+            gatewayLockReason: nil,
+            gatewayReachable: true,
+            accountOperationInFlight: true
+        )
+        XCTAssertEqual(busyMenu, .rejected(shouldRevertMenu: true, alertMessage: nil))
+
+        let busySettings = coalescer.enqueue(
+            RankingRequest(orderedAliases: ["b", "a"], expectedEngine: .gateway, fromMenu: false),
+            cutoverActive: false,
+            gatewaySettingsLocked: true,
+            gatewayLockReason: "Switch in progress.",
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        )
+        XCTAssertEqual(busySettings, .rejected(shouldRevertMenu: false, alertMessage: "Switch in progress."))
+
+        // 3. Valid drops coalesce latest order while a drain is running.
+        let first = coalescer.enqueue(
+            RankingRequest(orderedAliases: ["b", "a", "c"], expectedEngine: .gateway, fromMenu: true),
+            cutoverActive: false,
+            gatewaySettingsLocked: false,
+            gatewayLockReason: nil,
+            gatewayReachable: true,
+            accountOperationInFlight: false
+        )
+        guard case let .startDrain(gen1) = first else {
+            return XCTFail("Expected .startDrain, got \(first)")
+        }
+        XCTAssertEqual(
+            coalescer.nextRequest(generation: gen1)?.orderedAliases,
+            ["b", "a", "c"]
+        )
+
+        XCTAssertEqual(
+            coalescer.enqueue(
+                RankingRequest(orderedAliases: ["c", "b", "a"], expectedEngine: .gateway, fromMenu: true),
+                cutoverActive: false,
+                gatewaySettingsLocked: false,
+                gatewayLockReason: nil,
+                gatewayReachable: true,
+                accountOperationInFlight: false
+            ),
+            .coalesced
+        )
+        XCTAssertEqual(
+            coalescer.enqueue(
+                RankingRequest(orderedAliases: ["c", "a", "b"], expectedEngine: .gateway, fromMenu: true),
+                cutoverActive: false,
+                gatewaySettingsLocked: false,
+                gatewayLockReason: nil,
+                gatewayReachable: true,
+                accountOperationInFlight: false
+            ),
+            .coalesced
+        )
+        XCTAssertEqual(coalescer.nextRequest(generation: gen1)?.orderedAliases, ["c", "a", "b"])
+        XCTAssertNil(coalescer.nextRequest(generation: gen1))
+        XCTAssertFalse(coalescer.isRunning)
+
+        // 4. Reset cancels pending work and isolates stale generations.
+        let second = coalescer.enqueue(
+            RankingRequest(orderedAliases: ["a", "b"], expectedEngine: .legacy, fromMenu: false),
+            cutoverActive: false,
+            gatewaySettingsLocked: false,
+            gatewayLockReason: nil,
+            gatewayReachable: false,
+            accountOperationInFlight: false
+        )
+        guard case let .startDrain(gen2) = second else {
+            return XCTFail("Expected .startDrain")
+        }
+        coalescer.reset()
+        XCTAssertFalse(coalescer.isRunning)
+        XCTAssertNil(coalescer.pending)
+        XCTAssertNil(coalescer.nextRequest(generation: gen2))
+    }
+
+    func testPlanBadgeWordBoundaryDeduplicationPreservesSubstringsAndSuppressesStandaloneTokens() {
+        XCTAssertEqual(
+            MenuAccountPresentation.deduplicatedPlanBadge(planType: "pro", alias: "professor"),
+            "Pro"
+        )
+        XCTAssertEqual(
+            MenuAccountPresentation.deduplicatedPlanBadge(planType: "free", alias: "freeman"),
+            "Free"
+        )
+        XCTAssertNil(
+            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "work-team")
+        )
+        XCTAssertNil(
+            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "work_team")
+        )
+        XCTAssertNil(
+            MenuAccountPresentation.deduplicatedPlanBadge(planType: "plus", alias: "alice (Plus)")
+        )
+        XCTAssertEqual(
+            MenuAccountPresentation.deduplicatedPlanBadge(planType: "team", alias: "teammate"),
+            "Team"
+        )
+    }
 }

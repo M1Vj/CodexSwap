@@ -7,6 +7,20 @@ public enum GatewayPinToggleResult: Equatable, Sendable {
     case unpinned(alias: String, restoredPriority: Int)
 }
 
+public enum GatewayCodexAccountsError: Error, LocalizedError, Equatable, Sendable {
+    case rankingRollbackIncomplete(reason: String, unrecoveredAliases: [String])
+
+    public var errorDescription: String? {
+        switch self {
+        case let .rankingRollbackIncomplete(reason, unrecoveredAliases):
+            let accountsList = unrecoveredAliases.isEmpty
+                ? "one or more accounts"
+                : unrecoveredAliases.joined(separator: ", ")
+            return "Account ranking failed (\(reason)) and partial priority changes could not be rolled back for \(accountsList). Refresh accounts to inspect the current order."
+        }
+    }
+}
+
 struct GatewayPinRecord: Codable, Equatable, Sendable {
     let credentialName: String
     let previousPriority: Int
@@ -294,6 +308,22 @@ public actor GatewayCodexAccounts {
             guard readCurrentCredential(name: candidate.entry.name, expectedID: candidate.entry.account.telemetryID) != nil else {
                 continue
             }
+            let latestEntries = await entries()
+            let activePin: GatewayPinRecord? = readPinRecord().flatMap { record in
+                guard Self.verifiedPinnedAlias(for: record, in: latestEntries) != nil else { return nil }
+                let liveValid = snapshot.accounts.allSatisfy { account in
+                    guard account.provider.lowercased() == "codex",
+                          let name = account.credentialName,
+                          !removedNames.contains(name),
+                          account.disabled != true else { return true }
+                    let effective = max(max(0, account.priority ?? 0), livePriorityByName[name] ?? 0)
+                    if name == record.credentialName {
+                        return effective == record.pinnedPriority
+                    }
+                    return effective < record.pinnedPriority
+                }
+                return liveValid ? record : nil
+            }
             var otherPositivePriorities: [Int] = []
             for entry in liveEntries where entry.name != candidate.entry.name
                 && !removedNames.contains(entry.name)
@@ -312,8 +342,15 @@ public actor GatewayCodexAccounts {
                     otherPositivePriorities.append(effective)
                 }
             }
-            guard let minPositive = otherPositivePriorities.min() else { continue }
-            let targetPriority = minPositive > 1 ? minPositive - 1 : 1
+            let targetPriority: Int
+            if let minPositive = otherPositivePriorities.min() {
+                targetPriority = minPositive > 1 ? minPositive - 1 : 1
+            } else {
+                targetPriority = 1
+            }
+            if let activePin, targetPriority >= activePin.pinnedPriority {
+                continue
+            }
             if (try? await management.setPriority(targetPriority, for: candidate.credential)) != nil {
                 livePriorityByName[candidate.entry.name] = targetPriority
             }
@@ -1368,11 +1405,20 @@ public actor GatewayCodexAccounts {
         guard snapshot.status == .reachable else { throw GatewayError.unavailable }
 
         let liveEntries = await entries()
+        guard Set(liveEntries.map(\.name)) == Set(resolvedInitialEntries.map(\.name)) else {
+            throw GatewayError.accountConflict
+        }
         struct PlannedEntry {
             let entry: Entry
             let credential: GatewayAccount
+            let diskPriority: Int
+            let livePriority: Int
             let currentEffectivePriority: Int
             var targetPriority: Int
+
+            var needsWrite: Bool {
+                diskPriority != targetPriority || livePriority != targetPriority
+            }
         }
 
         var plan: [PlannedEntry] = []
@@ -1389,10 +1435,14 @@ public actor GatewayCodexAccounts {
                   }) else {
                 throw GatewayError.accountNotFound
             }
-            let currentEffective = max(liveEntry.account.priority, max(0, credential.priority ?? 0))
+            let diskPriority = liveEntry.account.priority
+            let livePriority = max(0, credential.priority ?? 0)
+            let currentEffective = max(diskPriority, livePriority)
             plan.append(PlannedEntry(
                 entry: liveEntry,
                 credential: credential,
+                diskPriority: diskPriority,
+                livePriority: livePriority,
                 currentEffectivePriority: currentEffective,
                 targetPriority: 0
             ))
@@ -1422,21 +1472,46 @@ public actor GatewayCodexAccounts {
             updatedPinRecord = nil
         }
 
-        var mutated: [(credential: GatewayAccount, previousPriority: Int)] = []
+        var mutated: [(alias: String, credential: GatewayAccount, previousPriority: Int)] = []
+        var attempted: (alias: String, credential: GatewayAccount, previousPriority: Int)?
         do {
-            for item in plan where item.currentEffectivePriority != item.targetPriority {
+            for item in plan where item.needsWrite {
                 try Task.checkCancellation()
+                let entryRecord = (
+                    alias: item.entry.account.alias,
+                    credential: item.credential,
+                    previousPriority: item.currentEffectivePriority
+                )
+                attempted = entryRecord
                 try await management.setPriority(item.targetPriority, for: item.credential)
-                mutated.append((credential: item.credential, previousPriority: item.currentEffectivePriority))
+                mutated.append(entryRecord)
+                attempted = nil
             }
         } catch {
-            if !mutated.isEmpty {
-                let toRollback = Array(mutated.reversed())
-                await Task.detached {
+            var rollbackTargets = Array(mutated.reversed())
+            if let uncertain = attempted {
+                rollbackTargets.insert(uncertain, at: 0)
+            }
+            if !rollbackTargets.isEmpty {
+                let toRollback = rollbackTargets
+                let unrecoveredAliases: [String] = await Task.detached {
+                    var failed: [String] = []
                     for entry in toRollback {
-                        _ = try? await management.setPriority(entry.previousPriority, for: entry.credential)
+                        do {
+                            try await management.setPriority(entry.previousPriority, for: entry.credential)
+                        } catch {
+                            failed.append(entry.alias)
+                        }
                     }
+                    return failed
                 }.value
+                if !unrecoveredAliases.isEmpty {
+                    let reason = (error as? GatewayError)?.errorDescription ?? "the gateway request failed"
+                    throw GatewayCodexAccountsError.rankingRollbackIncomplete(
+                        reason: reason,
+                        unrecoveredAliases: unrecoveredAliases
+                    )
+                }
             }
             throw error
         }
@@ -1448,11 +1523,25 @@ public actor GatewayCodexAccounts {
                 } catch {
                     if !mutated.isEmpty {
                         let toRollback = Array(mutated.reversed())
-                        await Task.detached {
+                        let unrecoveredAliases: [String] = await Task.detached {
+                            var failed: [String] = []
                             for entry in toRollback {
-                                _ = try? await management.setPriority(entry.previousPriority, for: entry.credential)
+                                do {
+                                    try await management.setPriority(entry.previousPriority, for: entry.credential)
+                                } catch {
+                                    failed.append(entry.alias)
+                                }
                             }
+                            return failed
                         }.value
+                        if !unrecoveredAliases.isEmpty {
+                            let reason = GatewayError.settingsUnavailable.errorDescription
+                                ?? "the gateway pin record could not be updated"
+                            throw GatewayCodexAccountsError.rankingRollbackIncomplete(
+                                reason: reason,
+                                unrecoveredAliases: unrecoveredAliases
+                            )
+                        }
                     }
                     throw GatewayError.settingsUnavailable
                 }
@@ -1464,25 +1553,11 @@ public actor GatewayCodexAccounts {
         if !mutated.isEmpty {
             var seenKeys = Set<String>()
             var credentialsToClear: [GatewayAccount] = []
-            func appendIfClearable(_ account: GatewayAccount) {
-                guard account.canManage || account.hasAuthIndex else { return }
+            for account in snapshot.accounts where account.provider.lowercased() == "codex"
+                && (account.canManage || account.hasAuthIndex) {
                 let key = account.credentialName ?? account.authIndex ?? account.id
                 if seenKeys.insert(key).inserted {
                     credentialsToClear.append(account)
-                }
-            }
-            for entry in mutated {
-                appendIfClearable(entry.credential)
-            }
-            let previousTopEntries = [
-                liveEntries.first(where: { $0.account.routingEnabled }),
-                liveEntries.first,
-            ].compactMap { $0 }
-            for topEntry in previousTopEntries {
-                if let topCredential = snapshot.accounts.first(where: {
-                    $0.provider.lowercased() == "codex" && $0.credentialName == topEntry.name
-                }) {
-                    appendIfClearable(topCredential)
                 }
             }
             if !credentialsToClear.isEmpty {
@@ -2026,9 +2101,15 @@ public actor GatewayCodexAccounts {
             )
             account.priority = item.priority
             return Entry(name: item.name, account: account)
-        }.sorted {
-            if $0.account.priority != $1.account.priority { return $0.account.priority > $1.account.priority }
-            return $0.account.alias < $1.account.alias
+        }.sorted { lhs, rhs in
+            if lhs.account.priority != rhs.account.priority {
+                return lhs.account.priority > rhs.account.priority
+            }
+            let cmp = lhs.account.alias.localizedCaseInsensitiveCompare(rhs.account.alias)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return lhs.account.alias < rhs.account.alias
         }
     }
 

@@ -177,9 +177,17 @@ enum GatewayAccountListPresentation {
         return base
     }
 
-    static func rowAccessibilityLabel(account: GatewayAccount, now: Date = Date()) -> String {
+    static func rowAccessibilityLabel(
+        account: GatewayAccount,
+        displayIdentity: String? = nil,
+        peers: [GatewayAccount]? = nil,
+        now: Date = Date()
+    ) -> String {
         let provider = GatewayMenuPresentation.providerName(account.provider)
-        let name = "\(provider) · \(identity(account))"
+        let resolvedIdentity = displayIdentity
+            ?? peers.map { disambiguatedIdentity(account, among: $0) }
+            ?? identity(account)
+        let name = "\(provider) · \(resolvedIdentity)"
         let status = rowStatus(account, now: now).text
         let message = account.statusMessage?.trimmingCharacters(in: .whitespacesAndNewlines)
         let nonEmptyMessage = message.flatMap { $0.isEmpty ? nil : $0 }

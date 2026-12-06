@@ -71,11 +71,7 @@ struct ModelsSettingsView: View {
                 )
             case .openCodeProxy:
                 Form {
-                    OpenCodeProxySettingsSection { _ in
-                        Task {
-                            await DispatcherCatalogCache.shared.invalidate()
-                        }
-                    }
+                    OpenCodeProxySettingsSection()
                 }
                 .formStyle(.grouped)
             }

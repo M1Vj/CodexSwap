@@ -9,6 +9,7 @@ enum OpenCodeProxySettingsPresentation {
         let isNonChat: Bool
         let isExcluded: Bool
         let isBlockedByFreeOnly: Bool
+        let isReservedForCodex: Bool
         let isExposed: Bool
 
         var id: String { modelID }
@@ -18,13 +19,19 @@ enum OpenCodeProxySettingsPresentation {
         discovered: [BridgedModel],
         enabled: Bool,
         freeModelsOnly: Bool,
-        excludedModels: [String]
+        excludedModels: [String],
+        reservedCodexSlugs: Set<String> = []
     ) -> [BridgedModel] {
         var settings = SwapKit.Settings.default
         settings.openCodeProxyModelsEnabled = enabled
         settings.openCodeProxyFreeModelsOnly = freeModelsOnly
         settings.openCodeProxyExcludedModels = excludedModels
-        return DispatcherUpstream.filterDispatcherModels(discovered, settings: settings)
+        let filtered = DispatcherUpstream.filterDispatcherModels(discovered, settings: settings)
+        let reserved = normalizedSlugSet(reservedCodexSlugs)
+        guard !reserved.isEmpty else { return filtered }
+        return filtered.filter {
+            !reserved.contains($0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
     }
 
     static func statusSummary(
@@ -43,36 +50,48 @@ enum OpenCodeProxySettingsPresentation {
         enabled: Bool,
         freeModelsOnly: Bool,
         excludedModels: [String],
-        search: String
+        search: String,
+        reservedCodexSlugs: Set<String> = []
     ) -> [Row] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let excluded = Set(
             SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(excludedModels)
                 .map { $0.lowercased() }
         )
+        let reserved = normalizedSlugSet(reservedCodexSlugs)
         let sorted = discovered.sorted {
             $0.modelID.localizedCaseInsensitiveCompare($1.modelID) == .orderedAscending
         }
         return sorted.compactMap { model in
             let id = model.modelID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty else { return nil }
-            if !query.isEmpty, !id.lowercased().contains(query) {
+            let normalizedID = id.lowercased()
+            if !query.isEmpty, !normalizedID.contains(query) {
                 return nil
             }
             let isNonChat = DispatcherUpstream.isNonChatModelID(id)
             let isFreeChat = DispatcherUpstream.isFreeChatModelID(id)
-            let isExcluded = excluded.contains(id.lowercased())
+            let isExcluded = excluded.contains(normalizedID)
             let isBlockedByFreeOnly = freeModelsOnly && !isFreeChat
-            let isExposed = enabled && !isExcluded && !isBlockedByFreeOnly
+            let isReservedForCodex = reserved.contains(normalizedID)
+            let isExposed = enabled && !isExcluded && !isBlockedByFreeOnly && !isReservedForCodex
             return Row(
                 modelID: id,
                 isFreeChat: isFreeChat,
                 isNonChat: isNonChat,
                 isExcluded: isExcluded,
                 isBlockedByFreeOnly: isBlockedByFreeOnly,
+                isReservedForCodex: isReservedForCodex,
                 isExposed: isExposed
             )
         }
+    }
+
+    private static func normalizedSlugSet(_ raw: Set<String>) -> Set<String> {
+        Set(
+            raw.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
     }
 }
 
@@ -84,13 +103,15 @@ struct OpenCodeProxySettingsSection: View {
     @State private var freeModelsOnly = SwapKit.Settings.default.openCodeProxyFreeModelsOnly
     @State private var excludedModels: [String] = SwapKit.Settings.default.openCodeProxyExcludedModels
     @State private var discoveredModels: [BridgedModel] = []
+    @State private var reservedCodexSlugs: Set<String> = []
     @State private var rosterReachable = false
     @State private var hasCheckedRoster = false
     @State private var isRefreshingRoster = false
     @State private var search = ""
     @State private var persistenceMessage: String?
     @State private var editGeneration = SettingsEditGeneration()
-    @State private var lastSaveTask: Task<Void, Never>?
+    @State private var rosterRefreshTask: Task<Void, Never>?
+    @State private var rosterRefreshGeneration: UInt = 0
     @State private var usageRefreshRevision: UInt = 0
 
     init(onSettingsChanged: @escaping @Sendable (SwapKit.Settings) -> Void = { _ in }) {
@@ -102,7 +123,8 @@ struct OpenCodeProxySettingsSection: View {
             discovered: discoveredModels,
             enabled: enabled,
             freeModelsOnly: freeModelsOnly,
-            excludedModels: excludedModels
+            excludedModels: excludedModels,
+            reservedCodexSlugs: reservedCodexSlugs
         ).count
     }
 
@@ -112,7 +134,8 @@ struct OpenCodeProxySettingsSection: View {
             enabled: enabled,
             freeModelsOnly: freeModelsOnly,
             excludedModels: excludedModels,
-            search: search
+            search: search,
+            reservedCodexSlugs: reservedCodexSlugs
         )
     }
 
@@ -144,7 +167,7 @@ struct OpenCodeProxySettingsSection: View {
                     .foregroundStyle(rosterReachable ? Color.primary : Color.secondary)
                 Spacer()
                 Button {
-                    Task { await refreshRoster(forceInvalidate: true) }
+                    startRosterRefresh(forceInvalidate: true)
                 } label: {
                     if isRefreshingRoster {
                         HStack(spacing: 6) {
@@ -155,7 +178,6 @@ struct OpenCodeProxySettingsSection: View {
                         Text("Refresh Roster")
                     }
                 }
-                .disabled(isRefreshingRoster)
             }
 
             Toggle("Expose OpenCode Proxy models in Codex", isOn: Binding(
@@ -196,7 +218,11 @@ struct OpenCodeProxySettingsSection: View {
         }
         .task {
             await reload()
-            await refreshRoster(forceInvalidate: false)
+            startRosterRefresh(forceInvalidate: false)
+        }
+        .onDisappear {
+            rosterRefreshTask?.cancel()
+            rosterRefreshTask = nil
         }
 
         if enabled {
@@ -243,13 +269,17 @@ struct OpenCodeProxySettingsSection: View {
                             }
                             .padding(.vertical, 2)
                         }
-                        .frame(maxHeight: 280)
+                        .frame(height: min(280, max(44, CGFloat(visibleRows.count) * 32 + 12)))
                     }
                 }
             }
         }
 
-        BridgedUsageSection(pricingRevision: usageRefreshRevision)
+        BridgedUsageSection(
+            pricingRevision: usageRefreshRevision,
+            title: "OpenCode Proxy Usage",
+            emptyMessage: "No OpenCode Proxy traffic recorded yet."
+        )
     }
 
     private var statusDotColor: Color {
@@ -284,11 +314,14 @@ struct OpenCodeProxySettingsSection: View {
             if row.isNonChat {
                 badge("Non-chat", tint: .orange)
             }
+            if row.isReservedForCodex {
+                badge("Reserved for Codex", tint: .secondary)
+            }
 
             Spacer()
 
             Toggle("", isOn: Binding(
-                get: { !row.isExcluded && !row.isBlockedByFreeOnly },
+                get: { !row.isExcluded && !row.isBlockedByFreeOnly && !row.isReservedForCodex },
                 set: { isEnabled in
                     setModel(row.modelID, enabled: isEnabled)
                 }
@@ -296,7 +329,7 @@ struct OpenCodeProxySettingsSection: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
-            .disabled(row.isBlockedByFreeOnly)
+            .disabled(row.isBlockedByFreeOnly || row.isReservedForCodex)
             .accessibilityLabel("Expose \(row.modelID)")
         }
         .padding(.vertical, 2)
@@ -334,46 +367,70 @@ struct OpenCodeProxySettingsSection: View {
 
     private func reload() async {
         let token = editGeneration.generation
-        let settings = await SettingsStoreBridge.current()
+        let settings = await SettingsStoreBridge.openCodeProxyPersistence.current()
         guard editGeneration.canApplyReload(token) else { return }
         enabled = settings.openCodeProxyModelsEnabled
         freeModelsOnly = settings.openCodeProxyFreeModelsOnly
         excludedModels = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(settings.openCodeProxyExcludedModels)
     }
 
-    private func refreshRoster(forceInvalidate: Bool) async {
-        guard !isRefreshingRoster else { return }
+    private func startRosterRefresh(forceInvalidate: Bool) {
+        rosterRefreshTask?.cancel()
+        rosterRefreshGeneration &+= 1
+        let generation = rosterRefreshGeneration
         isRefreshingRoster = true
-        defer { isRefreshingRoster = false }
-        if forceInvalidate {
-            await DispatcherCatalogCache.shared.invalidate()
+        rosterRefreshTask = Task { @MainActor in
+            defer {
+                if rosterRefreshGeneration == generation {
+                    isRefreshingRoster = false
+                    rosterRefreshTask = nil
+                }
+            }
+            guard !Task.isCancelled, rosterRefreshGeneration == generation else { return }
+            async let snapshotTask = DispatcherCatalogCache.shared.liveRosterSnapshot(
+                httpClient: HTTPClient.shared,
+                forceInvalidate: forceInvalidate
+            )
+            async let codexSlugsTask = DispatcherCatalogCache.shared.knownCodexSlugs()
+            let (snapshot, codexSlugs) = await (snapshotTask, codexSlugsTask)
+            guard !Task.isCancelled, rosterRefreshGeneration == generation else { return }
+            rosterReachable = snapshot.reachable
+            discoveredModels = snapshot.models
+            reservedCodexSlugs = codexSlugs
+            hasCheckedRoster = true
         }
-        let snapshot = await DispatcherCatalogCache.shared.liveRosterSnapshot(httpClient: HTTPClient.shared)
-        rosterReachable = snapshot.reachable
-        discoveredModels = snapshot.models
-        hasCheckedRoster = true
+    }
+
+    @MainActor
+    private enum PersistSequence {
+        static var nextID: UInt = 0
+        static func allocate() -> UInt {
+            nextID &+= 1
+            if nextID == 0 { nextID = 1 }
+            return nextID
+        }
     }
 
     private func persist() {
         let token = editGeneration.markEdited()
-        let enabledValue = enabled
-        let freeOnlyValue = freeModelsOnly
-        let excludedValue = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(excludedModels)
+        let operationID = PersistSequence.allocate()
+        let snapshot = OpenCodeProxyModelSettings(
+            modelsEnabled: enabled,
+            freeModelsOnly: freeModelsOnly,
+            excludedModels: excludedModels
+        )
         let callback = onSettingsChanged
-        let previous = lastSaveTask
-        lastSaveTask = Task { @MainActor in
-            await previous?.value
-            guard editGeneration.generation == token else { return }
+        Task { @MainActor in
             do {
-                let updated = try await SettingsStoreBridge.updatePersisting { settings in
-                    settings.openCodeProxyModelsEnabled = enabledValue
-                    settings.openCodeProxyFreeModelsOnly = freeOnlyValue
-                    settings.openCodeProxyExcludedModels = excludedValue
-                }
-                guard editGeneration.markPersisted(token) else { return }
+                let accepted = try await SettingsStoreBridge.openCodeProxyPersistence.persist(
+                    snapshot,
+                    operationID: operationID
+                )
+                guard accepted, editGeneration.markPersisted(token) else { return }
                 persistenceMessage = nil
                 usageRefreshRevision &+= 1
-                callback(updated)
+                let current = await SettingsStoreBridge.openCodeProxyPersistence.current()
+                callback(current)
             } catch {
                 guard editGeneration.generation == token else { return }
                 persistenceMessage = "OpenCode Proxy settings could not be saved. Your changes remain visible; try again."

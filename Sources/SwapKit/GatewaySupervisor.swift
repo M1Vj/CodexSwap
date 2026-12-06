@@ -286,6 +286,36 @@ public actor GatewaySupervisor {
         try Self.writePrivate(sanitized, to: catalogFile)
     }
 
+    @discardableResult
+    func sanitizeExistingModelCatalogIfNeeded() throws -> Bool {
+        let dirFD = open(dataDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return false }
+        defer { _ = close(dirFD) }
+
+        let fileFD = openat(dirFD, "models.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fileFD >= 0 else { return false }
+        defer { _ = close(fileFD) }
+
+        var st = stat()
+        guard fstat(fileFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= off_t(CodexModelCatalogService.maximumOutputBytes) else {
+            return false
+        }
+
+        let handle = FileHandle(fileDescriptor: fileFD, closeOnDealloc: false)
+        guard let original = try? handle.read(upToCount: CodexModelCatalogService.maximumOutputBytes + 1),
+              !original.isEmpty,
+              original.count <= CodexModelCatalogService.maximumOutputBytes,
+              let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(from: original),
+              sanitized != original else {
+            return false
+        }
+        try Self.writePrivate(sanitized, to: catalogFile)
+        return true
+    }
+
     private var configFile: URL { dataDirectory.appendingPathComponent("config.yaml") }
     private var catalogFile: URL { dataDirectory.appendingPathComponent("models.json") }
 
@@ -365,6 +395,7 @@ public actor GatewaySupervisor {
                 let client = try CLIProxyAPIClient(
                     configuration: settings.connection, managementKey: key, embeddedInstanceSecret: instance.secret
                 )
+                _ = try? sanitizeExistingModelCatalogIfNeeded()
                 let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
                 process = child
                 let exit = await monitor(child, settings: settings, client: client, instance: instance,

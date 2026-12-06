@@ -181,6 +181,24 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         XCTAssertEqual(clone["list"] as? Bool, true)
     }
 
+    func testMergingDispatcherSlugsDeduplicatesRepeatedModelIDs() throws {
+        let genuine = #"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":null}]}"#
+        let base = DispatcherUpstream.chatCompletionsBaseURL(from: DispatcherUpstream.defaultBaseURL)
+        let merged = try XCTUnwrap(
+            DispatcherUpstream.mergingDispatcherSlugs(
+                upstreamCatalogBody: Data(genuine.utf8),
+                dispatcherModels: [
+                    BridgedModel(modelID: "big-pickle", displayName: "Big Pickle", baseURL: base),
+                    BridgedModel(modelID: "big-pickle", displayName: "Big Pickle Dup", baseURL: base),
+                    BridgedModel(modelID: "gpt-6.2-sol", displayName: "Duplicate Codex", baseURL: base),
+                ]
+            )
+        )
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: merged) as? [String: Any])
+        let models = try XCTUnwrap(root["models"] as? [[String: Any]])
+        XCTAssertEqual(models.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol", "big-pickle"])
+    }
+
     func testStrippingClonedDispatcherEntriesRemovesLegacyAndMarkerClonesWhilePreservingGenuineModels() throws {
         let catalog: [String: Any] = [
             "models": [
@@ -275,8 +293,10 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         )
         XCTAssertEqual(knownModels.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol"])
 
-        // Never strips ALL models: if every entry is marked clone, original Data is preserved
+        // All-clone catalog must return a sanitized empty models array (preserving top-level fields),
+        // never leaking the original dirty clones.
         let allClones = try JSONSerialization.data(withJSONObject: [
+            "etag": "v1",
             "models": [
                 [
                     "slug": "only-clone",
@@ -285,7 +305,12 @@ final class OpenCodeProxySettingsTests: XCTestCase {
                 ],
             ],
         ])
-        XCTAssertEqual(DispatcherUpstream.strippingClonedDispatcherEntries(from: allClones), allClones)
+        let strippedAllClones = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: allClones))
+        XCTAssertNotEqual(strippedAllClones, allClones)
+        let allClonesRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: strippedAllClones) as? [String: Any])
+        XCTAssertEqual(allClonesRoot["etag"] as? String, "v1")
+        let allClonesModels = try XCTUnwrap(allClonesRoot["models"] as? [[String: Any]])
+        XCTAssertTrue(allClonesModels.isEmpty)
     }
 
     // MARK: - DispatcherCatalogCache gating, snapshot, and invalidation
@@ -346,6 +371,118 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         XCTAssertTrue(snapshot.models.isEmpty)
     }
 
+    func testLiveRosterSnapshotBypassesStaleEmptyCacheChecksHTTPStatusAndDoesNotCacheCancellation() async throws {
+        // 1. Non-200 HTTP status -> (reachable: false, models: [])
+        let errorServer = LocalTestHTTPServer(
+            responseBody: #"{"error":"internal"}"#,
+            status: .internalServerError
+        )
+        let errorURL = try await errorServer.start()
+        defer { Task { await errorServer.stop() } }
+
+        let errorCache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: errorURL.absoluteString),
+            codexSlugs: CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+        )
+        let errorSnap = await errorCache.liveRosterSnapshot(httpClient: HTTPClient.shared)
+        XCTAssertFalse(errorSnap.reachable)
+        XCTAssertTrue(errorSnap.models.isEmpty)
+
+        // 2. Stale empty cache from earlier offline probe is bypassed once upstream returns HTTP 200.
+        let toggleServer = LocalTestHTTPServer(
+            responseBody: #"{"object":"list","data":[{"id":"big-pickle"}]}"#,
+            status: .serviceUnavailable
+        )
+        let toggleURL = try await toggleServer.start()
+        defer { Task { await toggleServer.stop() } }
+
+        let recoveryCache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: toggleURL.absoluteString),
+            codexSlugs: CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+        )
+        // Populate cache with empty offline result via models().
+        let offlineModels = await recoveryCache.models(httpClient: HTTPClient.shared)
+        XCTAssertTrue(offlineModels.isEmpty)
+        XCTAssertEqual(toggleServer.requestCount(), 1)
+
+        // Proxy comes online (HTTP 200); liveRosterSnapshot must bypass stale empty cache without forceInvalidate.
+        toggleServer.setStatus(.ok)
+        let onlineSnap = await recoveryCache.liveRosterSnapshot(httpClient: HTTPClient.shared)
+        XCTAssertTrue(onlineSnap.reachable)
+        XCTAssertEqual(onlineSnap.models.map(\.modelID), ["big-pickle"])
+        XCTAssertEqual(toggleServer.requestCount(), 2)
+
+        // knownCodexSlugs exposes the cached Codex slugs.
+        let slugs = await recoveryCache.knownCodexSlugs()
+        XCTAssertEqual(slugs, ["gpt-6.2-sol"])
+
+        // 3. Cancellation must never cache an empty result.
+        let slowServer = LocalTestHTTPServer(
+            responseBody: #"{"object":"list","data":[{"id":"deepseek-v4.1-flash-free"}]}"#,
+            responseDelayNanoseconds: 300_000_000
+        )
+        let slowURL = try await slowServer.start()
+        defer { Task { await slowServer.stop() } }
+
+        let cancelCache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: slowURL.absoluteString),
+            codexSlugs: CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+        )
+        let cancelledTask = Task {
+            await cancelCache.models(httpClient: HTTPClient.shared)
+        }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        cancelledTask.cancel()
+        let cancelledResult = await cancelledTask.value
+        XCTAssertTrue(cancelledResult.isEmpty)
+
+        // Speed up server and verify next call hits upstream (was not cached as empty).
+        slowServer.setResponseDelay(0)
+        let recovered = await cancelCache.models(httpClient: HTTPClient.shared)
+        XCTAssertEqual(recovered.map(\.modelID), ["deepseek-v4.1-flash-free"])
+    }
+
+    // MARK: - CodexModelCatalogService.loadSlugs clone stripping
+
+    func testCodexModelCatalogServiceLoadSlugsStripsClonedEntries() async throws {
+        struct StaticRunner: CodexCommandRunning {
+            let stdout: Data
+            func run(arguments: [String], timeout: Duration, maxOutputBytes: Int) async throws -> CodexCommandResult {
+                CodexCommandResult(stdout: stdout, exitCode: 0)
+            }
+        }
+
+        let mixedPayload = try JSONSerialization.data(withJSONObject: [
+            "models": [
+                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                [
+                    "slug": "deepseek-v4.1-flash-free",
+                    "display_name": "deepseek-v4.1-flash-free",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
+                    DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                ],
+            ],
+        ])
+        let mixedSlugs = try await CodexModelCatalogService(runner: StaticRunner(stdout: mixedPayload)).loadSlugs()
+        XCTAssertEqual(mixedSlugs, ["gpt-6.2-sol"])
+
+        let allClonePayload = try JSONSerialization.data(withJSONObject: [
+            "models": [
+                [
+                    "slug": "only-clone",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
+                    DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                ],
+            ],
+        ])
+        let emptySlugs = try await CodexModelCatalogService(runner: StaticRunner(stdout: allClonePayload)).loadSlugs()
+        XCTAssertTrue(emptySlugs.isEmpty)
+    }
+
     // MARK: - GatewaySupervisor catalog sanitization
 
     func testGatewaySupervisorWriteModelCatalogStripsClonedEntriesBeforePersisting() async throws {
@@ -385,6 +522,122 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: written) as? [String: Any])
         let models = try XCTUnwrap(decoded["models"] as? [[String: Any]])
         XCTAssertEqual(models.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol"])
+
+        // All-clone payload written via writeModelCatalog -> sanitized empty models array.
+        let allClones = try JSONSerialization.data(withJSONObject: [
+            "models": [
+                [
+                    "slug": "stale-clone",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
+                    DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                ],
+            ],
+        ])
+        try await supervisor.writeModelCatalog(allClones)
+        let writtenEmpty = try Data(contentsOf: dir.appendingPathComponent("models.json"))
+        let emptyDecoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: writtenEmpty) as? [String: Any])
+        let emptyModels = try XCTUnwrap(emptyDecoded["models"] as? [[String: Any]])
+        XCTAssertTrue(emptyModels.isEmpty)
+    }
+
+    func testGatewaySupervisorStartupSanitizationStripsPreExistingClonesAndAllCloneCatalog() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gateway-startup-sanitize-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let modelsURL = dir.appendingPathComponent("models.json")
+        let polluted: [String: Any] = [
+            "models": [
+                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                [
+                    "slug": "deepseek-v4.1-flash-free",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
+                    DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: polluted).write(to: modelsURL)
+
+        let supervisor = GatewaySupervisor(dataDirectory: dir)
+        let changed = try await supervisor.sanitizeExistingModelCatalogIfNeeded()
+        XCTAssertTrue(changed)
+
+        let cleaned = try Data(contentsOf: modelsURL)
+        let cleanedRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: cleaned) as? [String: Any])
+        let cleanedModels = try XCTUnwrap(cleanedRoot["models"] as? [[String: Any]])
+        XCTAssertEqual(cleanedModels.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol"])
+
+        // Running again on clean catalog is a no-op.
+        let secondPass = try await supervisor.sanitizeExistingModelCatalogIfNeeded()
+        XCTAssertFalse(secondPass)
+
+        // All-clone pre-existing catalog becomes sanitized empty {"models":[]}.
+        let allClones: [String: Any] = [
+            "models": [
+                [
+                    "slug": "only-clone",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
+                    DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: allClones).write(to: modelsURL)
+        let changedAllClones = try await supervisor.sanitizeExistingModelCatalogIfNeeded()
+        XCTAssertTrue(changedAllClones)
+        let emptyBytes = try Data(contentsOf: modelsURL)
+        let emptyRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: emptyBytes) as? [String: Any])
+        let emptyModels = try XCTUnwrap(emptyRoot["models"] as? [[String: Any]])
+        XCTAssertTrue(emptyModels.isEmpty)
+    }
+
+    // MARK: - AppEngine.loadQuotaHubModels clone sanitization
+
+    func testAppEngineLoadQuotaHubModelsStripsStaleClonesAndAllCloneCatalog() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quotahub-clone-strip-\(UUID().uuidString)", isDirectory: true)
+        let gatewayDir = dir.appendingPathComponent("Gateway", isDirectory: true)
+        try FileManager.default.createDirectory(at: gatewayDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let engine = AppEngine(
+            store: AccountStore(url: dir.appendingPathComponent("accounts.json")),
+            settingsStore: SettingsStore(url: dir.appendingPathComponent("settings.json")),
+            supportDir: dir
+        )
+
+        let modelsFile = gatewayDir.appendingPathComponent("models.json")
+        let mixed: [String: Any] = [
+            "models": [
+                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
+                [
+                    "slug": "deepseek-v4.1-flash-free",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
+                    DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                ],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: mixed).write(to: modelsFile)
+        let loadedMixed = await engine.loadQuotaHubModels()
+        XCTAssertEqual(loadedMixed, ["gpt-6.2-sol"])
+
+        // Atomic replace with all-clone catalog -> returns [] cleanly.
+        let allClones: [String: Any] = [
+            "models": [
+                [
+                    "slug": "stale-clone-only",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
+                    DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                ],
+            ],
+        ]
+        let tmp = gatewayDir.appendingPathComponent("models.tmp")
+        try JSONSerialization.data(withJSONObject: allClones).write(to: tmp)
+        _ = try FileManager.default.replaceItemAt(modelsFile, withItemAt: tmp)
+        let loadedAllClones = await engine.loadQuotaHubModels()
+        XCTAssertEqual(loadedAllClones, [])
     }
 
     // MARK: - ProxyServer catalog sanitization when OpenCode Proxy is disabled
@@ -423,6 +676,184 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         let models = try XCTUnwrap(decoded["models"] as? [[String: Any]])
         XCTAssertEqual(models.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol"])
     }
+
+    func testProxyServerGatewayRouteSanitizesCatalogMergesFilteredAndBlocksDisabledOrExcludedResponses() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("proxy-gateway-opencode-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Gateway upstream returns a polluted catalog (and 400 on /responses if traffic falls through to Codex gateway).
+        let pollutedCatalog = #"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":null},{"slug":"stale-clone","display_name":"GPT-6.2-Sol","description":"Flagship","visibility":"list","list":true}]}"#
+        let gatewayServer = LocalTestHTTPServer(responseBody: pollutedCatalog, status: .ok)
+        let gatewayURL = try await gatewayServer.start()
+        defer { Task { await gatewayServer.stop() } }
+        let gatewayPort = try XCTUnwrap(gatewayURL.port)
+
+        // Mock OpenCode Proxy upstream serves two models.
+        let dispatcherServer = LocalTestHTTPServer(
+            responseBody: #"{"object":"list","data":[{"id":"big-pickle"},{"id":"claude-opus-5"}]}"#
+        )
+        let dispatcherURL = try await dispatcherServer.start()
+        defer { Task { await dispatcherServer.stop() } }
+
+        let slugCache = CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+        let catalogCache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: dispatcherURL.absoluteString),
+            codexSlugs: slugCache
+        )
+
+        final class SettingsBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Settings
+            init(_ value: Settings) { self.value = value }
+            func get() -> Settings { lock.lock(); defer { lock.unlock() }; return value }
+            func set(_ next: Settings) { lock.lock(); value = next; lock.unlock() }
+        }
+
+        var initial = Settings.default
+        initial.bridgedModels = []
+        initial.openCodeProxyModelsEnabled = false
+        let settingsBox = SettingsBox(initial)
+
+        var config = ProxyServer.Config()
+        config.dispatcherCatalog = catalogCache
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "synthetic-key")) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let server = ProxyServer(
+            store: store,
+            config: config,
+            settingsProvider: { settingsBox.get() }
+        )
+        try await server.start()
+        defer { Task { await server.stop() } }
+        let boundProxyPort = await server.port()
+        let proxyPort = try XCTUnwrap(boundProxyPort)
+
+        // 1. Gateway route with OpenCode Proxy disabled strips stale clones.
+        var req1 = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/models")
+        req1.method = .GET
+        let resp1 = try await HTTPClient.shared.execute(req1, timeout: .seconds(10))
+        let body1 = try await resp1.body.collect(upTo: 1024 * 1024)
+        XCTAssertEqual(resp1.status, .ok)
+        let decoded1 = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(buffer: body1)) as? [String: Any])
+        let models1 = try XCTUnwrap(decoded1["models"] as? [[String: Any]])
+        XCTAssertEqual(models1.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol"])
+        XCTAssertEqual(dispatcherServer.requestCount(), 0)
+
+        // 2. Gateway route with OpenCode Proxy enabled + freeOnly merges only big-pickle (excludes claude-opus-5).
+        var enabledFreeOnly = Settings.default
+        enabledFreeOnly.bridgedModels = []
+        enabledFreeOnly.openCodeProxyModelsEnabled = true
+        enabledFreeOnly.openCodeProxyFreeModelsOnly = true
+        settingsBox.set(enabledFreeOnly)
+
+        // Prime slugCache so peekSlugs() returns ["gpt-6.2-sol"].
+        _ = await catalogCache.knownCodexSlugs()
+        var req2 = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/models")
+        req2.method = .GET
+        let resp2 = try await HTTPClient.shared.execute(req2, timeout: .seconds(10))
+        let body2 = try await resp2.body.collect(upTo: 1024 * 1024)
+        XCTAssertEqual(resp2.status, .ok)
+        let decoded2 = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(buffer: body2)) as? [String: Any])
+        let models2 = try XCTUnwrap(decoded2["models"] as? [[String: Any]])
+        XCTAssertEqual(models2.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol", "big-pickle"])
+
+        // 3. All-clone upstream catalog on Gateway route with OpenCode Proxy disabled -> returns sanitized {"models":[]}.
+        settingsBox.set(initial)
+        let allCloneJSON = #"{"models":[{"slug":"only-clone","description":"Routed via local OpenCode Proxy","codexswap_dispatcher_clone":true}]}"#
+        gatewayServer.setResponseBody(allCloneJSON)
+        var req3 = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/models")
+        req3.method = .GET
+        let resp3 = try await HTTPClient.shared.execute(req3, timeout: .seconds(10))
+        let body3 = try await resp3.body.collect(upTo: 1024 * 1024)
+        XCTAssertEqual(resp3.status, .ok)
+        let decoded3 = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(buffer: body3)) as? [String: Any])
+        let models3 = try XCTUnwrap(decoded3["models"] as? [[String: Any]])
+        XCTAssertTrue(models3.isEmpty)
+
+        // 4. POST /backend-api/codex/responses for disabled or excluded OpenCode Proxy model
+        // must NOT route to OpenCode Proxy (falls through to gateway rejection instead of hitting dispatcher).
+        gatewayServer.setStatus(.badRequest)
+        gatewayServer.setResponseBody(#"{"error":"unknown model"}"#)
+        let dispatcherRequestsBefore = dispatcherServer.requestCount()
+
+        var disabledPost = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+        disabledPost.method = .POST
+        disabledPost.headers.add(name: "Content-Type", value: "application/json")
+        disabledPost.body = .bytes(ByteBuffer(string: #"{"model":"big-pickle","input":"hi"}"#))
+        let resp4 = try await HTTPClient.shared.execute(disabledPost, timeout: .seconds(10))
+        XCTAssertEqual(resp4.status, .badRequest)
+        XCTAssertEqual(dispatcherServer.requestCount(), dispatcherRequestsBefore, "disabled OpenCode Proxy model must never route to dispatcher")
+
+        // Enable OpenCode Proxy, but explicitly exclude big-pickle -> still must not route to dispatcher.
+        var excludedSettings = Settings.default
+        excludedSettings.bridgedModels = []
+        excludedSettings.openCodeProxyModelsEnabled = true
+        excludedSettings.openCodeProxyExcludedModels = ["big-pickle"]
+        settingsBox.set(excludedSettings)
+
+        var excludedPost = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+        excludedPost.method = .POST
+        excludedPost.headers.add(name: "Content-Type", value: "application/json")
+        excludedPost.body = .bytes(ByteBuffer(string: #"{"model":"big-pickle","input":"hi"}"#))
+        let resp5 = try await HTTPClient.shared.execute(excludedPost, timeout: .seconds(10))
+        XCTAssertEqual(resp5.status, .badRequest)
+        XCTAssertEqual(dispatcherServer.requestCount(), dispatcherRequestsBefore, "excluded OpenCode Proxy model must never route to dispatcher")
+    }
+
+    // MARK: - OpenCodeProxySettingsPersistenceCoordinator
+
+    func testOpenCodeProxySettingsPersistenceCoordinatorSerializesConcurrentWritesAndReads() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexswap-opencode-coordinator-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let store = SettingsStore(url: url)
+        let coordinator = OpenCodeProxySettingsPersistenceCoordinator(
+            store: store,
+            writeDelayNanoseconds: 50_000_000
+        )
+
+        let older = OpenCodeProxyModelSettings(
+            modelsEnabled: false,
+            freeModelsOnly: false,
+            excludedModels: ["older-model"]
+        )
+        let newer = OpenCodeProxyModelSettings(
+            modelsEnabled: true,
+            freeModelsOnly: true,
+            excludedModels: ["  NEW-Model ", "new-model"]
+        )
+
+        let olderOp = await coordinator.allocateOperationID()
+        let newerOp = await coordinator.allocateOperationID()
+
+        let olderTask = Task { try await coordinator.persist(older, operationID: olderOp) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let newerTask = Task { try await coordinator.persist(newer, operationID: newerOp) }
+        try await Task.sleep(nanoseconds: 5_000_000)
+        let readTask = Task { await coordinator.current() }
+
+        let olderAccepted = try await olderTask.value
+        let newerAccepted = try await newerTask.value
+        let readAfter = await readTask.value
+
+        XCTAssertFalse(olderAccepted)
+        XCTAssertTrue(newerAccepted)
+        XCTAssertTrue(readAfter.openCodeProxyModelsEnabled)
+        XCTAssertTrue(readAfter.openCodeProxyFreeModelsOnly)
+        XCTAssertEqual(readAfter.openCodeProxyExcludedModels, ["NEW-Model"])
+
+        let onDisk = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: url))
+        XCTAssertTrue(onDisk.openCodeProxyModelsEnabled)
+        XCTAssertTrue(onDisk.openCodeProxyFreeModelsOnly)
+        XCTAssertEqual(onDisk.openCodeProxyExcludedModels, ["NEW-Model"])
+
+        // Process-wide bridge instance is exposed.
+        _ = await SettingsStoreBridge.openCodeProxyPersistence.current()
+    }
 }
 
 // MARK: - Minimal local HTTP server helper
@@ -430,17 +861,29 @@ final class OpenCodeProxySettingsTests: XCTestCase {
 private final class LocalTestHTTPServer: @unchecked Sendable {
     private var group: MultiThreadedEventLoopGroup?
     private var channel: Channel?
-    private let responseBody: String
+    private let state: ServerState
     private let counter = RequestCounter()
 
-    init(responseBody: String) {
-        self.responseBody = responseBody
+    init(
+        responseBody: String,
+        status: HTTPResponseStatus = .ok,
+        responseDelayNanoseconds: UInt64 = 0
+    ) {
+        self.state = ServerState(
+            body: responseBody,
+            status: status,
+            delayNanoseconds: responseDelayNanoseconds
+        )
     }
+
+    func setResponseBody(_ body: String) { state.setBody(body) }
+    func setStatus(_ status: HTTPResponseStatus) { state.setStatus(status) }
+    func setResponseDelay(_ delayNanoseconds: UInt64) { state.setDelay(delayNanoseconds) }
 
     func start() async throws -> URL {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         self.group = group
-        let body = responseBody
+        let state = state
         let counter = counter
         let ch = try await ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
@@ -450,7 +893,7 @@ private final class LocalTestHTTPServer: @unchecked Sendable {
                 } catch {
                     return channel.eventLoop.makeFailedFuture(error)
                 }
-                return channel.pipeline.addHandler(StaticResponseHandler(body: body, counter: counter))
+                return channel.pipeline.addHandler(StaticResponseHandler(state: state, counter: counter))
             }
             .bind(host: "127.0.0.1", port: 0)
             .get()
@@ -468,6 +911,29 @@ private final class LocalTestHTTPServer: @unchecked Sendable {
         counter.read()
     }
 
+    private final class ServerState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var body: String
+        private var status: HTTPResponseStatus
+        private var delayNanoseconds: UInt64
+
+        init(body: String, status: HTTPResponseStatus, delayNanoseconds: UInt64) {
+            self.body = body
+            self.status = status
+            self.delayNanoseconds = delayNanoseconds
+        }
+
+        func snapshot() -> (body: String, status: HTTPResponseStatus, delayNanoseconds: UInt64) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (body, status, delayNanoseconds)
+        }
+
+        func setBody(_ value: String) { lock.lock(); body = value; lock.unlock() }
+        func setStatus(_ value: HTTPResponseStatus) { lock.lock(); status = value; lock.unlock() }
+        func setDelay(_ value: UInt64) { lock.lock(); delayNanoseconds = value; lock.unlock() }
+    }
+
     private final class RequestCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
@@ -477,29 +943,40 @@ private final class LocalTestHTTPServer: @unchecked Sendable {
 
     private final class StaticResponseHandler: ChannelInboundHandler, @unchecked Sendable {
         typealias InboundIn = HTTPServerRequestPart
-        private let body: String
+        private let state: ServerState
         private let counter: RequestCounter
 
-        init(body: String, counter: RequestCounter) {
-            self.body = body
+        init(state: ServerState, counter: RequestCounter) {
+            self.state = state
             self.counter = counter
         }
 
         func channelRead(context: ChannelHandlerContext, data: NIOAny) {
             if case .end = unwrapInboundIn(data) {
                 counter.increment()
-                let payload = ByteBuffer(string: body)
-                var headers = HTTPHeaders()
-                headers.add(name: "Content-Type", value: "application/json")
-                headers.add(name: "Content-Length", value: String(payload.readableBytes))
-                headers.add(name: "Connection", value: "close")
-                context.writeAndFlush(
-                    NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))),
-                    promise: nil
-                )
-                context.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(payload))), promise: nil)
-                context.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
-                context.close(promise: nil)
+                let snap = state.snapshot()
+                let boundContext = NIOLoopBound(context, eventLoop: context.eventLoop)
+                let send: @Sendable () -> Void = {
+                    let ctx = boundContext.value
+                    guard ctx.channel.isActive else { return }
+                    let payload = ByteBuffer(string: snap.body)
+                    var headers = HTTPHeaders()
+                    headers.add(name: "Content-Type", value: "application/json")
+                    headers.add(name: "Content-Length", value: String(payload.readableBytes))
+                    headers.add(name: "Connection", value: "close")
+                    ctx.writeAndFlush(
+                        NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: snap.status, headers: headers))),
+                        promise: nil
+                    )
+                    ctx.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(payload))), promise: nil)
+                    ctx.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
+                    ctx.close(promise: nil)
+                }
+                if snap.delayNanoseconds > 0 {
+                    context.eventLoop.scheduleTask(in: .nanoseconds(Int64(snap.delayNanoseconds)), send)
+                } else {
+                    send()
+                }
             }
         }
     }

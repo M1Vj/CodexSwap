@@ -94,8 +94,10 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
         )
         XCTAssertEqual(account.workspacePlanLabel, "Team")
         let mirrorLabels = Set(account.customMirror.children.compactMap(\.label))
-        XCTAssertTrue(mirrorLabels.contains("accountID"))
+        XCTAssertFalse(mirrorLabels.contains("accountID"))
+        XCTAssertTrue(mirrorLabels.contains("hasAccountID"))
         XCTAssertTrue(mirrorLabels.contains("planType"))
+        XCTAssertFalse(String(reflecting: account).contains("acct-team-1"))
     }
 
     // MARK: - SettingsPresentation.matchGatewayAccount
@@ -194,6 +196,112 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
 
         // Non-codex only -> nil.
         XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: presentation.accounts[1], in: [gwClaude]))
+    }
+
+    func testMatchGatewayAccountRejectsContradictingFieldsOnPartialSnapshots() {
+        let teamRow = makeRow(
+            alias: "user-team",
+            email: "user@example.com",
+            accountID: "acct-team-1",
+            planType: "team"
+        )
+        // Partial snapshot has only the user's Plus workspace (contradicts both accountID and planType).
+        let gwPlusOnly = GatewayAccount(
+            id: "gw-plus-only",
+            provider: "codex",
+            email: "user@example.com",
+            accountID: "acct-plus-1",
+            planType: "plus"
+        )
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: teamRow, in: [gwPlusOnly]))
+
+        // Partial snapshot omits accountID but contradicts planType (Plus vs Team).
+        let gwPlusNoID = GatewayAccount(
+            id: "gw-plus-noid",
+            provider: "codex",
+            email: "user@example.com",
+            accountID: nil,
+            planType: "plus"
+        )
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: teamRow, in: [gwPlusNoID]))
+
+        // Shared Team account_id across two members: partial snapshot only has Bob (contradicts email).
+        let aliceRow = makeRow(
+            alias: "alice",
+            email: "alice@example.com",
+            accountID: "acct-team-shared",
+            planType: "team"
+        )
+        let gwBobOnly = GatewayAccount(
+            id: "gw-bob-only",
+            provider: "codex",
+            email: "bob@example.com",
+            accountID: "acct-team-shared",
+            planType: "team"
+        )
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: aliceRow, in: [gwBobOnly]))
+
+        // Two Team workspaces for the same email: partial snapshot only has workspace #2 (contradicts accountID).
+        let gwOtherTeamWorkspace = GatewayAccount(
+            id: "gw-team-2",
+            provider: "codex",
+            email: "user@example.com",
+            accountID: "acct-team-2",
+            planType: "team"
+        )
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: teamRow, in: [gwOtherTeamWorkspace]))
+    }
+
+    // MARK: - Legacy AccountStore & AppEngine Ranking with Paused Accounts
+
+    func testLegacyAccountStoreAndAppEngineApplyRankingWithPausedAccountsAndExpectedEngine() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        await store.upsert(Account(alias: "paused-high", email: "p1@example.com", priority: 10, routingEnabled: false))
+        await store.upsert(Account(alias: "plus", email: "plus@example.com", priority: 5, routingEnabled: true))
+        await store.upsert(Account(alias: "team", email: "team@example.com", priority: 1, routingEnabled: true))
+        await store.upsert(Account(alias: "paused-alpha", email: "p2@example.com", priority: 2, routingEnabled: false))
+        await store.upsert(Account(alias: "paused-Beta", email: "p3@example.com", priority: 2, routingEnabled: false))
+        var archived = Account(alias: "archived-one", email: "arch@example.com", priority: 99, routingEnabled: false)
+        archived.archivedAt = Date()
+        await store.upsert(archived)
+
+        // Menu bar sends only routingEnabled aliases -> reorders enabled accounts and preserves
+        // paused accounts below in priority DESC, then case-insensitive alias order.
+        await store.applyRanking(["team", "plus"])
+        var all = await store.all().filter { !$0.isArchived }.sorted { $0.priority > $1.priority }
+        XCTAssertEqual(all.map(\.alias), ["team", "plus", "paused-high", "paused-alpha", "paused-Beta"])
+        XCTAssertEqual(all.map(\.priority), [5, 4, 3, 2, 1])
+
+        // Invalid partial / duplicate / unknown lists are rejected without mutating priorities.
+        await store.applyRanking(["plus"])
+        await store.applyRanking(["team", "team"])
+        await store.applyRanking(["team", "plus", "paused-high"])
+        await store.applyRanking(["team", "plus", "unknown"])
+        all = await store.all().filter { !$0.isArchived }.sorted { $0.priority > $1.priority }
+        XCTAssertEqual(all.map(\.alias), ["team", "plus", "paused-high", "paused-alpha", "paused-Beta"])
+        XCTAssertEqual(all.map(\.priority), [5, 4, 3, 2, 1])
+
+        // AppEngine in Legacy mode rejects mismatched expectedEngine without mutating,
+        // and cleanly delegates when expectedEngine matches `.legacy`.
+        let engine = AppEngine(
+            store: store,
+            settingsStore: SettingsStore(url: root.appendingPathComponent("settings.json")),
+            supportDir: root
+        )
+        let mismatchError = await engine.applyRanking(["plus", "team"], expectedEngine: .gateway)
+        XCTAssertNil(mismatchError)
+        all = await store.all().filter { !$0.isArchived }.sorted { $0.priority > $1.priority }
+        XCTAssertEqual(all.map(\.alias), ["team", "plus", "paused-high", "paused-alpha", "paused-Beta"])
+
+        let legacyError = await engine.applyRanking(["plus", "team"], expectedEngine: .legacy)
+        XCTAssertNil(legacyError)
+        all = await store.all().filter { !$0.isArchived }.sorted { $0.priority > $1.priority }
+        XCTAssertEqual(all.map(\.alias), ["plus", "team", "paused-high", "paused-alpha", "paused-Beta"])
+        XCTAssertEqual(all.map(\.priority), [5, 4, 3, 2, 1])
     }
 
     // MARK: - GatewayCodexAccounts Dense Ranking & Reordering
@@ -464,6 +572,297 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
         XCTAssertEqual(team3After?.priority, 0)
     }
 
+    func testReorderAccountUsesCaseInsensitiveAliasTieBreakingAtZeroPriority() async throws {
+        let (root, auth, store) = try fixture()
+        let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 0, auth: auth, store: store)
+        let work = try await addCodexAccount(alias: "Work", fileName: "work.json", priority: 0, auth: auth, store: store)
+        let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, work])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        let initial = await source.all()
+        XCTAssertEqual(initial.map(\.alias), ["alpha", "Work"])
+
+        try await source.reorderAccount("Work", toIndex: 0)
+        let reordered = await source.all()
+        XCTAssertEqual(reordered.map(\.alias), ["Work", "alpha"])
+        XCTAssertEqual(reordered.map(\.priority), [2, 1])
+    }
+
+    func testReconcileFreshTeamDefaultPriorityOnEmptyAllZeroAndPinnedAtOne() async throws {
+        // (a) Empty / fresh roster -> first Team sign-in gets priority 1.
+        do {
+            let (root, auth, store) = try fixture()
+            let mock = RankingManagementMock(authDirectory: auth, accounts: [])
+            let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+            let before = await source.credentialFileNames()
+            XCTAssertTrue(before.isEmpty)
+
+            let teamFile = "fresh-team.json"
+            try writeCodexCredentialFile(
+                auth.appendingPathComponent(teamFile),
+                accountID: "acct-fresh-team",
+                userID: "user-fresh-team",
+                email: "freshteam@example.com",
+                planType: "team",
+                priority: 0
+            )
+            await mock.addAccount(GatewayAccount(
+                id: "gw-fresh-team", provider: "codex", email: "freshteam@example.com", disabled: false,
+                success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+                priority: 0, credentialName: teamFile, authIndex: "idx-fresh-team",
+                accountID: "acct-fresh-team", planType: "team"
+            ))
+
+            let removed = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: before)
+            XCTAssertEqual(removed, 0)
+            let after = await source.account("freshteam")
+            XCTAssertEqual(after?.priority, 1)
+        }
+
+        // (b) All-zero roster with no pin -> new Team sign-in gets priority 1.
+        do {
+            let (root, auth, store) = try fixture()
+            let existing = try await addCodexAccount(alias: "existing", fileName: "existing.json", priority: 0, planType: "plus", auth: auth, store: store)
+            let mock = RankingManagementMock(authDirectory: auth, accounts: [existing])
+            let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+            let before = await source.credentialFileNames()
+
+            let teamFile = "new-team.json"
+            try writeCodexCredentialFile(
+                auth.appendingPathComponent(teamFile),
+                accountID: "acct-new-team",
+                userID: "user-new-team",
+                email: "newteam@example.com",
+                planType: "team",
+                priority: 0
+            )
+            await mock.addAccount(GatewayAccount(
+                id: "gw-new-team", provider: "codex", email: "newteam@example.com", disabled: false,
+                success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+                priority: 0, credentialName: teamFile, authIndex: "idx-new-team",
+                accountID: "acct-new-team", planType: "team"
+            ))
+
+            let removed = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: before)
+            XCTAssertEqual(removed, 0)
+            let after = await source.account("newteam")
+            XCTAssertEqual(after?.priority, 1)
+        }
+
+        // (c) Active verified pin at pinnedPriority == 1 -> fresh Team sign-in does NOT tie or invalidate gateway-pin.json.
+        do {
+            let (root, auth, store) = try fixture()
+            let pinnedAcct = try await addCodexAccount(alias: "pinned", fileName: "pinned.json", priority: 0, planType: "plus", auth: auth, store: store)
+            let mock = RankingManagementMock(authDirectory: auth, accounts: [pinnedAcct])
+            let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+            let pinURL = root.appendingPathComponent("gateway-pin.json")
+
+            let pinResult = try await source.togglePin(alias: "pinned")
+            XCTAssertEqual(pinResult, .pinned(alias: "pinned", priority: 1))
+            let before = await source.credentialFileNames()
+
+            let teamFile = "pinned-team.json"
+            try writeCodexCredentialFile(
+                auth.appendingPathComponent(teamFile),
+                accountID: "acct-pinned-team",
+                userID: "user-pinned-team",
+                email: "teamtwo@example.com",
+                planType: "team",
+                priority: 0
+            )
+            await mock.addAccount(GatewayAccount(
+                id: "gw-pinned-team", provider: "codex", email: "teamtwo@example.com", disabled: false,
+                success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+                priority: 0, credentialName: teamFile, authIndex: "idx-pinned-team",
+                accountID: "acct-pinned-team", planType: "team"
+            ))
+
+            let removed = try await source.reconcileDuplicateCredentialsAfterSignIn(previousCredentialNames: before)
+            XCTAssertEqual(removed, 0)
+            let teamAfter = await source.account("teamtwo")
+            XCTAssertEqual(teamAfter?.priority, 0, "must not tie an active pin at priority 1")
+            let pinnedAlias = await source.pinnedAlias()
+            XCTAssertEqual(pinnedAlias, "pinned")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: pinURL.path))
+        }
+    }
+
+    func testApplyRankingDetectsConcurrentRosterAdditionDuringManagementFetch() async throws {
+        let (root, auth, store) = try fixture()
+        let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 2, auth: auth, store: store)
+        let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 1, auth: auth, store: store)
+        let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta])
+        await mock.setSessionHook { [auth] in
+            // Concurrently add a third credential on disk while managementProvider() runs.
+            let claim = Data(#"{"exp":4102444800,"chatgpt_account_id":"acct-gamma","sub":"user-gamma"}"#.utf8)
+            let token = "synthetic.\(claim.base64EncodedString().replacingOccurrences(of: "=", with: "")).fixture"
+            let payload: [String: Any] = [
+                "type": "codex",
+                "email": "gamma@example.com",
+                "account_id": "acct-gamma",
+                "access_token": token,
+                "refresh_token": "synthetic-unused",
+                "priority": 0,
+                "disabled": false,
+            ]
+            let bytes = try JSONSerialization.data(withJSONObject: payload)
+            let url = auth.appendingPathComponent("gamma.json")
+            try bytes.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        do {
+            try await source.applyRanking(["beta", "alpha"])
+            XCTFail("Expected accountConflict when roster changed during managementProvider()")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .accountConflict)
+        }
+        let calls = await mock.setPriorityCalls
+        XCTAssertTrue(calls.isEmpty, "no priority writes may execute after membership TOCTOU mismatch")
+    }
+
+    func testApplyRankingWritesWhenDiskAndLivePrioritiesDisagree() async throws {
+        let (root, auth, store) = try fixture()
+        let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 2, auth: auth, store: store)
+        let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 1, auth: auth, store: store)
+        let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta])
+        // Live snapshot says alpha has priority 0 while disk still has 2.
+        await mock.setAccountPriority(name: "alpha.json", priority: 0)
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        try await source.applyRanking(["alpha", "beta"])
+        let calls = await mock.setPriorityCalls
+        XCTAssertEqual(calls, [.init(name: "alpha.json", priority: 2)])
+    }
+
+    func testApplyRankingRollsBackUncertainFailingWriteAndReportsIncompleteRollback() async throws {
+        // (1) Uncertain remote failure: server persists target priority BEFORE throwing -> rollback restores failing item too!
+        do {
+            let (root, auth, store) = try fixture()
+            let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 2, auth: auth, store: store)
+            let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 1, auth: auth, store: store)
+            let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta])
+            let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+            await mock.setPostPersistHook { name, priority in
+                if name == "alpha.json" && priority == 1 {
+                    throw GatewayError.unavailable
+                }
+            }
+
+            do {
+                try await source.applyRanking(["beta", "alpha"])
+                XCTFail("Expected unavailable error")
+            } catch let error as GatewayError {
+                XCTAssertEqual(error, .unavailable)
+            }
+
+            let restored = await source.all()
+            XCTAssertEqual(restored.map(\.alias), ["alpha", "beta"])
+            XCTAssertEqual(restored.map(\.priority), [2, 1])
+            let calls = await mock.setPriorityCalls
+            // beta -> 2, alpha -> 1 (threw after persisting), rollback alpha -> 2, rollback beta -> 1
+            XCTAssertEqual(calls, [
+                .init(name: "beta.json", priority: 2),
+                .init(name: "alpha.json", priority: 1),
+                .init(name: "alpha.json", priority: 2),
+                .init(name: "beta.json", priority: 1),
+            ])
+        }
+
+        // (2) Failed compensating rollback must throw rankingRollbackIncomplete reporting unrecovered aliases.
+        do {
+            let (root, auth, store) = try fixture()
+            let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 2, auth: auth, store: store)
+            let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 1, auth: auth, store: store)
+            let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta])
+            let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+            await mock.setPriorityHook { name, priority in
+                // Fail alpha -> 1 and also fail every rollback write afterwards.
+                if name == "alpha.json" || (name == "beta.json" && priority == 1) {
+                    throw GatewayError.unavailable
+                }
+            }
+
+            do {
+                try await source.applyRanking(["beta", "alpha"])
+                XCTFail("Expected rankingRollbackIncomplete error")
+            } catch let error as GatewayCodexAccountsError {
+                guard case let .rankingRollbackIncomplete(_, unrecoveredAliases) = error else {
+                    return XCTFail("Unexpected error case: \(error)")
+                }
+                XCTAssertEqual(Set(unrecoveredAliases), Set(["alpha", "beta"]))
+                let description = error.errorDescription ?? ""
+                XCTAssertTrue(description.contains("alpha"))
+                XCTAssertTrue(description.contains("beta"))
+            }
+        }
+    }
+
+    func testApplyRankingWritePinRecordFailureRollsBackPriorities() async throws {
+        let (root, auth, store) = try fixture()
+        let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 0, auth: auth, store: store)
+        let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 0, auth: auth, store: store)
+        let gamma = try await addCodexAccount(alias: "gamma", fileName: "gamma.json", priority: 0, auth: auth, store: store)
+        let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta, gamma])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        _ = try await source.togglePin(alias: "alpha")
+        await mock.resetLogs()
+
+        let pinURL = root.appendingPathComponent("gateway-pin.json")
+        // Replace gateway-pin.json with a directory after the priority writes complete so
+        // writePinRecord's atomic rename fails with EISDIR and triggers priority rollback.
+        await mock.setPostPersistHook { name, _ in
+            if name == "beta.json" {
+                try? FileManager.default.removeItem(at: pinURL)
+                try FileManager.default.createDirectory(at: pinURL, withIntermediateDirectories: false)
+            }
+        }
+        defer { try? FileManager.default.removeItem(at: pinURL) }
+
+        do {
+            // Keeps alpha pinned at #1, which raises alpha from 1 -> 4 and writes updated pin record.
+            try await source.applyRanking(["alpha", "gamma", "beta"])
+            XCTFail("Expected settingsUnavailable when gateway-pin.json cannot be written")
+        } catch let error as GatewayError {
+            XCTAssertEqual(error, .settingsUnavailable)
+        }
+
+        // All mutated priorities must be rolled back to pre-call state (alpha=1, beta=0, gamma=0).
+        let restored = await source.all()
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: restored.map { ($0.alias, $0.priority) }), [
+            "alpha": 1,
+            "beta": 0,
+            "gamma": 0,
+        ])
+    }
+
+    func testApplyRankingClearsSessionAffinityAcrossAllCodexPeersIncludingUnmutated() async throws {
+        let (root, auth, store) = try fixture()
+        let first = try await addCodexAccount(alias: "first", fileName: "first.json", priority: 3, auth: auth, store: store)
+        let second = try await addCodexAccount(alias: "second", fileName: "second.json", priority: 2, auth: auth, store: store)
+        let third = try await addCodexAccount(alias: "third", fileName: "third.json", priority: 1, auth: auth, store: store)
+        let claude = GatewayAccount(
+            id: "gw-claude", provider: "claude", email: "claude@example.com", disabled: false,
+            success: 0, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            priority: 100, credentialName: "claude.json", authIndex: "idx-claude"
+        )
+        let mock = RankingManagementMock(authDirectory: auth, accounts: [first, second, third, claude])
+        let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+
+        // Swap only first & second; third stays at priority 1 (unmutated) yet must still have affinity cleared.
+        try await source.applyRanking(["second", "first", "third"])
+
+        let setCalls = await mock.setPriorityCalls
+        XCTAssertEqual(Set(setCalls.map(\.name)), Set(["second.json", "first.json"]))
+        let cleared = await mock.clearAffinityNames
+        XCTAssertEqual(Set(cleared), Set(["first.json", "second.json", "third.json"]))
+        XCTAssertFalse(cleared.contains("claude.json"))
+    }
+
     // MARK: - Helpers
 
     private func makeRow(
@@ -673,6 +1072,8 @@ private actor RankingManagementMock {
     private let authDirectory: URL
     private var accounts: [GatewayAccount]
     private var priorityHook: (@Sendable (String, Int) async throws -> Void)?
+    private var postPersistHook: (@Sendable (String, Int) async throws -> Void)?
+    private var sessionHook: (@Sendable () async throws -> Void)?
     private(set) var setPriorityCalls: [PriorityCall] = []
     private(set) var clearAffinityNames: [String] = []
 
@@ -689,6 +1090,14 @@ private actor RankingManagementMock {
         priorityHook = hook
     }
 
+    func setPostPersistHook(_ hook: (@Sendable (String, Int) async throws -> Void)?) {
+        postPersistHook = hook
+    }
+
+    func setSessionHook(_ hook: (@Sendable () async throws -> Void)?) {
+        sessionHook = hook
+    }
+
     func addAccount(_ account: GatewayAccount) {
         accounts.append(account)
     }
@@ -703,6 +1112,9 @@ private actor RankingManagementMock {
     }
 
     private func session() async throws -> (GatewaySnapshot, GatewayAccountManagement) {
+        if let sessionHook {
+            try await sessionHook()
+        }
         let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: accounts)
         let management = GatewayAccountManagement(request: { method, path, query, body in
             try await self.handle(method: method, path: path, query: query, body: body)
@@ -723,6 +1135,9 @@ private actor RankingManagementMock {
             }
             try persistPriority(name: request.name, priority: request.priority)
             updateAccount(name: request.name, priority: request.priority)
+            if let postPersistHook {
+                try await postPersistHook(request.name, request.priority)
+            }
             return Data(#"{"status":"ok"}"#.utf8)
 
         case ("DELETE", "routing/session-affinity"):

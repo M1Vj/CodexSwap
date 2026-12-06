@@ -31,26 +31,43 @@ public struct DispatcherUpstream: Sendable {
         return "ses_" + String(raw.prefix(26))
     }()
 
-    /// Fetches the dispatcher's truthful model roster and maps it to bridged,
-    /// responses-passthrough entries. Returns an empty list on any failure so the
-    /// codex lane is never degraded.
-    public func models(httpClient: HTTPClient) async -> [BridgedModel] {
-        guard let base = BridgedModel.validatedBaseURL(baseURL) else { return [] }
+    enum RosterFetchOutcome: Sendable {
+        case reachable([BridgedModel])
+        case unreachable
+        case cancelled
+    }
+
+    func fetchRoster(httpClient: HTTPClient) async -> RosterFetchOutcome {
+        guard let base = BridgedModel.validatedBaseURL(baseURL) else { return .unreachable }
         // AsyncHTTPClient retries TCP connect refusal for up to the request timeout by default.
         // Fast-fail when a loopback dispatcher port is not listening so Codex traffic never stalls.
-        if !Self.loopbackListenerAcceptsConnections(base) { return [] }
+        if !Self.loopbackListenerAcceptsConnections(base) { return .unreachable }
         var request = HTTPClientRequest(url: base.appendingPathComponent("codex/models").absoluteString)
         request.method = .GET
         for (name, value) in Self.identityHeaders() {
             request.headers.add(name: name, value: value)
         }
         do {
+            try Task.checkCancellation()
             let response = try await httpClient.execute(request, timeout: .seconds(15))
-            guard response.status == .ok else { return [] }
+            guard response.status == .ok else { return .unreachable }
             let body = try await response.body.collect(upTo: 8 * 1024 * 1024)
-            return Self.parseModels(body: Data(buffer: body), baseURL: baseURL)
+            return .reachable(Self.parseModels(body: Data(buffer: body), baseURL: baseURL))
+        } catch is CancellationError {
+            return .cancelled
         } catch {
-            return []
+            if Task.isCancelled { return .cancelled }
+            return .unreachable
+        }
+    }
+
+    /// Fetches the dispatcher's truthful model roster and maps it to bridged,
+    /// responses-passthrough entries. Returns an empty list on any failure so the
+    /// codex lane is never degraded.
+    public func models(httpClient: HTTPClient) async -> [BridgedModel] {
+        switch await fetchRoster(httpClient: httpClient) {
+        case .reachable(let models): return models
+        case .unreachable, .cancelled: return []
         }
     }
 
@@ -250,11 +267,10 @@ public struct DispatcherUpstream: Sendable {
             var models = root["models"] as? [[String: Any]],
             !models.isEmpty
         else { return nil }
-        let existing = Set(models.compactMap { $0["slug"] as? String })
+        var existing = Set(models.compactMap { $0["slug"] as? String })
         let template = models.first(where: isListedCatalogEntry) ?? models[0]
-        var added: [String] = []
         for entry in dispatcherModels where entry.enabled {
-            if existing.contains(entry.modelID) { continue }
+            guard existing.insert(entry.modelID).inserted else { continue }
             var clone = template
             clone["slug"] = entry.modelID
             clone["display_name"] = entry.displayName.isEmpty ? entry.modelID : entry.displayName
@@ -263,7 +279,6 @@ public struct DispatcherUpstream: Sendable {
             clone["visibility"] = "list"
             clone["list"] = true
             models.append(clone)
-            added.append(entry.modelID)
         }
         root["models"] = models
         return try? JSONSerialization.data(withJSONObject: root)
@@ -281,8 +296,9 @@ public struct DispatcherUpstream: Sendable {
     /// Removes dispatcher-cloned entries (both marker-tagged and legacy template-cloned
     /// entries whose `display_name` + `description` duplicate a canonical matching-slug
     /// model) from a Codex `/models` catalog payload. Returns `nil` for malformed or empty
-    /// payloads, and returns `catalogData` untouched if zero entries were removed or if
-    /// stripping would remove every model in the catalog.
+    /// payloads, returns `catalogData` untouched if zero entries were removed, and returns
+    /// an empty sanitized catalog (`models: []`, preserving any other top-level JSON fields)
+    /// when every model entry was a dispatcher clone.
     public static func strippingClonedDispatcherEntries(
         from catalogData: Data,
         knownDispatcherSlugs: Set<String> = []
@@ -353,7 +369,7 @@ public struct DispatcherUpstream: Sendable {
             return true
         }
 
-        guard filtered.count < models.count, !filtered.isEmpty else {
+        guard filtered.count < models.count else {
             return catalogData
         }
         root["models"] = filtered
@@ -467,8 +483,10 @@ public actor DispatcherCatalogCache {
     public static let shared = DispatcherCatalogCache()
 
     private var cached: [BridgedModel] = []
+    private var cachedReachable = false
     private var cachedAt: Date?
-    private var inFlight: Task<[BridgedModel], Never>?
+    private var inFlight: Task<DispatcherUpstream.RosterFetchOutcome, Never>?
+    private var inFlightWaiters: Set<UUID> = []
     private let ttlSeconds: TimeInterval
     private let upstream: DispatcherUpstream
     private let codexSlugs: CodexCatalogSlugCache
@@ -484,45 +502,109 @@ public actor DispatcherCatalogCache {
     }
 
     public func models(httpClient: HTTPClient) async -> [BridgedModel] {
+        guard !Task.isCancelled else { return [] }
         if let cachedAt, Date().timeIntervalSince(cachedAt) < ttlSeconds {
             return cached
         }
-        let task: Task<[BridgedModel], Never>
-        if let existing = inFlight {
-            task = existing
-        } else {
-            let upstream = self.upstream
-            let created = Task { await upstream.models(httpClient: httpClient) }
-            inFlight = created
-            task = created
+        switch await fetchCoalesced(httpClient: httpClient) {
+        case .reachable(let fresh): return fresh
+        case .unreachable, .cancelled: return []
         }
-        let fresh = await task.value
-        if inFlight == task {
-            inFlight = nil
-            cached = fresh
-            cachedAt = Date()
-        }
-        return fresh
     }
 
     public func invalidate() {
         cached = []
+        cachedReachable = false
         cachedAt = nil
         inFlight?.cancel()
         inFlight = nil
+        inFlightWaiters.removeAll()
+    }
+
+    public func knownCodexSlugs() async -> Set<String> {
+        await codexSlugs.slugs()
     }
 
     public func liveRosterSnapshot(
-        httpClient: HTTPClient = .shared
+        httpClient: HTTPClient = .shared,
+        forceInvalidate: Bool = false
     ) async -> (reachable: Bool, models: [BridgedModel]) {
-        guard let base = BridgedModel.validatedBaseURL(upstream.baseURL) else {
+        guard !Task.isCancelled else { return (false, []) }
+        if forceInvalidate {
+            invalidate()
+        } else if let cachedAt,
+                  Date().timeIntervalSince(cachedAt) < ttlSeconds,
+                  cachedReachable,
+                  !cached.isEmpty {
+            return (true, cached)
+        }
+        // Bypass any cached empty or offline probe with a direct HTTP status-checked fetch.
+        switch await upstream.fetchRoster(httpClient: httpClient) {
+        case .reachable(let fresh):
+            if !Task.isCancelled {
+                cached = fresh
+                cachedReachable = true
+                cachedAt = Date()
+            }
+            return (true, fresh)
+        case .unreachable:
+            if !Task.isCancelled {
+                cached = []
+                cachedReachable = false
+                cachedAt = nil
+            }
+            return (false, [])
+        case .cancelled:
             return (false, [])
         }
-        guard DispatcherUpstream.loopbackListenerAcceptsConnections(base) else {
-            return (false, [])
+    }
+
+    private func fetchCoalesced(httpClient: HTTPClient) async -> DispatcherUpstream.RosterFetchOutcome {
+        guard !Task.isCancelled else { return .cancelled }
+        let waiterID = UUID()
+        let task: Task<DispatcherUpstream.RosterFetchOutcome, Never>
+        if let existing = inFlight {
+            task = existing
+        } else {
+            let upstream = self.upstream
+            let created = Task { await upstream.fetchRoster(httpClient: httpClient) }
+            inFlight = created
+            task = created
         }
-        let discovered = await models(httpClient: httpClient)
-        return (true, discovered)
+        inFlightWaiters.insert(waiterID)
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterID, task: task) }
+        }
+        inFlightWaiters.remove(waiterID)
+        if inFlight == task {
+            inFlight = nil
+            switch outcome {
+            case .reachable(let fresh):
+                cached = fresh
+                cachedReachable = true
+                cachedAt = Date()
+            case .unreachable:
+                cached = []
+                cachedReachable = false
+                cachedAt = Date()
+            case .cancelled:
+                break
+            }
+        }
+        return outcome
+    }
+
+    private func cancelWaiter(
+        _ waiterID: UUID,
+        task: Task<DispatcherUpstream.RosterFetchOutcome, Never>
+    ) {
+        guard inFlight == task else { return }
+        inFlightWaiters.remove(waiterID)
+        if inFlightWaiters.isEmpty {
+            task.cancel()
+        }
     }
 
     /// Merged bridged catalog: user-declared bridged models plus the routable

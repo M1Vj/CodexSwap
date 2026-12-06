@@ -1000,7 +1000,9 @@ public actor AppEngine {
                 return nil
             } catch {
                 emit(.snapshotChanged)
-                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+                return (error as? GatewayCodexAccountsError)?.errorDescription
+                    ?? (error as? GatewayError)?.localizedDescription
+                    ?? "The gateway request failed."
             }
         }
         await store.reorderAccount(alias, toIndex: toIndex)
@@ -1029,7 +1031,9 @@ public actor AppEngine {
                 return nil
             } catch {
                 emit(.snapshotChanged)
-                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+                return (error as? GatewayCodexAccountsError)?.errorDescription
+                    ?? (error as? GatewayError)?.localizedDescription
+                    ?? "The gateway request failed."
             }
         }
         await store.applyRanking(orderedAliases)
