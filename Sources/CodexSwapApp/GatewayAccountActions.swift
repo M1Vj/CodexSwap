@@ -410,6 +410,10 @@ extension GatewayViewModel {
         Task { [actions] in await actions.refreshAccounts() }
     }
 
+    func refreshGatewayAccountsAuthoritatively() async -> Bool {
+        await actions.refreshAccountsAuthoritatively()
+    }
+
     private func requestGatewayPriority() -> Int? {
         let alert = NSAlert()
         alert.messageText = "Set gateway account priority"

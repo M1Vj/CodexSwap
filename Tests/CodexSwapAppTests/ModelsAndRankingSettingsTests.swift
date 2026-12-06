@@ -523,6 +523,163 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         _ = preCancelTracker.beginTermination()
         await queuedPinWrapper.value
         XCTAssertEqual(preCancelCalls.value, 0, "Cancelled pre-start pin wrapper must never invoke the engine")
+
+        // 6. Late cancelled foreground wrapper calling `claimFinishedOperation` AFTER drainer
+        //    claimed the op and reconciliation cleared it MUST NOT ghost-reinsert the error!
+        let ghostTracker = EngineMutationLifecycleTracker()
+        let ghostGate = Gate()
+        let ghostErr = "Partial ranking rollback for alpha."
+        let ghostOp = try XCTUnwrap(ghostTracker.launch(cutoverActive: false) {
+            await ghostGate.waitUntilReleased()
+            return ghostErr
+        })
+        let ghostPending = ghostTracker.cancelAndSnapshotForCutover()
+        ghostGate.release()
+        let drainedGhostErrors = await ghostTracker.drainAndCheckCutoverPrecondition(pendingOps: ghostPending)
+        XCTAssertEqual(drainedGhostErrors, [ghostErr])
+        let ghostEpoch = try XCTUnwrap(ghostTracker.beginAuthoritativeReconciliation())
+        XCTAssertTrue(ghostTracker.completeAuthoritativeReconciliation(epoch: ghostEpoch, succeeded: true))
+        XCTAssertFalse(ghostTracker.hasUnresolvedRecoveryErrors)
+        // Now simulate the cancelled foreground Task waking up on @MainActor and calling claimFinishedOperation.
+        let lateErrorMessage = await ghostOp.task.value
+        ghostTracker.claimFinishedOperation(ghostOp, errorMessage: lateErrorMessage)
+        XCTAssertFalse(
+            ghostTracker.hasUnresolvedRecoveryErrors,
+            "Late cancelled foreground claimFinishedOperation must be idempotent and never ghost-reinsert reconciled error"
+        )
+    }
+
+    @MainActor
+    func testProductionRecoveryReconciliationBlocksOnStaleReachableSnapshotAndUnreconciledState() async throws {
+        final class AtomicBool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var flag: Bool
+            init(_ initial: Bool) { self.flag = initial }
+            func get() -> Bool { lock.lock(); defer { lock.unlock() }; return flag }
+            func set(_ newValue: Bool) { lock.lock(); flag = newValue; lock.unlock() }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let probeReachable = AtomicBool(false)
+        let engineStateVerified = AtomicBool(false)
+        let snapshotOK = AtomicBool(true)
+
+        // Construct a real GatewayViewModel whose CACHED snapshot is STALE `.reachable`!
+        let staleReachableRuntime = GatewayRuntime(
+            .running,
+            connection: GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: [])
+        )
+        let gatewayVM = GatewayViewModel(
+            runtime: staleReachableRuntime,
+            settingsStore: GatewaySettingsStore(url: dir.appendingPathComponent("gateway-settings.json")),
+            actions: GatewayViewModelActions(
+                refreshAccountsAuthoritatively: {
+                    probeReachable.get()
+                }
+            )
+        )
+        XCTAssertEqual(gatewayVM.snapshot.status, .reachable, "Precondition: cached snapshot starts stale .reachable")
+
+        let tracker = EngineMutationLifecycleTracker()
+        let err = "Account ranking failed and partial priority changes could not be rolled back for alpha."
+        let failedOp = try XCTUnwrap(tracker.launch(cutoverActive: false) { err })
+        let returnedErr = await failedOp.task.value
+        tracker.claimFinishedOperation(failedOp, errorMessage: returnedErr)
+        XCTAssertTrue(tracker.hasUnresolvedRecoveryErrors)
+
+        func runProductionReconciliation() async -> Bool {
+            await tracker.reconcileRecoveryState(
+                isGatewayMode: { true },
+                isBlockedByLifecycle: { false },
+                refreshGatewayAuthoritatively: { await gatewayVM.refreshGatewayAccountsAuthoritatively() },
+                refreshSnapshotAuthoritatively: { snapshotOK.get() },
+                verifyEngineRoutingState: { engineStateVerified.get() }
+            )
+        }
+
+        // 1. Stale `.reachable` snapshot + failing live probe -> MUST stay blocked across quit, cutover, and mutations!
+        probeReachable.set(false)
+        engineStateVerified.set(true)
+        let clearedWhenProbeFails = await runProductionReconciliation()
+        XCTAssertFalse(clearedWhenProbeFails, "Failing live gateway probe must not trust stale cached .reachable snapshot")
+        XCTAssertTrue(tracker.hasUnresolvedRecoveryErrors)
+        XCTAssertNil(tracker.launch(cutoverActive: false) { nil })
+        let blockedCutover1 = await tracker.drainAndCheckCutoverPrecondition(pendingOps: tracker.cancelAndSnapshotForCutover())
+        XCTAssertEqual(blockedCutover1, [err])
+
+        // 2. Live gateway IS reachable, BUT engine authoritative verification fails (mismatched / unrecovered priorities)
+        //    -> MUST STILL stay blocked across quit, cutover, and mutations!
+        probeReachable.set(true)
+        engineStateVerified.set(false)
+        let clearedWhenMismatched = await runProductionReconciliation()
+        XCTAssertFalse(clearedWhenMismatched, "Reachable gateway with unreconciled priorities must keep recovery gate closed")
+        XCTAssertTrue(tracker.hasUnresolvedRecoveryErrors)
+        var quitBlockedReplies: [Bool] = []
+        let quitWhileMismatched = await tracker.settleQuit(
+            pendingOps: tracker.beginTermination(),
+            timeoutNanoseconds: 1_000_000_000,
+            replyToTerminate: { quitBlockedReplies.append($0) },
+            onCleanBeforeReply: { XCTFail("Mismatched authoritative state must block quit") },
+            onTimedOutAfterRefusal: { XCTFail("Expected retained failure") },
+            onFailedAfterRefusal: { _ in }
+        )
+        XCTAssertEqual(quitWhileMismatched, .failed([err]))
+        XCTAssertEqual(quitBlockedReplies, [false])
+
+        // 3. Snapshot read aborted/failed (even when live probe and engine check would pass) -> MUST stay blocked!
+        snapshotOK.set(false)
+        engineStateVerified.set(true)
+        let clearedWhenSnapshotFails = await runProductionReconciliation()
+        XCTAssertFalse(clearedWhenSnapshotFails)
+        XCTAssertTrue(tracker.hasUnresolvedRecoveryErrors)
+
+        // 4. Live probe reachable + snapshot read succeeds + authoritative verification passes -> UNLOCKS!
+        snapshotOK.set(true)
+        let clearedWhenVerified = await runProductionReconciliation()
+        XCTAssertTrue(clearedWhenVerified, "Full live probe + snapshot + authoritative parity check must unlock")
+        XCTAssertFalse(tracker.hasUnresolvedRecoveryErrors)
+        let unlockedCutover = await tracker.drainAndCheckCutoverPrecondition(pendingOps: tracker.cancelAndSnapshotForCutover())
+        XCTAssertTrue(unlockedCutover.isEmpty)
+        var cleanQuitReplies: [Bool] = []
+        let cleanQuit = await tracker.settleQuit(
+            pendingOps: tracker.beginTermination(),
+            timeoutNanoseconds: 1_000_000_000,
+            replyToTerminate: { cleanQuitReplies.append($0) },
+            onCleanBeforeReply: {},
+            onTimedOutAfterRefusal: { XCTFail("Expected clean quit after verified reconciliation") },
+            onFailedAfterRefusal: { _ in XCTFail("Expected clean quit after verified reconciliation") }
+        )
+        XCTAssertEqual(cleanQuit, .clean)
+        XCTAssertEqual(cleanQuitReplies, [true])
+
+        // 5. Legacy mode also blocks if snapshot refresh fails/aborts and unlocks once fresh readback succeeds.
+        let legacyTracker = EngineMutationLifecycleTracker()
+        let legacyErr = "Legacy ranking update failed."
+        let legacyOp = try XCTUnwrap(legacyTracker.launch(cutoverActive: false) { legacyErr })
+        let legacyReturned = await legacyOp.task.value
+        legacyTracker.claimFinishedOperation(legacyOp, errorMessage: legacyReturned)
+        XCTAssertTrue(legacyTracker.hasUnresolvedRecoveryErrors)
+        let legacyFailedRefresh = await legacyTracker.reconcileRecoveryState(
+            isGatewayMode: { false },
+            isBlockedByLifecycle: { false },
+            refreshGatewayAuthoritatively: { XCTFail("Legacy mode must not probe gateway"); return false },
+            refreshSnapshotAuthoritatively: { false },
+            verifyEngineRoutingState: { true }
+        )
+        XCTAssertFalse(legacyFailedRefresh)
+        XCTAssertTrue(legacyTracker.hasUnresolvedRecoveryErrors)
+        let legacyVerifiedRefresh = await legacyTracker.reconcileRecoveryState(
+            isGatewayMode: { false },
+            isBlockedByLifecycle: { false },
+            refreshGatewayAuthoritatively: { XCTFail("Legacy mode must not probe gateway"); return false },
+            refreshSnapshotAuthoritatively: { true },
+            verifyEngineRoutingState: { true }
+        )
+        XCTAssertTrue(legacyVerifiedRefresh)
+        XCTAssertFalse(legacyTracker.hasUnresolvedRecoveryErrors)
     }
 
     func testTerminationDrainCoordinatorCompletesDetachedRollbackWhileMainThreadBlocks() {

@@ -1047,6 +1047,18 @@ public actor AppEngine {
         return nil
     }
 
+    /// Performs a fresh authoritative check of routing/priority state before clearing a
+    /// pending recovery gate. In gateway mode, verifies live reachability, disk-vs-live
+    /// parity, and any pending rollback expectations.
+    public func verifyAuthoritativeRoutingState(explicitAdoption: Bool = false) async -> Bool {
+        if let currentGatewayAccounts = gatewayAccounts {
+            return await currentGatewayAccounts.verifyAuthoritativeRoutingState(
+                explicitAdoption: explicitAdoption
+            )
+        }
+        return !Task.isCancelled
+    }
+
     public func refreshResetCreditStatuses(aliases: Set<String>? = nil) async {
         await refreshResetCreditsAndEmitSnapshot(aliases: aliases)
     }

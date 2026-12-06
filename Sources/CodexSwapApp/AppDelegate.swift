@@ -397,6 +397,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func refreshSnapshotAuthoritatively() async -> Bool {
+        guard !preparingToTerminate, !cutoverActive, !Task.isCancelled else { return false }
+        let currentSettings = await SettingsStoreBridge.current()
+        guard !preparingToTerminate, !cutoverActive, !Task.isCancelled else { return false }
+        let currentSnapshot = await engine.snapshot()
+        guard !preparingToTerminate, !cutoverActive, !Task.isCancelled else { return false }
+        settings = currentSettings
+        latest = currentSnapshot
+        publishSnapshot()
+        return true
+    }
+
     private func refreshSettingsSnapshot() async {
         settings = await SettingsStoreBridge.current()
         latest = await engine.settingsSnapshot()
@@ -1614,19 +1626,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
-    private func reconcileAuthoritativeStateAfterRecoveryFailure() async {
-        guard let epoch = mutationLifecycle.beginAuthoritativeReconciliation() else { return }
-        await refreshSnapshot()
-        let authoritativeOK: Bool
-        if latest.routingEngine == .gateway {
-            gateway.refreshGatewayAccounts()
-            authoritativeOK = gateway.snapshot.status == .reachable
-        } else {
-            authoritativeOK = true
-        }
-        _ = mutationLifecycle.completeAuthoritativeReconciliation(
-            epoch: epoch,
-            succeeded: authoritativeOK
+    private func reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: Bool = false) async {
+        _ = await mutationLifecycle.reconcileRecoveryState(
+            isGatewayMode: { self.latest.routingEngine == .gateway },
+            isBlockedByLifecycle: { self.preparingToTerminate || self.cutoverActive },
+            refreshGatewayAuthoritatively: { await self.gateway.refreshGatewayAccountsAuthoritatively() },
+            refreshSnapshotAuthoritatively: { await self.refreshSnapshotAuthoritatively() },
+            verifyEngineRoutingState: {
+                await self.engine.verifyAuthoritativeRoutingState(explicitAdoption: explicitAdoption)
+            }
         )
     }
 
@@ -1888,7 +1896,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await self.engine.refreshAllUsage()
             guard !self.preparingToTerminate else { return }
             if self.mutationLifecycle.hasUnresolvedRecoveryErrors {
-                await self.reconcileAuthoritativeStateAfterRecoveryFailure()
+                await self.reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: true)
             } else {
                 await self.refreshSnapshot()
             }

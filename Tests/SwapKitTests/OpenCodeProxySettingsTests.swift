@@ -787,6 +787,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
             responseBody: #"{"object":"list","data":[{"id":"gpt-6.2-sol"},{"id":"big-pickle"},{"id":"deepseek-v4.1-flash-free"}]}"#
         )
         let url = try await server.start()
+        defer { Task { await server.stop() } }
 
         // 1. Empty / unloaded CodexCatalogSlugCache -> BOTH cachedKnownDispatcherSlugs()
         //    and probeKnownDispatcherSlugs() fail closed (`[]`) even when dispatcher advertises models.
@@ -1092,8 +1093,12 @@ private final class LocalTestHTTPServer: @unchecked Sendable {
     }
 
     func stop() async {
-        try? await channel?.close()
-        try? await group?.shutdownGracefully()
+        let activeChannel = channel
+        channel = nil
+        let activeGroup = group
+        group = nil
+        try? await activeChannel?.close()
+        try? await activeGroup?.shutdownGracefully()
     }
 
     func requestCount() -> Int {

@@ -221,11 +221,51 @@ final class EngineMutationLifecycleTracker {
     }
 
     /// Claims ownership of a finished tracked operation on `@MainActor`, preventing the
-    /// background completion observer from re-inserting its error later.
+    /// background completion observer or a late cancelled wrapper from re-inserting an
+    /// already claimed or reconciled error.
     func claimFinishedOperation(_ operation: TrackedEngineOperation, errorMessage: String?) {
-        _ = inFlightOps.removeValue(forKey: operation.id)
+        guard inFlightOps.removeValue(forKey: operation.id) != nil else { return }
         if let errorMessage, !errorMessage.isEmpty {
             recordRecoveryError(id: operation.id, message: errorMessage)
+        }
+    }
+
+    /// Runs an authoritative verification closure against a captured recovery epoch and
+    /// clears pending recovery errors ONLY if the verification returns `true` with no
+    /// in-flight mutations or newer recovery errors recorded in the meantime.
+    @discardableResult
+    func reconcileAuthoritatively(
+        verify: @MainActor () async -> Bool
+    ) async -> Bool {
+        guard let epoch = beginAuthoritativeReconciliation() else { return false }
+        let verified = await verify()
+        return completeAuthoritativeReconciliation(epoch: epoch, succeeded: verified)
+    }
+
+    /// Production reconciliation sequence shared by `AppDelegate` and regression tests:
+    /// awaits live gateway reachability (in gateway mode), an uncancelled snapshot read,
+    /// and engine-side authoritative routing verification before clearing the recovery gate.
+    @discardableResult
+    func reconcileRecoveryState(
+        isGatewayMode: @MainActor () -> Bool,
+        isBlockedByLifecycle: @MainActor () -> Bool,
+        refreshGatewayAuthoritatively: @MainActor () async -> Bool,
+        refreshSnapshotAuthoritatively: @MainActor () async -> Bool,
+        verifyEngineRoutingState: @MainActor () async -> Bool
+    ) async -> Bool {
+        await reconcileAuthoritatively {
+            guard !isBlockedByLifecycle(), !Task.isCancelled else { return false }
+            if isGatewayMode() {
+                let gatewayReachable = await refreshGatewayAuthoritatively()
+                guard !isBlockedByLifecycle(), !Task.isCancelled else { return false }
+                let snapshotRefreshed = await refreshSnapshotAuthoritatively()
+                guard gatewayReachable, snapshotRefreshed else { return false }
+                return await verifyEngineRoutingState()
+            } else {
+                let snapshotRefreshed = await refreshSnapshotAuthoritatively()
+                guard snapshotRefreshed else { return false }
+                return await verifyEngineRoutingState()
+            }
         }
     }
 
@@ -242,6 +282,7 @@ final class EngineMutationLifecycleTracker {
         guard succeeded, inFlightOps.isEmpty, epoch == recoveryEpoch else { return false }
         pendingRecoveryErrorsByID.removeAll()
         pendingRecoveryOrder.removeAll()
+        recoveryEpoch &+= 1
         return true
     }
 

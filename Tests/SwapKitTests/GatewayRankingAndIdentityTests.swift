@@ -1013,6 +1013,85 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
         XCTAssertTrue(message.contains("alpha") && message.contains("beta"), "Got: \(message)")
     }
 
+    func testVerifyAuthoritativeRoutingStateEnforcesLiveReachabilityParityAndPendingRecovery() async throws {
+        // 1. Reachable gateway with unrecovered rollback priority keeps automatic verification false
+        //    until expected priorities are restored OR explicit adoption verifies disk == live parity.
+        do {
+            let (root, auth, store) = try fixture()
+            let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 2, auth: auth, store: store)
+            let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 1, auth: auth, store: store)
+            let mock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta])
+            await mock.setPriorityHook { name, priority in
+                if name == "alpha.json" || (name == "beta.json" && priority == 1) {
+                    throw GatewayError.unavailable
+                }
+            }
+            let gatewaySource = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: mock.provider)
+            let engine = AppEngine(
+                store: store,
+                settingsStore: SettingsStore(url: root.appendingPathComponent("settings.json")),
+                configManager: CodexConfigManager(codexHome: root, supportDir: root),
+                supportDir: root,
+                gatewayAccounts: gatewaySource
+            )
+
+            let errorMessage = await engine.applyRanking(["beta", "alpha"], expectedEngine: .gateway)
+            XCTAssertNotNil(errorMessage)
+
+            // Gateway is reachable and disk == live both say beta=2, alpha=2, yet beta was NOT restored to 1!
+            let autoVerifyWhileUnrecovered = await engine.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            XCTAssertFalse(autoVerifyWhileUnrecovered, "Reachable gateway with unrecovered priority must NOT auto-clear recovery gate")
+
+            // Introduce disk-vs-live drift on beta -> EVEN explicitAdoption: true must refuse!
+            await mock.setAccountPriority(name: "beta.json", priority: 1)
+            let explicitVerifyWithDrift = await engine.verifyAuthoritativeRoutingState(explicitAdoption: true)
+            XCTAssertFalse(explicitVerifyWithDrift, "Disk/live priority mismatch must block even explicit adoption")
+
+            // Unreachable gateway probe -> BOTH automatic and explicit adoption refuse!
+            await mock.setSessionHook { throw GatewayError.unavailable }
+            let autoWhileOffline = await engine.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            let explicitWhileOffline = await engine.verifyAuthoritativeRoutingState(explicitAdoption: true)
+            XCTAssertFalse(autoWhileOffline)
+            XCTAssertFalse(explicitWhileOffline)
+
+            // Restore live reachability AND restore disk beta.json back to expected priority 1 -> automatic verification succeeds!
+            await mock.setSessionHook(nil)
+            try updateCredentialPriority(auth.appendingPathComponent("beta.json"), priority: 1)
+            let autoVerifyAfterRepair = await engine.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            XCTAssertTrue(autoVerifyAfterRepair, "Verified restoration matching expected priorities must clear recovery gate")
+        }
+
+        // 2. Pre-existing drift incomplete rollback requires explicit adoption (even when disk == live matches)
+        //    and unlocks only once explicit adoption confirms live reachability and disk == live parity.
+        do {
+            let (root, auth, store) = try fixture()
+            let alpha = try await addCodexAccount(alias: "alpha", fileName: "alpha.json", priority: 2, auth: auth, store: store)
+            let beta = try await addCodexAccount(alias: "beta", fileName: "beta.json", priority: 1, auth: auth, store: store)
+            let gamma = try await addCodexAccount(alias: "gamma", fileName: "gamma.json", priority: 0, auth: auth, store: store)
+            let driftMock = RankingManagementMock(authDirectory: auth, accounts: [alpha, beta, gamma])
+            await driftMock.setAccountPriority(name: "alpha.json", priority: 0)
+            await driftMock.setPriorityHook { name, priority in
+                if name == "beta.json" && priority == 2 {
+                    throw GatewayError.unavailable
+                }
+            }
+            let source = GatewayCodexAccounts(supportDirectory: root, legacyStore: store, managementProvider: driftMock.provider)
+            do {
+                try await source.applyRanking(["alpha", "beta", "gamma"])
+                XCTFail("Expected rankingRollbackIncomplete")
+            } catch is GatewayCodexAccountsError {}
+
+            // After rollback wrote alpha=0 to both disk and live, disk == live agrees, yet
+            // automatic verification must stay false because pre-existing split could not be restored.
+            let autoVerify = await source.verifyAuthoritativeRoutingState(explicitAdoption: false)
+            XCTAssertFalse(autoVerify, "Pre-existing drift rollback must require explicit user adoption")
+
+            // Explicit Refresh Usage adoption verifies reachability + disk == live parity and unlocks!
+            let explicitVerify = await source.verifyAuthoritativeRoutingState(explicitAdoption: true)
+            XCTAssertTrue(explicitVerify, "Explicit adoption on consistent reachable state must unlock")
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeRow(

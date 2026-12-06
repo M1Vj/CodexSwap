@@ -238,16 +238,27 @@ public actor GatewaySupervisor {
     func hasBundledExecutable() -> Bool { FileManager.default.isExecutableFile(atPath: binary.path) }
 
     public func refreshAccounts() async {
-        guard let (instance, client) = managedInstance, process?.isRunning == true else { return }
+        _ = await performAccountRefresh()
+    }
+
+    /// Runs an awaited live gateway probe against the active managed instance and returns
+    /// `true` only when the probe completes uncancelled with `.reachable` status.
+    public func refreshAccountsAuthoritatively() async -> Bool {
+        await performAccountRefresh()
+    }
+
+    private func performAccountRefresh() async -> Bool {
+        guard let (instance, client) = managedInstance, process?.isRunning == true else { return false }
         let probeGen = nextProbeGeneration()
         let snapshot = await probe(client)
         guard !Task.isCancelled, managedInstance?.0.secret == instance.secret,
-              process?.isRunning == true else { return }
+              process?.isRunning == true else { return false }
         let wasUnreachable = runtime.connection.status == .unreachable
         if publishProbeSnapshot(snapshot, generation: probeGen),
            snapshot.status == .unreachable, !wasUnreachable {
             manualUnreachableNeedsConfirmation = true
         }
+        return snapshot.status == .reachable
     }
 
     private func nextProbeGeneration() -> UInt64 {
