@@ -24,10 +24,19 @@ struct MenuAccountRow: View {
     /// VoiceOver/tooltip context when the row cannot be selected (for example,
     /// while an engine switch is running). Falls back to "Unavailable".
     var disabledReason: String?
+    var showDragHandle: Bool = false
+    var isDragging: Bool = false
+    var planLabel: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
+                    if showDragHandle {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
                     Text("#\(rank)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
@@ -36,6 +45,15 @@ struct MenuAccountRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .layoutPriority(1)
+                    if let planLabel, !planLabel.isEmpty {
+                        Text(planLabel)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.primary.opacity(0.08)))
+                            .fixedSize()
+                    }
                     if isSticky {
                         Image(systemName: "pin.fill")
                             .font(.caption2.weight(.semibold))
@@ -75,11 +93,44 @@ struct MenuAccountRow: View {
             }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
-        .background(isActive ? Color.accentColor.opacity(0.10) : Color.clear)
+        .background(
+            isDragging
+                ? Color.accentColor.opacity(0.16)
+                : (isActive ? Color.accentColor.opacity(0.10) : Color.clear)
+        )
+        .overlay {
+            if isDragging {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1)
+            }
+        }
         .opacity(isEnabled ? 1 : 0.65)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilitySummary)
+    }
+
+    func updating(rank: Int? = nil, isDragging: Bool? = nil) -> MenuAccountRow {
+        MenuAccountRow(
+            rank: rank ?? self.rank,
+            alias: alias,
+            isActive: isActive,
+            isSticky: isSticky,
+            isEnabled: isEnabled,
+            needsLogin: needsLogin,
+            isDraining: isDraining,
+            cooldownUntil: cooldownUntil,
+            windows: windows,
+            costEstimate: costEstimate,
+            usageLimitSettings: usageLimitSettings,
+            selectionLabel: selectionLabel,
+            resetContext: resetContext,
+            allowsSingleClick: allowsSingleClick,
+            disabledReason: disabledReason,
+            showDragHandle: showDragHandle,
+            isDragging: isDragging ?? self.isDragging,
+            planLabel: planLabel
+        )
     }
 
     var emptyUsageCaption: String {
@@ -98,7 +149,11 @@ struct MenuAccountRow: View {
         } else {
             selectionStatus = isActive ? selectionLabel : "Unpinned"
         }
-        var parts = ["Rank \(rank)", alias, selectionStatus]
+        var parts = ["Rank \(rank)", alias]
+        if let planLabel, !planLabel.isEmpty {
+            parts.append(planLabel)
+        }
+        parts.append(selectionStatus)
         if !isEnabled { parts.append(disabledReason ?? "Unavailable") }
         if isSticky {
             if allowsSingleClick {
@@ -397,24 +452,53 @@ extension HealthTier {
     }
 }
 
+private struct HostedMenuAccountRow: View {
+    let row: MenuAccountRow
+
+    var body: some View {
+        row.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 /// AppKit container that hosts a SwiftUI row inside an NSMenuItem and forwards clicks
 /// to the menu action (custom views do not activate items by themselves).
 @MainActor
 final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchronizable {
-    private let row: MenuAccountRow
-    private let hostingView: NSView
+    private var row: MenuAccountRow
+    private let hostingView: NSHostingView<HostedMenuAccountRow>
     private var onSelect: (() -> Void)?
     private var onDoubleClick: (() -> Void)?
+    private var onMoveUp: (() -> Void)?
+    private var onMoveDown: (() -> Void)?
     private let rowIsEnabled: Bool
-    private let rowAllowsSingleClickSelection: Bool
+    private var rowAllowsSingleClickSelection: Bool
     private var hovering = false {
         didSet { layer?.backgroundColor = hovering && rowIsEnabled ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).cgColor : nil }
     }
 
-    init(row: MenuAccountRow, width: CGFloat, isEnabled: Bool, onSelect: @escaping () -> Void, onDoubleClick: (() -> Void)? = nil) {
+    var currentRow: MenuAccountRow { row }
+    var forwardsEventsToParentRoster: Bool = false {
+        didSet {
+            if forwardsEventsToParentRoster != oldValue {
+                updateTrackingAreas()
+            }
+        }
+    }
+
+    init(
+        row: MenuAccountRow,
+        width: CGFloat,
+        isEnabled: Bool,
+        onSelect: @escaping () -> Void,
+        onDoubleClick: (() -> Void)? = nil,
+        onMoveUp: (() -> Void)? = nil,
+        onMoveDown: (() -> Void)? = nil
+    ) {
         self.row = row
         self.onSelect = onSelect
         self.onDoubleClick = onDoubleClick
+        self.onMoveUp = onMoveUp
+        self.onMoveDown = onMoveDown
         self.rowIsEnabled = isEnabled
         self.rowAllowsSingleClickSelection = row.allowsSingleClickSelection
         let finalWidth = max(280, min(width, 400))
@@ -422,7 +506,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
         // while keeping the live hosted SwiftUI row fluid when NSMenu widens past it.
         let measured = NSHostingView(rootView: row.frame(width: finalWidth))
         let height = max(36, ceil(measured.fittingSize.height))
-        let hosting = NSHostingView(rootView: row.frame(maxWidth: .infinity, alignment: .leading))
+        let hosting = NSHostingView(rootView: HostedMenuAccountRow(row: row))
         hosting.sizingOptions = []
         self.hostingView = hosting
         super.init(frame: NSRect(x: 0, y: 0, width: finalWidth, height: height))
@@ -431,23 +515,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
         hosting.frame = bounds
         hosting.autoresizingMask = [.width, .height]
         addSubview(hosting)
-        setAccessibilityElement(true)
-        setAccessibilityRole(row.allowsSingleClickSelection ? .button : .group)
-        setAccessibilityLabel(row.accessibilitySummary)
-        setAccessibilityEnabled(isEnabled)
-        if isEnabled, onDoubleClick != nil {
-            setAccessibilityCustomActions([
-                NSAccessibilityCustomAction(
-                    name: row.isSticky ? "Release manual override" : "Pin manual override",
-                    target: self,
-                    selector: #selector(performPinAction)
-                )
-            ])
-            if !row.allowsSingleClickSelection {
-                setAccessibilityHelp("Double-click or use Actions to \(row.isSticky ? "release" : "pin") manual override")
-            }
-        }
-        toolTip = row.accessibilitySummary
+        refreshAccessibility()
     }
 
     @available(*, unavailable)
@@ -460,6 +528,66 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
         hostingView.frame = bounds
     }
 
+    func updateRow(_ updatedRow: MenuAccountRow, width: CGFloat) {
+        row = updatedRow
+        rowAllowsSingleClickSelection = updatedRow.allowsSingleClickSelection
+        hostingView.rootView = HostedMenuAccountRow(row: updatedRow)
+        let effectiveWidth = width > 0 ? width : frame.width
+        let height = max(36, ceil(NSHostingView(rootView: updatedRow.frame(width: effectiveWidth)).fittingSize.height))
+        if frame.width != effectiveWidth || frame.height != height {
+            setFrameSize(NSSize(width: effectiveWidth, height: height))
+            layoutSubtreeIfNeeded()
+        }
+        refreshAccessibility()
+    }
+
+    func updateMoveActions(onMoveUp: (() -> Void)?, onMoveDown: (() -> Void)?) {
+        self.onMoveUp = onMoveUp
+        self.onMoveDown = onMoveDown
+        refreshAccessibility()
+    }
+
+    private func refreshAccessibility() {
+        setAccessibilityElement(true)
+        setAccessibilityRole(row.allowsSingleClickSelection ? .button : .group)
+        setAccessibilityLabel(row.accessibilitySummary)
+        setAccessibilityEnabled(rowIsEnabled)
+        if rowIsEnabled {
+            var actions: [NSAccessibilityCustomAction] = []
+            if onDoubleClick != nil {
+                actions.append(NSAccessibilityCustomAction(
+                    name: row.isSticky ? "Release manual override" : "Pin manual override",
+                    target: self,
+                    selector: #selector(performPinAction)
+                ))
+            }
+            if onMoveUp != nil {
+                actions.append(NSAccessibilityCustomAction(
+                    name: "Move up in ranking",
+                    target: self,
+                    selector: #selector(performMoveUpAction)
+                ))
+            }
+            if onMoveDown != nil {
+                actions.append(NSAccessibilityCustomAction(
+                    name: "Move down in ranking",
+                    target: self,
+                    selector: #selector(performMoveDownAction)
+                ))
+            }
+            setAccessibilityCustomActions(actions.isEmpty ? nil : actions)
+            if onDoubleClick != nil, !row.allowsSingleClickSelection {
+                setAccessibilityHelp("Double-click or use Actions to \(row.isSticky ? "release" : "pin") manual override")
+            } else {
+                setAccessibilityHelp(nil)
+            }
+        } else {
+            setAccessibilityCustomActions(nil)
+            setAccessibilityHelp(nil)
+        }
+        toolTip = row.accessibilitySummary
+    }
+
     func synchronizeToMenuWidth(_ width: CGFloat) {
         guard width > frame.width else { return }
         let height = max(36, ceil(NSHostingView(rootView: row.frame(width: width)).fittingSize.height))
@@ -470,6 +598,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingAreas.forEach(removeTrackingArea)
+        guard !forwardsEventsToParentRoster else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -485,8 +614,15 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
         }
     }
 
-    override func mouseEntered(with event: NSEvent) { hovering = true }
-    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func mouseEntered(with event: NSEvent) {
+        guard !forwardsEventsToParentRoster else { return }
+        hovering = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard !forwardsEventsToParentRoster else { return }
+        hovering = false
+    }
 
     func setMenuHighlighted(_ highlighted: Bool) { hovering = highlighted }
 
@@ -512,6 +648,18 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
         return true
     }
 
+    @objc private func performMoveUpAction() -> Bool {
+        guard rowIsEnabled, let onMoveUp else { return false }
+        onMoveUp()
+        return true
+    }
+
+    @objc private func performMoveDownAction() -> Bool {
+        guard rowIsEnabled, let onMoveDown else { return false }
+        onMoveDown()
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
         if [36, 76, 49].contains(event.keyCode) {
             _ = accessibilityPerformPress()
@@ -522,6 +670,10 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
 
     /// Custom views bypass NSMenuItem's enabled state, so the disabled guard lives here.
     override func mouseDown(with event: NSEvent) {
+        if forwardsEventsToParentRoster {
+            super.mouseDown(with: event)
+            return
+        }
         guard rowIsEnabled else { return }
         if event.clickCount == 2 {
             onDoubleClick?()
@@ -531,6 +683,10 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
     }
 
     override func mouseUp(with event: NSEvent) {
+        if forwardsEventsToParentRoster {
+            super.mouseUp(with: event)
+            return
+        }
         // Absorb mouse release so NSMenu never dismisses accidentally during single/double clicks.
     }
 }

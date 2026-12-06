@@ -183,6 +183,64 @@ public struct DispatcherUpstream: Sendable {
         return true
     }
 
+    public static let dispatcherCloneMarkerKey = "codexswap_dispatcher_clone"
+    public static let dispatcherCloneDescription = "Routed via local OpenCode Proxy"
+
+    private static let nonChatModelSubstrings: [String] = [
+        "embed",
+        "bge-",
+        "voyage-",
+        "-image-",
+        "-video-",
+        "-audio-",
+        "-transcribe",
+        "nano-banana",
+        "-live-",
+        "-omni-",
+    ]
+
+    private static let nonChatModelSuffixes: [String] = [
+        "-image",
+        "-video",
+        "-audio",
+        "-live",
+        "-omni",
+    ]
+
+    public static func isNonChatModelID(_ modelID: String) -> Bool {
+        let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if nonChatModelSubstrings.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        return nonChatModelSuffixes.contains(where: { lower.hasSuffix($0) })
+    }
+
+    public static func isFreeChatModelID(_ modelID: String) -> Bool {
+        let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, !isNonChatModelID(lower) else { return false }
+        return lower.hasSuffix("-free") || lower == "big-pickle"
+    }
+
+    public static func filterDispatcherModels(
+        _ models: [BridgedModel],
+        settings: Settings
+    ) -> [BridgedModel] {
+        guard settings.openCodeProxyModelsEnabled else { return [] }
+        let excluded = Set(
+            Settings.normalizeOpenCodeProxyExcludedModels(settings.openCodeProxyExcludedModels)
+                .map { $0.lowercased() }
+        )
+        return models.filter { model in
+            let normalizedID = model.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normalizedID.isEmpty, !excluded.contains(normalizedID) else { return false }
+            if settings.openCodeProxyFreeModelsOnly {
+                return isFreeChatModelID(model.modelID)
+            }
+            return true
+        }
+    }
+
     public static func mergingDispatcherSlugs(
         upstreamCatalogBody: Data,
         dispatcherModels: [BridgedModel]
@@ -199,12 +257,106 @@ public struct DispatcherUpstream: Sendable {
             if existing.contains(entry.modelID) { continue }
             var clone = template
             clone["slug"] = entry.modelID
+            clone["display_name"] = entry.displayName.isEmpty ? entry.modelID : entry.displayName
+            clone["description"] = Self.dispatcherCloneDescription
+            clone[Self.dispatcherCloneMarkerKey] = true
             clone["visibility"] = "list"
             clone["list"] = true
             models.append(clone)
             added.append(entry.modelID)
         }
         root["models"] = models
+        return try? JSONSerialization.data(withJSONObject: root)
+    }
+
+    private struct LegacyCloneFingerprint: Hashable {
+        let displayName: String
+        let description: String
+    }
+
+    private static func normalizedAlphanumericLowercase(_ value: String) -> String {
+        String(value.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    /// Removes dispatcher-cloned entries (both marker-tagged and legacy template-cloned
+    /// entries whose `display_name` + `description` duplicate a canonical matching-slug
+    /// model) from a Codex `/models` catalog payload. Returns `nil` for malformed or empty
+    /// payloads, and returns `catalogData` untouched if zero entries were removed or if
+    /// stripping would remove every model in the catalog.
+    public static func strippingClonedDispatcherEntries(
+        from catalogData: Data,
+        knownDispatcherSlugs: Set<String> = []
+    ) -> Data? {
+        guard
+            var root = try? JSONSerialization.jsonObject(with: catalogData) as? [String: Any],
+            let models = root["models"] as? [[String: Any]],
+            !models.isEmpty
+        else { return nil }
+
+        let normalizedKnownSlugs = Set(
+            knownDispatcherSlugs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+
+        var canonicalFingerprints: Set<LegacyCloneFingerprint> = []
+        var canonicalDisplayNames: Set<String> = []
+
+        for entry in models {
+            let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
+                || (entry["description"] as? String) == dispatcherCloneDescription
+            guard !isExplicitClone else { continue }
+            let slug = (entry["slug"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let displayName = (entry["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let description = (entry["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let normSlug = normalizedAlphanumericLowercase(slug)
+            let normDisplayName = normalizedAlphanumericLowercase(displayName)
+            guard !normSlug.isEmpty, normSlug == normDisplayName else { continue }
+            if !displayName.isEmpty {
+                canonicalDisplayNames.insert(displayName)
+                if !description.isEmpty {
+                    canonicalFingerprints.insert(
+                        LegacyCloneFingerprint(displayName: displayName, description: description)
+                    )
+                }
+            }
+        }
+
+        let filtered = models.filter { entry in
+            let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
+                || (entry["description"] as? String) == dispatcherCloneDescription
+            if isExplicitClone { return false }
+
+            let slug = (entry["slug"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let displayName = (entry["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let description = (entry["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let normSlug = normalizedAlphanumericLowercase(slug)
+            let normDisplayName = normalizedAlphanumericLowercase(displayName)
+            if !normSlug.isEmpty, normSlug == normDisplayName {
+                return true
+            }
+
+            if !displayName.isEmpty, !description.isEmpty,
+               canonicalFingerprints.contains(
+                   LegacyCloneFingerprint(displayName: displayName, description: description)
+               ) {
+                return false
+            }
+
+            if !slug.isEmpty,
+               normalizedKnownSlugs.contains(slug.lowercased()),
+               !displayName.isEmpty,
+               canonicalDisplayNames.contains(displayName) {
+                return false
+            }
+
+            return true
+        }
+
+        guard filtered.count < models.count, !filtered.isEmpty else {
+            return catalogData
+        }
+        root["models"] = filtered
         return try? JSONSerialization.data(withJSONObject: root)
     }
 }
@@ -353,13 +505,39 @@ public actor DispatcherCatalogCache {
         return fresh
     }
 
+    public func invalidate() {
+        cached = []
+        cachedAt = nil
+        inFlight?.cancel()
+        inFlight = nil
+    }
+
+    public func liveRosterSnapshot(
+        httpClient: HTTPClient = .shared
+    ) async -> (reachable: Bool, models: [BridgedModel]) {
+        guard let base = BridgedModel.validatedBaseURL(upstream.baseURL) else {
+            return (false, [])
+        }
+        guard DispatcherUpstream.loopbackListenerAcceptsConnections(base) else {
+            return (false, [])
+        }
+        let discovered = await models(httpClient: httpClient)
+        return (true, discovered)
+    }
+
     /// Merged bridged catalog: user-declared bridged models plus the routable
     /// dispatcher roster (see `routableBridgedModels`).
     public func mergedBridgedModels(
         settings: Settings,
         httpClient: HTTPClient
     ) async -> [BridgedModel] {
-        let dispatcher = await models(httpClient: httpClient)
+        guard settings.openCodeProxyModelsEnabled else {
+            return settings.bridgedModels
+        }
+        let dispatcher = DispatcherUpstream.filterDispatcherModels(
+            await models(httpClient: httpClient),
+            settings: settings
+        )
         guard !dispatcher.isEmpty else { return settings.bridgedModels }
         return Self.routableBridgedModels(
             declared: settings.bridgedModels,
@@ -370,14 +548,25 @@ public actor DispatcherCatalogCache {
 
     /// Dispatcher entries safe to advertise in `/models`, kept identical to the
     /// routable set so Codex never lists a model the proxy would not route.
-    public func routableDispatcherModels(httpClient: HTTPClient) async -> [BridgedModel] {
-        let dispatcher = await models(httpClient: httpClient)
+    public func routableDispatcherModels(
+        settings: Settings,
+        httpClient: HTTPClient
+    ) async -> [BridgedModel] {
+        guard settings.openCodeProxyModelsEnabled else { return [] }
+        let dispatcher = DispatcherUpstream.filterDispatcherModels(
+            await models(httpClient: httpClient),
+            settings: settings
+        )
         guard !dispatcher.isEmpty else { return [] }
         return Self.routableBridgedModels(
             declared: [],
             dispatcher: dispatcher,
             codexSlugs: await codexSlugs.peekSlugs()
         )
+    }
+
+    public func routableDispatcherModels(httpClient: HTTPClient) async -> [BridgedModel] {
+        await routableDispatcherModels(settings: .default, httpClient: httpClient)
     }
 
     /// Codex slugs win collisions, and the dispatcher fails closed: without a known

@@ -68,6 +68,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cutoverCommands: Task<Void, Never>?
     private var cutoverActive = false
     private var pinToggleTask: Task<Void, Never>?
+    private var rankingTask: Task<Void, Never>?
+    private var pendingRankingRequest: (orderedAliases: [String], expectedEngine: CodexRoutingEngine, fromMenu: Bool)?
+    private weak var activeRosterView: MenuAccountRosterView?
+    private var pendingMenuRebuild = false
     private var snapshotRefreshTask: Task<Void, Never>?
     private var snapshotRefreshCoalescer = SnapshotRefreshCoalescer()
     private var gatewayUsageAutoRefreshTracker = GatewayUsageAutoRefreshTracker()
@@ -1075,6 +1079,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         updateStatusIcon()
+        if activeRosterView?.isDragging == true {
+            pendingMenuRebuild = true
+            return
+        }
+        pendingMenuRebuild = false
+        activeRosterView = nil
         menu.removeAllItems()
 
         let statusTitle = menuStatusPresentation().summaryTitle
@@ -1219,44 +1229,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             caption.isEnabled = false
             menu.addItem(caption)
         }
-        for (index, acc) in activeRoster.enumerated() {
-            let isRowPinned = acc.alias == latest.stickyAlias
-            let isRowEnabled = rosterPolicy.isEnabled
-            let row = MenuAccountRow(
-                rank: index + 1,
-                alias: acc.alias,
-                isActive: embeddedRouting ? isRowPinned : (acc.alias == selectionPresentation.displayedAlias),
-                isSticky: isRowPinned,
-                isEnabled: isRowEnabled,
-                needsLogin: acc.needsLogin,
-                isDraining: activeAliases.contains(acc.alias) && latest.drainingAliases.contains(acc.alias),
-                cooldownUntil: acc.cooldownUntil(now: Date()),
-                windows: acc.usage,
-                costEstimate: acc.usageStats.flatMap {
-                    UsageAnalytics.costAvailability($0) == .complete ? UsageAnalytics.estimatedCost($0) : nil
-                },
-                usageLimitSettings: acc.usageLimitSettings,
-                selectionLabel: embeddedRouting ? "Pinned" : (acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"),
-                allowsSingleClick: !embeddedRouting,
-                disabledReason: rosterPolicy.disabledReason
-            )
-            let item = NSMenuItem(title: label(for: acc), action: nil, keyEquivalent: "")
-            let alias = acc.alias
-            let container = MenuRowContainer(row: row, width: 360, isEnabled: isRowEnabled, onSelect: { [weak self] in
-                self?.activateAccount(alias)
-            }, onDoubleClick: { [weak self] in
-                self?.togglePinnedAccountFromMenu(alias)
-            })
-            item.view = container
-            if isRowEnabled && row.allowsSingleClickSelection {
-                item.target = container
-                item.action = #selector(MenuRowContainer.selectFromMenu(_:))
-            } else {
-                item.target = nil
-                item.action = nil
-                item.isEnabled = false
+        if !activeRoster.isEmpty {
+            let allowsReorder = rosterPolicy.isEnabled && activeRoster.count > 1
+            let rosterItems: [MenuRosterItem] = activeRoster.enumerated().map { index, acc in
+                let isRowPinned = acc.alias == latest.stickyAlias
+                let planLabel = GatewayAccount.formatPlanLabel(acc.planType).flatMap { label in
+                    acc.alias.localizedCaseInsensitiveContains(label) ? nil : label
+                }
+                let row = MenuAccountRow(
+                    rank: index + 1,
+                    alias: acc.alias,
+                    isActive: embeddedRouting ? isRowPinned : (acc.alias == selectionPresentation.displayedAlias),
+                    isSticky: isRowPinned,
+                    isEnabled: rosterPolicy.isEnabled,
+                    needsLogin: acc.needsLogin,
+                    isDraining: activeAliases.contains(acc.alias) && latest.drainingAliases.contains(acc.alias),
+                    cooldownUntil: acc.cooldownUntil(now: Date()),
+                    windows: acc.usage,
+                    costEstimate: acc.usageStats.flatMap {
+                        UsageAnalytics.costAvailability($0) == .complete ? UsageAnalytics.estimatedCost($0) : nil
+                    },
+                    usageLimitSettings: acc.usageLimitSettings,
+                    selectionLabel: embeddedRouting ? "Pinned" : (acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"),
+                    allowsSingleClick: !embeddedRouting,
+                    disabledReason: rosterPolicy.disabledReason,
+                    showDragHandle: allowsReorder,
+                    planLabel: planLabel
+                )
+                return MenuRosterItem(alias: acc.alias, row: row)
             }
-            menu.addItem(item)
+            let rosterView = MenuAccountRosterView(
+                items: rosterItems,
+                width: 360,
+                isEnabled: rosterPolicy.isEnabled,
+                allowsReorder: allowsReorder,
+                onSelect: { [weak self] alias in
+                    self?.activateAccount(alias)
+                },
+                onDoubleClick: { [weak self] alias in
+                    self?.togglePinnedAccountFromMenu(alias)
+                },
+                onReorder: { [weak self] orderedAliases in
+                    self?.applyRanking(orderedAliases, fromMenu: true)
+                }
+            )
+            rosterView.onDragStateChanged = { [weak self] dragging in
+                guard let self, !dragging, self.pendingMenuRebuild else { return }
+                self.rebuildMenu()
+            }
+            activeRosterView = rosterView
+            let rosterItem = NSMenuItem(title: "Accounts", action: nil, keyEquivalent: "")
+            rosterItem.view = rosterView
+            rosterItem.isEnabled = false
+            menu.addItem(rosterItem)
         }
 
         if !pausedRoster.isEmpty {
@@ -1390,18 +1415,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             setPriority: { [weak self] alias, priority in self?.changePriority(alias, priority: priority) },
             reorderRank: { [weak self] alias, toIndex in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    await self.engine.reorderRank(alias, toIndex: toIndex)
-                    await self.refreshSnapshot()
-                }
+                self?.reorderRank(alias, toIndex: toIndex)
             },
             applyRanking: { [weak self] order in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    await self.engine.applyRanking(order)
-                    await self.refreshSnapshot()
-                }
+                self?.applyRanking(order, fromMenu: false)
             },
             setAccountRouting: { [weak self] alias, enabled in
                 Task { @MainActor [weak self] in
@@ -1821,6 +1838,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func applyRanking(_ orderedAliases: [String], fromMenu: Bool) {
+        let expectedEngine = latest.routingEngine
+        guard !cutoverActive else { return }
+        if expectedEngine == .gateway {
+            guard !gateway.cutoverSettingsLocked,
+                  gateway.snapshot.status == .reachable,
+                  !gateway.accountOperationInFlight else {
+                if !fromMenu {
+                    presentMessage(gateway.cutoverLockReason ?? "The embedded gateway isn’t ready to update rankings right now.")
+                }
+                return
+            }
+        }
+        pendingRankingRequest = (orderedAliases: orderedAliases, expectedEngine: expectedEngine, fromMenu: fromMenu)
+        guard rankingTask == nil else { return }
+        rankingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.rankingTask = nil }
+            while let next = self.pendingRankingRequest {
+                self.pendingRankingRequest = nil
+                guard !Task.isCancelled, !self.cutoverActive else { return }
+                let errorMessage = await self.engine.applyRanking(
+                    next.orderedAliases,
+                    expectedEngine: next.expectedEngine
+                )
+                guard !Task.isCancelled, !self.cutoverActive else { return }
+                if errorMessage != nil && next.fromMenu {
+                    self.menu.cancelTracking()
+                }
+                await self.refreshSnapshot()
+                if next.expectedEngine == .gateway || self.latest.routingEngine == .gateway {
+                    self.gateway.refreshGatewayAccounts()
+                }
+                if let errorMessage {
+                    guard !Task.isCancelled, !self.cutoverActive else { return }
+                    if next.fromMenu {
+                        self.showMenuActionError(title: "Couldn’t update account ranking", message: errorMessage)
+                    } else {
+                        self.presentMessage("Couldn’t update account ranking: \(errorMessage)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func reorderRank(_ alias: String, toIndex: Int) {
+        let expectedEngine = latest.routingEngine
+        guard !cutoverActive else { return }
+        if expectedEngine == .gateway {
+            guard !gateway.cutoverSettingsLocked,
+                  gateway.snapshot.status == .reachable,
+                  !gateway.accountOperationInFlight else { return }
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let errorMessage = await self.engine.reorderRank(
+                alias,
+                toIndex: toIndex,
+                expectedEngine: expectedEngine
+            )
+            await self.refreshSnapshot()
+            if expectedEngine == .gateway || self.latest.routingEngine == .gateway {
+                self.gateway.refreshGatewayAccounts()
+            }
+            if let errorMessage {
+                self.presentMessage("Couldn’t reorder \(alias): \(errorMessage)")
+            }
+        }
+    }
+
     private func changePriority(_ alias: String, priority: Int) {
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -2228,11 +2315,19 @@ extension AppDelegate: NSMenuDelegate {
     func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
         for candidate in menu.items {
             (candidate.view as? MenuRowContainer)?.setMenuHighlighted(candidate === item)
+            (candidate.view as? MenuAccountRosterView)?.setMenuHighlighted(candidate === item)
         }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         Task { @MainActor in await refreshSnapshot() }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        activeRosterView?.cancelActiveDrag()
+        if pendingMenuRebuild {
+            rebuildMenu()
+        }
     }
 }
 

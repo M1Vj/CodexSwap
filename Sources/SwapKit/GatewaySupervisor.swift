@@ -281,8 +281,9 @@ public actor GatewaySupervisor {
         guard data.count <= CodexModelCatalogService.maximumOutputBytes,
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               root["models"] is [Any] else { throw GatewayError.invalidResponse }
+        let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(from: data) ?? data
         try Self.createPrivateDirectory(dataDirectory)
-        try Self.writePrivate(data, to: catalogFile)
+        try Self.writePrivate(sanitized, to: catalogFile)
     }
 
     private var configFile: URL { dataDirectory.appendingPathComponent("config.yaml") }

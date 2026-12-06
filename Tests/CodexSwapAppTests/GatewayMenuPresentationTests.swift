@@ -256,7 +256,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
     func testEmbeddedModeRosterCaptionAndCutoverLockedDisabledRow() {
         XCTAssertEqual(
             GatewayMenuPresentation.embeddedRosterCaption,
-            "Embedded engine — double-click an account to pin."
+            "Embedded engine — drag to rank · double-click to pin."
         )
         let lockedRow = MenuAccountRow(
             rank: 1,

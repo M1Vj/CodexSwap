@@ -160,6 +160,8 @@ public enum AccountUsageLimitPresentation {
 public struct AccountSettingsRow: Identifiable, Sendable, Equatable {
     public let alias: String
     public let email: String
+    public let accountID: String
+    public let planType: String?
     public let priority: Int
     /// 1-based position in the ranking (1 = top rank = first picked).
     public let rank: Int
@@ -182,6 +184,48 @@ public struct AccountSettingsRow: Identifiable, Sendable, Equatable {
     /// Windows at or above their configured cap. Empty when caps are disabled.
     public let usageLimitReachedWindows: Set<AccountUsageLimitWindow>
     public let resetCreditStatus: AccountResetCreditStatus
+
+    public init(
+        alias: String,
+        email: String,
+        accountID: String = "",
+        planType: String? = nil,
+        priority: Int,
+        rank: Int,
+        rankCount: Int,
+        ownership: AccountOwnership,
+        canRemoveStandalone: Bool,
+        isActive: Bool,
+        isSticky: Bool,
+        needsLogin: Bool,
+        routingEnabled: Bool,
+        isDraining: Bool,
+        usageSummary: String,
+        usageWindows: [UsageWindow],
+        usageLimitSettings: AccountUsageLimitSettings,
+        usageLimitReachedWindows: Set<AccountUsageLimitWindow>,
+        resetCreditStatus: AccountResetCreditStatus
+    ) {
+        self.alias = alias
+        self.email = email
+        self.accountID = accountID
+        self.planType = planType
+        self.priority = priority
+        self.rank = rank
+        self.rankCount = rankCount
+        self.ownership = ownership
+        self.canRemoveStandalone = canRemoveStandalone
+        self.isActive = isActive
+        self.isSticky = isSticky
+        self.needsLogin = needsLogin
+        self.routingEnabled = routingEnabled
+        self.isDraining = isDraining
+        self.usageSummary = usageSummary
+        self.usageWindows = usageWindows
+        self.usageLimitSettings = usageLimitSettings
+        self.usageLimitReachedWindows = usageLimitReachedWindows
+        self.resetCreditStatus = resetCreditStatus
+    }
 
     public var id: String { alias }
 
@@ -218,6 +262,8 @@ public struct SettingsPresentation: Sendable, Equatable {
             AccountSettingsRow(
                 alias: account.alias,
                 email: account.email,
+                accountID: account.accountID,
+                planType: account.planType,
                 priority: account.priority,
                 rank: rank,
                 rankCount: rankCount,
@@ -252,6 +298,61 @@ public struct SettingsPresentation: Sendable, Equatable {
         } else {
             proxyAddress = "Not running"
         }
+    }
+
+    public static func matchGatewayAccount(
+        for row: AccountSettingsRow,
+        in accounts: [GatewayAccount]
+    ) -> GatewayAccount? {
+        let codex = accounts.filter { $0.provider.lowercased() == "codex" }
+        let rowEmail = row.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rowAccountID = row.accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rowPlan = row.planType?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !rowEmail.isEmpty && !rowAccountID.isEmpty {
+            let matches = codex.filter { account in
+                guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let accountID = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                    return false
+                }
+                return email.lowercased() == rowEmail.lowercased() && accountID == rowAccountID
+            }
+            if matches.count == 1 { return matches[0] }
+        }
+
+        if !rowEmail.isEmpty, let plan = rowPlan, !plan.isEmpty {
+            let matches = codex.filter { account in
+                guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let accountPlan = account.planType?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                    return false
+                }
+                return email.lowercased() == rowEmail.lowercased()
+                    && accountPlan.lowercased() == plan.lowercased()
+            }
+            if matches.count == 1 { return matches[0] }
+        }
+
+        if !rowAccountID.isEmpty {
+            let matches = codex.filter { account in
+                guard let accountID = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                    return false
+                }
+                return accountID == rowAccountID
+            }
+            if matches.count == 1 { return matches[0] }
+        }
+
+        if !rowEmail.isEmpty {
+            let matches = codex.filter { account in
+                guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                    return false
+                }
+                return email.lowercased() == rowEmail.lowercased()
+            }
+            if matches.count == 1 { return matches[0] }
+        }
+
+        return nil
     }
 }
 

@@ -113,7 +113,8 @@ public actor GatewayCodexAccounts {
 
         var removedCount = 0
         var removedNames = Set<String>()
-        let livePriorityByName: [String: Int] = Dictionary(
+        var freshNonDuplicateCandidates: [(entry: Entry, credential: GatewayAccount)] = []
+        var livePriorityByName: [String: Int] = Dictionary(
             snapshot.accounts
                 .filter { $0.provider.lowercased() == "codex" }
                 .compactMap { account in
@@ -280,6 +281,41 @@ public actor GatewayCodexAccounts {
                 pruneCaches(for: stale.account.telemetryID)
                 removedNames.insert(stale.name)
                 removedCount += 1
+            }
+
+            livePriorityByName[fresh.name] = max(livePriorityByName[fresh.name] ?? 0, freshCurrentPriority)
+            if matchingStale.isEmpty && freshCurrentPriority == 0 {
+                freshNonDuplicateCandidates.append((entry: fresh, credential: freshCredential))
+            }
+        }
+
+        for candidate in freshNonDuplicateCandidates {
+            guard !Task.isCancelled else { break }
+            guard readCurrentCredential(name: candidate.entry.name, expectedID: candidate.entry.account.telemetryID) != nil else {
+                continue
+            }
+            var otherPositivePriorities: [Int] = []
+            for entry in liveEntries where entry.name != candidate.entry.name
+                && !removedNames.contains(entry.name)
+                && entry.account.routingEnabled {
+                let effective = max(entry.account.priority, livePriorityByName[entry.name] ?? 0)
+                if effective > 0 {
+                    otherPositivePriorities.append(effective)
+                }
+            }
+            for account in snapshot.accounts where account.provider.lowercased() == "codex"
+                && account.credentialName != candidate.entry.name
+                && !removedNames.contains(account.credentialName ?? "")
+                && account.disabled != true {
+                let effective = max(0, account.priority ?? 0)
+                if effective > 0 {
+                    otherPositivePriorities.append(effective)
+                }
+            }
+            guard let minPositive = otherPositivePriorities.min() else { continue }
+            let targetPriority = minPositive > 1 ? minPositive - 1 : 1
+            if (try? await management.setPriority(targetPriority, for: candidate.credential)) != nil {
+                livePriorityByName[candidate.entry.name] = targetPriority
             }
         }
 
@@ -1263,6 +1299,199 @@ public actor GatewayCodexAccounts {
                 if !currentEntries.isEmpty && Self.verifiedPinnedAlias(for: record, in: currentEntries) == nil {
                     deletePinRecord()
                 }
+            }
+        }
+    }
+
+    public func applyRanking(_ orderedAliases: [String]) async throws {
+        try await beginMutation()
+        defer { endMutation() }
+
+        let currentEntries = await entries()
+        try await applyRankingLocked(orderedAliases, currentEntries: currentEntries)
+    }
+
+    public func reorderAccount(_ alias: String, toIndex target: Int) async throws {
+        try await beginMutation()
+        defer { endMutation() }
+
+        let currentEntries = await entries()
+        guard let from = currentEntries.firstIndex(where: { $0.account.alias == alias }) else {
+            throw GatewayError.accountNotFound
+        }
+        guard currentEntries.count > 1 else { return }
+        let to = min(max(target, 0), currentEntries.count - 1)
+        guard from != to else { return }
+
+        var reorderedAliases = currentEntries.map(\.account.alias)
+        let moved = reorderedAliases.remove(at: from)
+        reorderedAliases.insert(moved, at: to)
+        try await applyRankingLocked(reorderedAliases, currentEntries: currentEntries)
+    }
+
+    private func applyRankingLocked(
+        _ orderedAliases: [String],
+        currentEntries: [Entry]
+    ) async throws {
+        guard !orderedAliases.isEmpty, !currentEntries.isEmpty else {
+            throw GatewayError.accountConflict
+        }
+        let uniqueRequested = Set(orderedAliases)
+        guard uniqueRequested.count == orderedAliases.count else {
+            throw GatewayError.accountConflict
+        }
+
+        let entryByAlias = Dictionary(uniqueKeysWithValues: currentEntries.map { ($0.account.alias, $0) })
+        var requestedEntries: [Entry] = []
+        requestedEntries.reserveCapacity(orderedAliases.count)
+        for alias in orderedAliases {
+            guard let entry = entryByAlias[alias] else {
+                throw GatewayError.accountConflict
+            }
+            requestedEntries.append(entry)
+        }
+
+        let allAliases = Set(currentEntries.map(\.account.alias))
+        let enabledAliases = Set(currentEntries.filter { $0.account.routingEnabled }.map(\.account.alias))
+        let resolvedInitialEntries: [Entry]
+        if uniqueRequested == allAliases {
+            resolvedInitialEntries = requestedEntries
+        } else if !enabledAliases.isEmpty && uniqueRequested == enabledAliases {
+            let disabledEntries = currentEntries.filter { !$0.account.routingEnabled }
+            resolvedInitialEntries = requestedEntries + disabledEntries
+        } else {
+            throw GatewayError.accountConflict
+        }
+
+        let (snapshot, management) = try await managementProvider()
+        try Task.checkCancellation()
+        guard snapshot.status == .reachable else { throw GatewayError.unavailable }
+
+        let liveEntries = await entries()
+        struct PlannedEntry {
+            let entry: Entry
+            let credential: GatewayAccount
+            let currentEffectivePriority: Int
+            var targetPriority: Int
+        }
+
+        var plan: [PlannedEntry] = []
+        plan.reserveCapacity(resolvedInitialEntries.count)
+        for initialEntry in resolvedInitialEntries {
+            guard let liveEntry = liveEntries.first(where: {
+                $0.name == initialEntry.name && $0.account.telemetryID == initialEntry.account.telemetryID
+            }),
+                  readCurrentCredential(name: liveEntry.name, expectedID: liveEntry.account.telemetryID) != nil,
+                  let credential = snapshot.accounts.first(where: {
+                      $0.provider.lowercased() == "codex"
+                          && $0.credentialName == liveEntry.name
+                          && $0.canManage
+                  }) else {
+                throw GatewayError.accountNotFound
+            }
+            let currentEffective = max(liveEntry.account.priority, max(0, credential.priority ?? 0))
+            plan.append(PlannedEntry(
+                entry: liveEntry,
+                credential: credential,
+                currentEffectivePriority: currentEffective,
+                targetPriority: 0
+            ))
+        }
+
+        let count = plan.count
+        for index in 0..<count {
+            plan[index].targetPriority = count - index
+        }
+
+        let existingRecord = readPinRecord()
+        let validPin = existingRecord.flatMap { record in
+            Self.verifiedPinnedAlias(for: record, in: liveEntries, snapshotAccounts: snapshot.accounts) != nil
+                ? record : nil
+        }
+
+        let updatedPinRecord: GatewayPinRecord?
+        if let pin = validPin, plan.first?.entry.name == pin.credentialName {
+            let targetPriority0 = max(pin.pinnedPriority, count + 1)
+            plan[0].targetPriority = targetPriority0
+            updatedPinRecord = GatewayPinRecord(
+                credentialName: pin.credentialName,
+                previousPriority: count,
+                pinnedPriority: targetPriority0
+            )
+        } else {
+            updatedPinRecord = nil
+        }
+
+        var mutated: [(credential: GatewayAccount, previousPriority: Int)] = []
+        do {
+            for item in plan where item.currentEffectivePriority != item.targetPriority {
+                try Task.checkCancellation()
+                try await management.setPriority(item.targetPriority, for: item.credential)
+                mutated.append((credential: item.credential, previousPriority: item.currentEffectivePriority))
+            }
+        } catch {
+            if !mutated.isEmpty {
+                let toRollback = Array(mutated.reversed())
+                await Task.detached {
+                    for entry in toRollback {
+                        _ = try? await management.setPriority(entry.previousPriority, for: entry.credential)
+                    }
+                }.value
+            }
+            throw error
+        }
+
+        if let updatedPinRecord {
+            if updatedPinRecord != validPin {
+                do {
+                    try writePinRecord(updatedPinRecord)
+                } catch {
+                    if !mutated.isEmpty {
+                        let toRollback = Array(mutated.reversed())
+                        await Task.detached {
+                            for entry in toRollback {
+                                _ = try? await management.setPriority(entry.previousPriority, for: entry.credential)
+                            }
+                        }.value
+                    }
+                    throw GatewayError.settingsUnavailable
+                }
+            }
+        } else if existingRecord != nil {
+            deletePinRecord()
+        }
+
+        if !mutated.isEmpty {
+            var seenKeys = Set<String>()
+            var credentialsToClear: [GatewayAccount] = []
+            func appendIfClearable(_ account: GatewayAccount) {
+                guard account.canManage || account.hasAuthIndex else { return }
+                let key = account.credentialName ?? account.authIndex ?? account.id
+                if seenKeys.insert(key).inserted {
+                    credentialsToClear.append(account)
+                }
+            }
+            for entry in mutated {
+                appendIfClearable(entry.credential)
+            }
+            let previousTopEntries = [
+                liveEntries.first(where: { $0.account.routingEnabled }),
+                liveEntries.first,
+            ].compactMap { $0 }
+            for topEntry in previousTopEntries {
+                if let topCredential = snapshot.accounts.first(where: {
+                    $0.provider.lowercased() == "codex" && $0.credentialName == topEntry.name
+                }) {
+                    appendIfClearable(topCredential)
+                }
+            }
+            if !credentialsToClear.isEmpty {
+                let toClear = credentialsToClear
+                await Task.detached {
+                    for credential in toClear {
+                        _ = try? await management.clearSessionAffinity(for: credential)
+                    }
+                }.value
             }
         }
     }

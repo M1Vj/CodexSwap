@@ -5,8 +5,7 @@ enum ModelsSettingsTab: String, CaseIterable, Identifiable {
     case catalog
     case aliases
     case connect
-    case subagents
-    case bridged
+    case openCodeProxy
 
     var id: Self { self }
 
@@ -15,8 +14,19 @@ enum ModelsSettingsTab: String, CaseIterable, Identifiable {
         case .catalog: "Catalog"
         case .aliases: "Aliases"
         case .connect: "Connect"
-        case .subagents: "Subagents"
-        case .bridged: "Bridged"
+        case .openCodeProxy: "OpenCode Proxy"
+        }
+    }
+
+    static func resolve(storedRawValue: String) -> Self {
+        if let exact = Self(rawValue: storedRawValue) {
+            return exact
+        }
+        switch storedRawValue {
+        case "bridged":
+            return .openCodeProxy
+        default:
+            return .catalog
         }
     }
 }
@@ -26,11 +36,10 @@ struct ModelsSettingsView: View {
     @ObservedObject var gateway: GatewayViewModel
     /// The settings window is AppKit-hosted (no SwiftUI scene), so the tab persists in user defaults.
     @AppStorage("codexswap.modelsTab") private var storedTab = ModelsSettingsTab.catalog.rawValue
-    @State private var bridgedUsageRefresh = BridgedUsageRefreshState()
 
     private var tab: Binding<ModelsSettingsTab> {
         Binding(
-            get: { ModelsSettingsTab(rawValue: storedTab) ?? .catalog },
+            get: { ModelsSettingsTab.resolve(storedRawValue: storedTab) },
             set: { storedTab = $0.rawValue }
         )
     }
@@ -44,7 +53,7 @@ struct ModelsSettingsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 520)
+            .frame(maxWidth: 460)
 
             switch tab.wrappedValue {
             case .catalog:
@@ -60,17 +69,13 @@ struct ModelsSettingsView: View {
                     codexProxyURL: model.snapshot.proxyURL,
                     openGateway: openGateway
                 )
-            case .subagents:
+            case .openCodeProxy:
                 Form {
-                    SubagentModelsSection(model: model)
-                }
-                .formStyle(.grouped)
-            case .bridged:
-                Form {
-                    BridgedModelsSection { persisted in
-                        _ = bridgedUsageRefresh.applyPersistenceResult(persisted)
+                    OpenCodeProxySettingsSection { _ in
+                        Task {
+                            await DispatcherCatalogCache.shared.invalidate()
+                        }
                     }
-                    BridgedUsageSection(pricingRevision: bridgedUsageRefresh.revision)
                 }
                 .formStyle(.grouped)
             }

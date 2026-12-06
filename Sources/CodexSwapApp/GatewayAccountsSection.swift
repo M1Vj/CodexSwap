@@ -146,7 +146,7 @@ struct GatewayAccountsSection: View {
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(group.accounts.enumerated()), id: \.element.id) { index, account in
                                 if index > 0 { Divider().padding(.vertical, 6) }
-                                GatewayAccountSettingsRow(account: account, gateway: gateway)
+                                GatewayAccountSettingsRow(account: account, peers: group.accounts, gateway: gateway)
                             }
                         }
                         .padding(.vertical, 2)
@@ -165,8 +165,13 @@ struct GatewayAccountsSection: View {
 
 struct GatewayAccountSettingsRow: View {
     let account: GatewayAccount
+    var peers: [GatewayAccount] = []
     @ObservedObject var gateway: GatewayViewModel
     @State private var removalConfirmationPresented = false
+
+    private var displayIdentity: String {
+        GatewayAccountListPresentation.disambiguatedIdentity(account, among: peers.isEmpty ? [account] : peers)
+    }
 
     private var disabledReason: String? {
         GatewayAccountListPresentation.mutationDisabledReason(
@@ -187,7 +192,7 @@ struct GatewayAccountSettingsRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(GatewayAccountListPresentation.identity(account))
+                    Text(displayIdentity)
                         .font(.body.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -232,7 +237,7 @@ struct GatewayAccountSettingsRow: View {
                     .labelsHidden()
                     .disabled(disabledReason != nil || busy)
                     .help(disabledReason ?? (account.disabled == true ? "Enable this account" : "Disable this account"))
-                    .accessibilityLabel("Use \(GatewayAccountListPresentation.identity(account))")
+                    .accessibilityLabel("Use \(displayIdentity)")
             }
             GatewayPriorityWeightChip(account: account, gateway: gateway)
             Menu {
@@ -256,10 +261,10 @@ struct GatewayAccountSettingsRow: View {
             .fixedSize()
             .disabled(disabledReason != nil || busy)
             .help(disabledReason ?? "More actions")
-            .accessibilityLabel("More actions for \(GatewayAccountListPresentation.identity(account))")
+            .accessibilityLabel("More actions for \(displayIdentity)")
         }
         .confirmationDialog(
-            "Remove \(GatewayMenuPresentation.providerName(account.provider)) · \(GatewayAccountListPresentation.identity(account))?",
+            "Remove \(GatewayMenuPresentation.providerName(account.provider)) · \(displayIdentity)?",
             isPresented: $removalConfirmationPresented,
             titleVisibility: .visible
         ) {

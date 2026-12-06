@@ -227,7 +227,7 @@ struct GatewayMenuPresentation {
         let accounts: [GatewayAccount]
     }
 
-    static let embeddedRosterCaption = "Embedded engine — double-click an account to pin."
+    static let embeddedRosterCaption = "Embedded engine — drag to rank · double-click to pin."
 
     static func rosterPolicy(
         engine: CodexRoutingEngine,
@@ -297,9 +297,15 @@ struct GatewayMenuPresentation {
         title = (needsAttention ? "⚠ " : "") + "Providers · \(Self.statusText(snapshot, phase: phase))"
         let accounts = snapshot.status == .reachable ? snapshot.accounts : []
         groups = Dictionary(grouping: accounts, by: \.provider).map { provider, accounts in
-            Group(provider: provider, accounts: accounts.sorted {
-                ($0.email ?? "", $0.id) < ($1.email ?? "", $1.id)
-            })
+            let sortedAccounts: [GatewayAccount]
+            if provider.lowercased() == "codex" {
+                sortedAccounts = GatewayAccountListPresentation.sortedAccounts(accounts, forProvider: provider)
+            } else {
+                sortedAccounts = accounts.sorted {
+                    ($0.email ?? "", $0.id) < ($1.email ?? "", $1.id)
+                }
+            }
+            return Group(provider: provider, accounts: sortedAccounts)
         }.sorted { $0.provider < $1.provider }
         collapsed = accounts.count > 6
     }
@@ -417,8 +423,13 @@ struct GatewayMenuPresentation {
         ].compactMap { $0 }.joined(separator: " · ")
     }
 
-    static func accountAccessibilityLabel(provider: String, account: GatewayAccount, now: Date = Date()) -> String {
-        let name = [provider, account.email].compactMap { $0 }.joined(separator: " · ")
+    static func accountAccessibilityLabel(
+        provider: String,
+        account: GatewayAccount,
+        displayIdentity: String? = nil,
+        now: Date = Date()
+    ) -> String {
+        let name = [provider, displayIdentity ?? account.email].compactMap { $0 }.joined(separator: " · ")
         let state = account.disabled.map { $0 ? "Disabled" : "Enabled" } ?? "State unavailable"
         let counts = requestCountsDescription(account)
         let quota = quotaSummary(account, now: now)
@@ -489,15 +500,18 @@ struct GatewayMenuPresentation {
             heading.isEnabled = false
             list.addItem(heading)
             for account in group.accounts {
-                let row = GatewayAccountRow(provider: provider, account: account)
+                let disambiguated = GatewayAccountListPresentation.disambiguatedIdentity(account, among: group.accounts)
+                let hasDisplayIdentity = (account.email?.isEmpty == false) || (account.workspacePlanLabel != nil)
+                let displayIdentity: String? = hasDisplayIdentity ? disambiguated : nil
+                let row = GatewayAccountRow(provider: provider, account: account, displayIdentity: displayIdentity)
                 let view = MenuFluidContainer(content: row, initialWidth: 360)
-                let item = NSMenuItem(title: account.email ?? provider, action: nil, keyEquivalent: "")
+                let item = NSMenuItem(title: displayIdentity ?? provider, action: nil, keyEquivalent: "")
                 item.view = view
                 guard let model, account.canManage else {
                     list.addItem(item)
                     continue
                 }
-                let manage = NSMenuItem(title: account.email ?? "\(provider) account", action: nil, keyEquivalent: "")
+                let manage = NSMenuItem(title: displayIdentity ?? "\(provider) account", action: nil, keyEquivalent: "")
                 manage.indentationLevel = 1
                 let actions = NSMenu()
                 actions.autoenablesItems = false
@@ -523,10 +537,11 @@ struct GatewayMenuPresentation {
 private struct GatewayAccountRow: View {
     let provider: String
     let account: GatewayAccount
+    let displayIdentity: String?
 
     var body: some View {
         let now = Date()
-        let name = [provider, account.email].compactMap { $0 }.joined(separator: " · ")
+        let name = [provider, displayIdentity].compactMap { $0 }.joined(separator: " · ")
         let state = account.disabled.map { $0 ? "Disabled" : "Enabled" } ?? "State unavailable"
         let quota = GatewayMenuPresentation.quotaSummary(account, now: now)
         let health = GatewayMenuPresentation.accountHealth(account, now: now)
@@ -581,6 +596,11 @@ private struct GatewayAccountRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .help(GatewayMenuPresentation.accountHelp(account, now: now))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(GatewayMenuPresentation.accountAccessibilityLabel(provider: provider, account: account, now: now))
+        .accessibilityLabel(GatewayMenuPresentation.accountAccessibilityLabel(
+            provider: provider,
+            account: account,
+            displayIdentity: displayIdentity,
+            now: now
+        ))
     }
 }

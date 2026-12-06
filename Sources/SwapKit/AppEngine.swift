@@ -577,7 +577,8 @@ public actor AppEngine {
             guard let data = try? handle.read(upToCount: maxBytes + 1),
                   !data.isEmpty,
                   data.count <= maxBytes,
-                  let slugs = try? CodexModelCatalogService.parseSlugs(data),
+                  let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(from: data) ?? Optional(data),
+                  let slugs = try? CodexModelCatalogService.parseSlugs(sanitized),
                   !slugs.isEmpty else {
                 return []
             }
@@ -978,17 +979,62 @@ public actor AppEngine {
     private static let localUsageCacheTTL: TimeInterval = 60
 
     /// Moves an account within the priority ranking; `toIndex` 0 is the top rank.
-    public func reorderRank(_ alias: String, toIndex: Int) async {
-        guard gatewayAccounts == nil else { return }
+    @discardableResult
+    public func reorderRank(
+        _ alias: String,
+        toIndex: Int,
+        expectedEngine: CodexRoutingEngine? = nil
+    ) async -> String? {
+        let currentGatewayAccounts = gatewayAccounts
+        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
+        if let expectedEngine, expectedEngine != currentEngine {
+            emit(.snapshotChanged)
+            return nil
+        }
+        if let currentGatewayAccounts {
+            do {
+                try await currentGatewayAccounts.reorderAccount(alias, toIndex: toIndex)
+                emit(.snapshotChanged)
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch {
+                emit(.snapshotChanged)
+                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+            }
+        }
         await store.reorderAccount(alias, toIndex: toIndex)
         emit(.snapshotChanged)
+        return nil
     }
 
-    /// Applies a full drag-and-drop ranking (top rank first) from the reorder sheet.
-    public func applyRanking(_ orderedAliases: [String]) async {
-        guard gatewayAccounts == nil else { return }
+    /// Applies a full drag-and-drop ranking (top rank first) from the menu bar or reorder sheet.
+    @discardableResult
+    public func applyRanking(
+        _ orderedAliases: [String],
+        expectedEngine: CodexRoutingEngine? = nil
+    ) async -> String? {
+        let currentGatewayAccounts = gatewayAccounts
+        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
+        if let expectedEngine, expectedEngine != currentEngine {
+            emit(.snapshotChanged)
+            return nil
+        }
+        if let currentGatewayAccounts {
+            do {
+                try await currentGatewayAccounts.applyRanking(orderedAliases)
+                emit(.snapshotChanged)
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch {
+                emit(.snapshotChanged)
+                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+            }
+        }
         await store.applyRanking(orderedAliases)
         emit(.snapshotChanged)
+        return nil
     }
 
     public func refreshResetCreditStatuses(aliases: Set<String>? = nil) async {

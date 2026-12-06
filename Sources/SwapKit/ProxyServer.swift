@@ -1766,18 +1766,40 @@ public actor ProxyServer {
                     do {
                         var deliveredMergedCatalog = false
                         if head.method == .GET, rawPath == "/backend-api/codex/models", response.status == .ok,
-                           response.headers.first(name: "Content-Encoding") == nil {
-                            let models = await self.config.dispatcherCatalog.routableDispatcherModels(httpClient: self.httpClient)
-                            if !models.isEmpty {
-                                let catalog = try await self.collect(response.body, cap: Self.codexModelsCatalogByteCap)
-                                let merged = DispatcherUpstream.mergingDispatcherSlugs(
-                                    upstreamCatalogBody: Data(buffer: catalog), dispatcherModels: models
-                                )
-                                await self.publishServedActivity(Self.gatewayActivityAlias, mode: mode)
-                                try await self.deliverBuffered(outbound, status: response.status, headers: response.headers,
-                                                               body: merged.map { ByteBuffer(data: $0) } ?? catalog)
-                                deliveredMergedCatalog = true
+                           GatewayProxyRelay.isUncompressed(response.headers) {
+                            let catalog = try await self.collect(response.body, cap: Self.codexModelsCatalogByteCap)
+                            let originalData = Data(buffer: catalog)
+                            let cleanCatalog = DispatcherUpstream.strippingClonedDispatcherEntries(from: originalData) ?? originalData
+                            let models = await self.config.dispatcherCatalog.routableDispatcherModels(
+                                settings: settings,
+                                httpClient: self.httpClient
+                            )
+                            let finalData: Data
+                            if !models.isEmpty,
+                               let merged = DispatcherUpstream.mergingDispatcherSlugs(
+                                   upstreamCatalogBody: cleanCatalog,
+                                   dispatcherModels: models
+                               ) {
+                                finalData = merged
+                            } else {
+                                finalData = cleanCatalog
                             }
+                            var headersToDeliver = response.headers
+                            let bodyToDeliver: ByteBuffer
+                            if finalData != originalData {
+                                headersToDeliver.remove(name: "Content-Encoding")
+                                bodyToDeliver = ByteBuffer(data: finalData)
+                            } else {
+                                bodyToDeliver = catalog
+                            }
+                            await self.publishServedActivity(Self.gatewayActivityAlias, mode: mode)
+                            try await self.deliverBuffered(
+                                outbound,
+                                status: response.status,
+                                headers: headersToDeliver,
+                                body: bodyToDeliver
+                            )
+                            deliveredMergedCatalog = true
                         }
                         if !deliveredMergedCatalog {
                             if shouldPublishServedActivity {
@@ -3131,15 +3153,28 @@ public actor ProxyServer {
         requestCategory: UsageTelemetryRequestCategory
     ) async throws -> ProxyAttemptResult {
         let upstreamCatalog = try await collect(resp.body, cap: Self.codexModelsCatalogByteCap)
-        let dispatcherModels = await config.dispatcherCatalog.routableDispatcherModels(httpClient: self.httpClient)
+        let originalData = Data(buffer: upstreamCatalog)
+        let cleanCatalog = DispatcherUpstream.strippingClonedDispatcherEntries(from: originalData) ?? originalData
+        let settings = await settingsProvider()
+        let dispatcherModels = await config.dispatcherCatalog.routableDispatcherModels(
+            settings: settings,
+            httpClient: self.httpClient
+        )
+        let finalData: Data
+        if !dispatcherModels.isEmpty,
+           let merged = DispatcherUpstream.mergingDispatcherSlugs(
+               upstreamCatalogBody: cleanCatalog,
+               dispatcherModels: dispatcherModels
+           ) {
+            finalData = merged
+        } else {
+            finalData = cleanCatalog
+        }
         let bodyToDeliver: ByteBuffer
         var headersToDeliver = resp.headers
-        if let merged = DispatcherUpstream.mergingDispatcherSlugs(
-            upstreamCatalogBody: Data(buffer: upstreamCatalog),
-            dispatcherModels: dispatcherModels
-        ) {
+        if finalData != originalData {
             headersToDeliver.remove(name: "Content-Encoding")
-            bodyToDeliver = ByteBuffer(data: merged)
+            bodyToDeliver = ByteBuffer(data: finalData)
         } else {
             bodyToDeliver = upstreamCatalog
         }

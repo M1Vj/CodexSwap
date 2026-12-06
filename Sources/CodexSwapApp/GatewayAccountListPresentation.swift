@@ -63,7 +63,8 @@ enum GatewayAccountListPresentation {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return true }
         let haystack = [account.email, account.id, account.provider,
-                        GatewayMenuPresentation.providerName(account.provider), account.statusMessage]
+                        GatewayMenuPresentation.providerName(account.provider),
+                        planBadge(account), account.planType, account.statusMessage]
         return haystack.compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(query) }
     }
 
@@ -79,9 +80,7 @@ enum GatewayAccountListPresentation {
         return Dictionary(grouping: visible, by: \.provider)
             .sorted { providerSortKey($0.key) < providerSortKey($1.key) }
             .map { provider, members in
-                let sorted = members.sorted {
-                    ($0.email?.lowercased() ?? "~", $0.id) < ($1.email?.lowercased() ?? "~", $1.id)
-                }
+                let sorted = sortedAccounts(members, forProvider: provider)
                 return GatewayAccountGroupPresentation(
                     provider: provider,
                     title: GatewayMenuPresentation.providerName(provider),
@@ -89,6 +88,30 @@ enum GatewayAccountListPresentation {
                     healthSummary: healthSummary(sorted, now: now)
                 )
             }
+    }
+
+    static func sortedAccounts(_ accounts: [GatewayAccount], forProvider provider: String) -> [GatewayAccount] {
+        if provider.lowercased() == "codex" {
+            return accounts.sorted { lhs, rhs in
+                let lhsPriority = lhs.priority ?? 0
+                let rhsPriority = rhs.priority ?? 0
+                if lhsPriority != rhsPriority {
+                    return lhsPriority > rhsPriority
+                }
+                return (
+                    lhs.email?.lowercased() ?? "~",
+                    lhs.planType?.lowercased() ?? "",
+                    lhs.id
+                ) < (
+                    rhs.email?.lowercased() ?? "~",
+                    rhs.planType?.lowercased() ?? "",
+                    rhs.id
+                )
+            }
+        }
+        return accounts.sorted {
+            ($0.email?.lowercased() ?? "~", $0.id) < ($1.email?.lowercased() ?? "~", $1.id)
+        }
     }
 
     static func rowStatus(_ account: GatewayAccount, now: Date = Date()) -> GatewayAccountRowStatus {
@@ -127,6 +150,31 @@ enum GatewayAccountListPresentation {
     static func identity(_ account: GatewayAccount) -> String {
         if let email = account.email, !email.isEmpty { return email }
         return account.id
+    }
+
+    static func planBadge(_ account: GatewayAccount) -> String? {
+        account.workspacePlanLabel
+    }
+
+    static func disambiguatedIdentity(_ account: GatewayAccount, among peers: [GatewayAccount]) -> String {
+        let base = identity(account)
+        guard let plan = account.workspacePlanLabel, !plan.isEmpty else { return base }
+        let normalizedEmail = account.email?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let hasSameEmailPeer: Bool
+        if let normalizedEmail, !normalizedEmail.isEmpty {
+            hasSameEmailPeer = peers.contains { peer in
+                peer.id != account.id
+                    && peer.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedEmail
+            }
+        } else {
+            hasSameEmailPeer = false
+        }
+        if hasSameEmailPeer || plan.lowercased() == "team" {
+            return "\(base) · \(plan)"
+        }
+        return base
     }
 
     static func rowAccessibilityLabel(account: GatewayAccount, now: Date = Date()) -> String {
