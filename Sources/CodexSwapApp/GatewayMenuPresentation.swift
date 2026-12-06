@@ -78,6 +78,394 @@ struct MenuPinToggleGate: Equatable {
     }
 }
 
+struct RankingRequest: Equatable, Sendable {
+    let orderedAliases: [String]
+    let expectedEngine: CodexRoutingEngine
+    let fromMenu: Bool
+}
+
+enum RankingEnqueueDecision: Equatable, Sendable {
+    case rejected(shouldRevertMenu: Bool, alertMessage: String?)
+    case startDrain(generation: UInt64)
+    case coalesced
+}
+
+struct RankingRequestCoalescer: Equatable, Sendable {
+    private(set) var generation: UInt64 = 0
+    private(set) var isRunning = false
+    private(set) var pending: RankingRequest?
+
+    mutating func enqueue(
+        _ request: RankingRequest,
+        cutoverActive: Bool,
+        gatewaySettingsLocked: Bool,
+        gatewayLockReason: String?,
+        gatewayReachable: Bool,
+        accountOperationInFlight: Bool
+    ) -> RankingEnqueueDecision {
+        if cutoverActive {
+            return .rejected(shouldRevertMenu: request.fromMenu, alertMessage: nil)
+        }
+        if request.expectedEngine == .gateway {
+            if gatewaySettingsLocked || !gatewayReachable || accountOperationInFlight {
+                let message = request.fromMenu
+                    ? nil
+                    : (gatewayLockReason ?? "The embedded gateway isn’t ready to update rankings right now.")
+                return .rejected(shouldRevertMenu: request.fromMenu, alertMessage: message)
+            }
+        }
+        pending = request
+        if isRunning {
+            return .coalesced
+        }
+        generation &+= 1
+        isRunning = true
+        return .startDrain(generation: generation)
+    }
+
+    mutating func nextRequest(generation expectedGeneration: UInt64) -> RankingRequest? {
+        guard generation == expectedGeneration else { return nil }
+        guard let next = pending else {
+            isRunning = false
+            return nil
+        }
+        pending = nil
+        return next
+    }
+
+    mutating func finishDrain(generation expectedGeneration: UInt64) {
+        guard generation == expectedGeneration else { return }
+        isRunning = false
+        pending = nil
+    }
+
+    mutating func reset() {
+        generation &+= 1
+        isRunning = false
+        pending = nil
+    }
+}
+
+/// Handle for a tracked non-`@MainActor` engine mutation task.
+struct TrackedEngineOperation: Sendable {
+    let id: UUID
+    let task: Task<String?, Never>
+}
+
+/// Outcome of draining in-flight engine mutation operations during quit.
+enum TerminationDrainOutcome: Equatable, Sendable {
+    case clean
+    case timedOut
+    case failed([String])
+}
+
+/// Tracks active non-`@MainActor` engine mutation operations (ranking and pin writes)
+/// plus unreconciled recovery errors so cutover and quit can drain them without
+/// main-thread deadlocks, fence conflicting mutations until authoritative reconciliation
+/// succeeds, prevent ghost re-insertion by completion observers, and reject pre-start
+/// spawns when cancelled.
+@MainActor
+final class EngineMutationLifecycleTracker {
+    private var inFlightOps: [UUID: TrackedEngineOperation] = [:]
+    private var pendingRecoveryErrorsByID: [UUID: String] = [:]
+    private var pendingRecoveryOrder: [UUID] = []
+    private var recoveryEpoch: UInt64 = 0
+    private(set) var preparingToTerminate = false
+
+    var hasInFlightOperation: Bool { !inFlightOps.isEmpty }
+    var inFlightCount: Int { inFlightOps.count }
+    var hasUnresolvedRecoveryErrors: Bool { !pendingRecoveryOrder.isEmpty }
+    var unresolvedRecoveryErrors: [String] {
+        var seen = Set<String>()
+        var messages: [String] = []
+        for id in pendingRecoveryOrder {
+            if let message = pendingRecoveryErrorsByID[id], seen.insert(message).inserted {
+                messages.append(message)
+            }
+        }
+        return messages
+    }
+
+    /// Spawns a detached non-`@MainActor` engine mutation only if caller is not cancelled,
+    /// cutover and termination are inactive, no prior tracked mutation is still settling,
+    /// and no unreconciled recovery error is pending.
+    func launch(
+        cutoverActive: Bool,
+        isCallerCancelled: Bool = Task.isCancelled,
+        operation: @escaping @Sendable () async -> String?
+    ) -> TrackedEngineOperation? {
+        guard !isCallerCancelled,
+              !cutoverActive,
+              !preparingToTerminate,
+              inFlightOps.isEmpty,
+              pendingRecoveryOrder.isEmpty else {
+            return nil
+        }
+        let id = UUID()
+        let task = Task.detached {
+            await operation()
+        }
+        let tracked = TrackedEngineOperation(id: id, task: task)
+        inFlightOps[id] = tracked
+        Task { @MainActor [weak self] in
+            let errorMessage = await task.value
+            guard let self else { return }
+            // Ownership check: only process completion if not already claimed by a drainer
+            // or foreground caller, preventing ghost re-insertion into pending recovery state.
+            guard self.inFlightOps.removeValue(forKey: id) != nil else { return }
+            if let errorMessage, !errorMessage.isEmpty {
+                self.recordRecoveryError(id: id, message: errorMessage)
+            }
+        }
+        return tracked
+    }
+
+    /// Claims ownership of a finished tracked operation on `@MainActor`, preventing the
+    /// background completion observer or a late cancelled wrapper from re-inserting an
+    /// already claimed or reconciled error.
+    func claimFinishedOperation(_ operation: TrackedEngineOperation, errorMessage: String?) {
+        guard inFlightOps.removeValue(forKey: operation.id) != nil else { return }
+        if let errorMessage, !errorMessage.isEmpty {
+            recordRecoveryError(id: operation.id, message: errorMessage)
+        }
+    }
+
+    /// Runs an authoritative verification closure against a captured recovery epoch and
+    /// clears pending recovery errors ONLY if the verification returns `true` with no
+    /// in-flight mutations or newer recovery errors recorded in the meantime.
+    @discardableResult
+    func reconcileAuthoritatively(
+        verify: @MainActor () async -> Bool
+    ) async -> Bool {
+        guard let epoch = beginAuthoritativeReconciliation() else { return false }
+        let verified = await verify()
+        return completeAuthoritativeReconciliation(epoch: epoch, succeeded: verified)
+    }
+
+    /// Production reconciliation sequence shared by `AppDelegate` and regression tests:
+    /// awaits live gateway reachability (in gateway mode), an uncancelled snapshot read,
+    /// and engine-side authoritative routing verification before clearing the recovery gate.
+    @discardableResult
+    func reconcileRecoveryState(
+        isGatewayMode: @MainActor () -> Bool,
+        isBlockedByLifecycle: @MainActor () -> Bool,
+        refreshGatewayAuthoritatively: @MainActor () async -> Bool,
+        refreshSnapshotAuthoritatively: @MainActor () async -> Bool,
+        verifyEngineRoutingState: @MainActor () async -> Bool
+    ) async -> Bool {
+        await reconcileAuthoritatively {
+            guard !isBlockedByLifecycle(), !Task.isCancelled else { return false }
+            if isGatewayMode() {
+                let gatewayReachable = await refreshGatewayAuthoritatively()
+                guard !isBlockedByLifecycle(), !Task.isCancelled else { return false }
+                let snapshotRefreshed = await refreshSnapshotAuthoritatively()
+                guard gatewayReachable, snapshotRefreshed else { return false }
+                return await verifyEngineRoutingState()
+            } else {
+                let snapshotRefreshed = await refreshSnapshotAuthoritatively()
+                guard snapshotRefreshed else { return false }
+                return await verifyEngineRoutingState()
+            }
+        }
+    }
+
+    /// Manual refresh reconciliation flow: always verifies read-only first, and ONLY offers
+    /// deliberate user confirmation to adopt verified live/disk parity when unresolved
+    /// rollback expectations remain after read-only verification.
+    @discardableResult
+    func reconcileManualRefresh(
+        runReadOnlyReconciliation: @MainActor () async -> Bool,
+        canExplicitlyAdopt: @MainActor () async -> Bool,
+        confirmExplicitAdoption: @MainActor () -> Bool,
+        runExplicitAdoption: @MainActor () async -> Bool
+    ) async -> Bool {
+        if await runReadOnlyReconciliation() {
+            return true
+        }
+        guard hasUnresolvedRecoveryErrors else { return true }
+        guard await canExplicitlyAdopt() else { return false }
+        guard confirmExplicitAdoption() else { return false }
+        return await runExplicitAdoption()
+    }
+
+    /// Captures a reconciliation epoch only when no engine mutations are still running.
+    func beginAuthoritativeReconciliation() -> UInt64? {
+        guard inFlightOps.isEmpty else { return nil }
+        return recoveryEpoch
+    }
+
+    /// Clears pending recovery errors ONLY after an authoritative readback succeeds
+    /// with no in-flight mutations and no newer recovery error recorded since `epoch`.
+    @discardableResult
+    func completeAuthoritativeReconciliation(epoch: UInt64, succeeded: Bool) -> Bool {
+        guard succeeded, inFlightOps.isEmpty, epoch == recoveryEpoch else { return false }
+        pendingRecoveryErrorsByID.removeAll()
+        pendingRecoveryOrder.removeAll()
+        recoveryEpoch &+= 1
+        return true
+    }
+
+    func beginTermination() -> [TrackedEngineOperation] {
+        preparingToTerminate = true
+        let ops = Array(inFlightOps.values)
+        for op in ops {
+            op.task.cancel()
+        }
+        return ops
+    }
+
+    func cancelTermination() {
+        preparingToTerminate = false
+    }
+
+    func cancelAndSnapshotForCutover() -> [TrackedEngineOperation] {
+        let ops = Array(inFlightOps.values)
+        for op in ops {
+            op.task.cancel()
+        }
+        return ops
+    }
+
+    /// Drains active ops (captured synchronously via `beginTermination()`) and checks
+    /// retained unreconciled recovery errors for quit. Delivers `replyToTerminate(false)`
+    /// synchronously BEFORE `cancelTermination()` or any async refresh work, and NEVER
+    /// clears pending recovery errors merely by displaying them — reconciliation must
+    /// explicitly succeed via `completeAuthoritativeReconciliation(epoch:succeeded:)`.
+    func settleQuit(
+        pendingOps: [TrackedEngineOperation],
+        timeoutNanoseconds: UInt64 = 5_000_000_000,
+        replyToTerminate: @MainActor (Bool) -> Void,
+        onCleanBeforeReply: @MainActor () async -> Void,
+        onTimedOutAfterRefusal: @MainActor () -> Void,
+        onFailedAfterRefusal: @MainActor ([String]) -> Void
+    ) async -> TerminationDrainOutcome {
+        let drainOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
+            pendingOps,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+        switch drainOutcome {
+        case .timedOut:
+            let existingErrors = unresolvedRecoveryErrors
+            if !existingErrors.isEmpty {
+                replyToTerminate(false)
+                cancelTermination()
+                onFailedAfterRefusal(existingErrors)
+                return .failed(existingErrors)
+            }
+            replyToTerminate(false)
+            cancelTermination()
+            onTimedOutAfterRefusal()
+            return .timedOut
+        case let .failed(drained):
+            for (op, message) in drained {
+                claimFinishedOperation(op, errorMessage: message)
+            }
+            for op in pendingOps {
+                _ = inFlightOps.removeValue(forKey: op.id)
+            }
+            let allErrors = unresolvedRecoveryErrors
+            replyToTerminate(false)
+            cancelTermination()
+            onFailedAfterRefusal(allErrors)
+            return .failed(allErrors)
+        case .clean:
+            for op in pendingOps {
+                _ = inFlightOps.removeValue(forKey: op.id)
+            }
+            let existingErrors = unresolvedRecoveryErrors
+            if !existingErrors.isEmpty {
+                replyToTerminate(false)
+                cancelTermination()
+                onFailedAfterRefusal(existingErrors)
+                return .failed(existingErrors)
+            }
+            await onCleanBeforeReply()
+            replyToTerminate(true)
+            return .clean
+        }
+    }
+
+    /// Drains pending engine operations (captured synchronously via `cancelAndSnapshotForCutover()`)
+    /// before cutover and reports any failure or retained unreconciled recovery error WITHOUT
+    /// clearing the recovery gate until authoritative reconciliation succeeds.
+    func drainAndCheckCutoverPrecondition(pendingOps: [TrackedEngineOperation]) async -> [String] {
+        for op in pendingOps {
+            let message = await op.task.value
+            claimFinishedOperation(op, errorMessage: message)
+        }
+        return unresolvedRecoveryErrors
+    }
+
+    private func recordRecoveryError(id: UUID, message: String) {
+        if pendingRecoveryErrorsByID[id] == nil {
+            pendingRecoveryOrder.append(id)
+        }
+        pendingRecoveryErrorsByID[id] = message
+        recoveryEpoch &+= 1
+    }
+}
+
+/// Awaits cancelled in-flight non-`@MainActor` mutation tasks (such as ranking rollback
+/// writes) before termination tears down the gateway or local proxy, bounded by a real
+/// deadline that returns immediately if a task remains unfinished and propagates any
+/// non-nil failure/incomplete-rollback error messages.
+enum TerminationDrainCoordinator {
+    enum RawDrainOutcome: Sendable {
+        case clean
+        case timedOut
+        case failed([(TrackedEngineOperation, String)])
+    }
+
+    static func awaitPendingOperations(
+        _ ops: [TrackedEngineOperation],
+        timeoutNanoseconds: UInt64 = 5_000_000_000
+    ) async -> RawDrainOutcome {
+        guard !ops.isEmpty else { return .clean }
+        final class Settler: @unchecked Sendable {
+            private let lock = NSLock()
+            private var settled = false
+            private var continuation: CheckedContinuation<RawDrainOutcome, Never>?
+
+            func install(_ continuation: CheckedContinuation<RawDrainOutcome, Never>) {
+                lock.lock()
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func settle(_ outcome: RawDrainOutcome) {
+                lock.lock()
+                guard !settled, let continuation = self.continuation else {
+                    lock.unlock()
+                    return
+                }
+                settled = true
+                self.continuation = nil
+                lock.unlock()
+                continuation.resume(returning: outcome)
+            }
+        }
+        let settler = Settler()
+        return await withCheckedContinuation { continuation in
+            settler.install(continuation)
+            let timerTask = Task.detached {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                guard !Task.isCancelled else { return }
+                settler.settle(.timedOut)
+            }
+            Task.detached {
+                var failures: [(TrackedEngineOperation, String)] = []
+                for op in ops {
+                    if let message = await op.task.value, !message.isEmpty {
+                        failures.append((op, message))
+                    }
+                }
+                timerTask.cancel()
+                settler.settle(failures.isEmpty ? .clean : .failed(failures))
+            }
+        }
+    }
+}
+
 struct SnapshotRefreshCoalescer: Equatable {
     private(set) var generation: UInt64 = 0
     private(set) var isRunning = false
@@ -227,7 +615,7 @@ struct GatewayMenuPresentation {
         let accounts: [GatewayAccount]
     }
 
-    static let embeddedRosterCaption = "Embedded engine — double-click an account to pin."
+    static let embeddedRosterCaption = "Embedded engine — drag to rank · double-click to pin."
 
     static func rosterPolicy(
         engine: CodexRoutingEngine,
@@ -297,9 +685,15 @@ struct GatewayMenuPresentation {
         title = (needsAttention ? "⚠ " : "") + "Providers · \(Self.statusText(snapshot, phase: phase))"
         let accounts = snapshot.status == .reachable ? snapshot.accounts : []
         groups = Dictionary(grouping: accounts, by: \.provider).map { provider, accounts in
-            Group(provider: provider, accounts: accounts.sorted {
-                ($0.email ?? "", $0.id) < ($1.email ?? "", $1.id)
-            })
+            let sortedAccounts: [GatewayAccount]
+            if provider.lowercased() == "codex" {
+                sortedAccounts = GatewayAccountListPresentation.sortedAccounts(accounts, forProvider: provider)
+            } else {
+                sortedAccounts = accounts.sorted {
+                    ($0.email ?? "", $0.id) < ($1.email ?? "", $1.id)
+                }
+            }
+            return Group(provider: provider, accounts: sortedAccounts)
         }.sorted { $0.provider < $1.provider }
         collapsed = accounts.count > 6
     }
@@ -417,8 +811,21 @@ struct GatewayMenuPresentation {
         ].compactMap { $0 }.joined(separator: " · ")
     }
 
-    static func accountAccessibilityLabel(provider: String, account: GatewayAccount, now: Date = Date()) -> String {
-        let name = [provider, account.email].compactMap { $0 }.joined(separator: " · ")
+    static func menuDisplayIdentity(for account: GatewayAccount, among peers: [GatewayAccount]) -> String? {
+        guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
+            return nil
+        }
+        let disambiguated = GatewayAccountListPresentation.disambiguatedIdentity(account, among: peers)
+        return disambiguated != account.id ? disambiguated : email
+    }
+
+    static func accountAccessibilityLabel(
+        provider: String,
+        account: GatewayAccount,
+        displayIdentity: String? = nil,
+        now: Date = Date()
+    ) -> String {
+        let name = [provider, displayIdentity ?? account.email].compactMap { $0 }.joined(separator: " · ")
         let state = account.disabled.map { $0 ? "Disabled" : "Enabled" } ?? "State unavailable"
         let counts = requestCountsDescription(account)
         let quota = quotaSummary(account, now: now)
@@ -489,15 +896,16 @@ struct GatewayMenuPresentation {
             heading.isEnabled = false
             list.addItem(heading)
             for account in group.accounts {
-                let row = GatewayAccountRow(provider: provider, account: account)
+                let displayIdentity = Self.menuDisplayIdentity(for: account, among: group.accounts)
+                let row = GatewayAccountRow(provider: provider, account: account, displayIdentity: displayIdentity)
                 let view = MenuFluidContainer(content: row, initialWidth: 360)
-                let item = NSMenuItem(title: account.email ?? provider, action: nil, keyEquivalent: "")
+                let item = NSMenuItem(title: displayIdentity ?? provider, action: nil, keyEquivalent: "")
                 item.view = view
                 guard let model, account.canManage else {
                     list.addItem(item)
                     continue
                 }
-                let manage = NSMenuItem(title: account.email ?? "\(provider) account", action: nil, keyEquivalent: "")
+                let manage = NSMenuItem(title: displayIdentity ?? "\(provider) account", action: nil, keyEquivalent: "")
                 manage.indentationLevel = 1
                 let actions = NSMenu()
                 actions.autoenablesItems = false
@@ -523,10 +931,11 @@ struct GatewayMenuPresentation {
 private struct GatewayAccountRow: View {
     let provider: String
     let account: GatewayAccount
+    let displayIdentity: String?
 
     var body: some View {
         let now = Date()
-        let name = [provider, account.email].compactMap { $0 }.joined(separator: " · ")
+        let name = [provider, displayIdentity].compactMap { $0 }.joined(separator: " · ")
         let state = account.disabled.map { $0 ? "Disabled" : "Enabled" } ?? "State unavailable"
         let quota = GatewayMenuPresentation.quotaSummary(account, now: now)
         let health = GatewayMenuPresentation.accountHealth(account, now: now)
@@ -581,6 +990,11 @@ private struct GatewayAccountRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .help(GatewayMenuPresentation.accountHelp(account, now: now))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(GatewayMenuPresentation.accountAccessibilityLabel(provider: provider, account: account, now: now))
+        .accessibilityLabel(GatewayMenuPresentation.accountAccessibilityLabel(
+            provider: provider,
+            account: account,
+            displayIdentity: displayIdentity,
+            now: now
+        ))
     }
 }

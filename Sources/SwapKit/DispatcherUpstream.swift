@@ -31,26 +31,43 @@ public struct DispatcherUpstream: Sendable {
         return "ses_" + String(raw.prefix(26))
     }()
 
-    /// Fetches the dispatcher's truthful model roster and maps it to bridged,
-    /// responses-passthrough entries. Returns an empty list on any failure so the
-    /// codex lane is never degraded.
-    public func models(httpClient: HTTPClient) async -> [BridgedModel] {
-        guard let base = BridgedModel.validatedBaseURL(baseURL) else { return [] }
+    enum RosterFetchOutcome: Sendable {
+        case reachable([BridgedModel])
+        case unreachable
+        case cancelled
+    }
+
+    func fetchRoster(httpClient: HTTPClient) async -> RosterFetchOutcome {
+        guard let base = BridgedModel.validatedBaseURL(baseURL) else { return .unreachable }
         // AsyncHTTPClient retries TCP connect refusal for up to the request timeout by default.
         // Fast-fail when a loopback dispatcher port is not listening so Codex traffic never stalls.
-        if !Self.loopbackListenerAcceptsConnections(base) { return [] }
+        if !Self.loopbackListenerAcceptsConnections(base) { return .unreachable }
         var request = HTTPClientRequest(url: base.appendingPathComponent("codex/models").absoluteString)
         request.method = .GET
         for (name, value) in Self.identityHeaders() {
             request.headers.add(name: name, value: value)
         }
         do {
+            try Task.checkCancellation()
             let response = try await httpClient.execute(request, timeout: .seconds(15))
-            guard response.status == .ok else { return [] }
+            guard response.status == .ok else { return .unreachable }
             let body = try await response.body.collect(upTo: 8 * 1024 * 1024)
-            return Self.parseModels(body: Data(buffer: body), baseURL: baseURL)
+            return .reachable(Self.parseModels(body: Data(buffer: body), baseURL: baseURL))
+        } catch is CancellationError {
+            return .cancelled
         } catch {
-            return []
+            if Task.isCancelled { return .cancelled }
+            return .unreachable
+        }
+    }
+
+    /// Fetches the dispatcher's truthful model roster and maps it to bridged,
+    /// responses-passthrough entries. Returns an empty list on any failure so the
+    /// codex lane is never degraded.
+    public func models(httpClient: HTTPClient) async -> [BridgedModel] {
+        switch await fetchRoster(httpClient: httpClient) {
+        case .reachable(let models): return models
+        case .unreachable, .cancelled: return []
         }
     }
 
@@ -183,6 +200,64 @@ public struct DispatcherUpstream: Sendable {
         return true
     }
 
+    public static let dispatcherCloneMarkerKey = "codexswap_dispatcher_clone"
+    public static let dispatcherCloneDescription = "Routed via local OpenCode Proxy"
+
+    private static let nonChatModelSubstrings: [String] = [
+        "embed",
+        "bge-",
+        "voyage-",
+        "-image-",
+        "-video-",
+        "-audio-",
+        "-transcribe",
+        "nano-banana",
+        "-live-",
+        "-omni-",
+    ]
+
+    private static let nonChatModelSuffixes: [String] = [
+        "-image",
+        "-video",
+        "-audio",
+        "-live",
+        "-omni",
+    ]
+
+    public static func isNonChatModelID(_ modelID: String) -> Bool {
+        let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        if nonChatModelSubstrings.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        return nonChatModelSuffixes.contains(where: { lower.hasSuffix($0) })
+    }
+
+    public static func isFreeChatModelID(_ modelID: String) -> Bool {
+        let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty, !isNonChatModelID(lower) else { return false }
+        return lower.hasSuffix("-free") || lower == "big-pickle"
+    }
+
+    public static func filterDispatcherModels(
+        _ models: [BridgedModel],
+        settings: Settings
+    ) -> [BridgedModel] {
+        guard settings.openCodeProxyModelsEnabled else { return [] }
+        let excluded = Set(
+            Settings.normalizeOpenCodeProxyExcludedModels(settings.openCodeProxyExcludedModels)
+                .map { $0.lowercased() }
+        )
+        return models.filter { model in
+            let normalizedID = model.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normalizedID.isEmpty, !excluded.contains(normalizedID) else { return false }
+            if settings.openCodeProxyFreeModelsOnly {
+                return isFreeChatModelID(model.modelID)
+            }
+            return true
+        }
+    }
+
     public static func mergingDispatcherSlugs(
         upstreamCatalogBody: Data,
         dispatcherModels: [BridgedModel]
@@ -192,19 +267,79 @@ public struct DispatcherUpstream: Sendable {
             var models = root["models"] as? [[String: Any]],
             !models.isEmpty
         else { return nil }
-        let existing = Set(models.compactMap { $0["slug"] as? String })
+        var existing = Set(models.compactMap { $0["slug"] as? String })
         let template = models.first(where: isListedCatalogEntry) ?? models[0]
-        var added: [String] = []
         for entry in dispatcherModels where entry.enabled {
-            if existing.contains(entry.modelID) { continue }
+            guard existing.insert(entry.modelID).inserted else { continue }
             var clone = template
             clone["slug"] = entry.modelID
+            clone["display_name"] = entry.displayName.isEmpty ? entry.modelID : entry.displayName
+            clone["description"] = Self.dispatcherCloneDescription
+            clone[Self.dispatcherCloneMarkerKey] = true
             clone["visibility"] = "list"
             clone["list"] = true
             models.append(clone)
-            added.append(entry.modelID)
         }
         root["models"] = models
+        return try? JSONSerialization.data(withJSONObject: root)
+    }
+
+    private static func normalizedAlphanumericLowercase(_ value: String) -> String {
+        String(value.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+    }
+
+    /// Removes dispatcher-cloned entries from a Codex `/models` catalog payload using
+    /// strictly explicit or trusted provenance (zero label/description/list heuristics):
+    /// 1. Explicit clone marker (`dispatcherCloneMarkerKey == true` or `dispatcherCloneDescription`), or
+    /// 2. Trusted non-canonical dispatcher slug provenance (`knownDispatcherSlugs`).
+    ///
+    /// Unproven entries — including genuine prefixed (`family-latest`) and non-prefixed
+    /// (`latest-family`) aliases sharing identical template metadata or differing `list` flags
+    /// with a canonical peer — are ALWAYS preserved intact. Returns `nil` for malformed or empty
+    /// payloads, returns `catalogData` untouched if zero entries were removed, and returns an empty
+    /// sanitized catalog (`models: []`, preserving any other top-level JSON fields) when every entry
+    /// was a clone.
+    public static func strippingClonedDispatcherEntries(
+        from catalogData: Data,
+        knownDispatcherSlugs: Set<String> = []
+    ) -> Data? {
+        guard
+            var root = try? JSONSerialization.jsonObject(with: catalogData) as? [String: Any],
+            let models = root["models"] as? [[String: Any]],
+            !models.isEmpty
+        else { return nil }
+
+        let normalizedKnownSlugs = Set(
+            knownDispatcherSlugs
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+
+        let filtered = models.filter { entry in
+            let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
+                || (entry["description"] as? String) == dispatcherCloneDescription
+            if isExplicitClone { return false }
+
+            let slug = (entry["slug"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let displayName = (entry["display_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let normSlug = normalizedAlphanumericLowercase(slug)
+            let normDisplayName = normalizedAlphanumericLowercase(displayName)
+            if !normSlug.isEmpty, normSlug == normDisplayName {
+                return true
+            }
+
+            let slugLower = slug.lowercased()
+            if !slugLower.isEmpty, normalizedKnownSlugs.contains(slugLower) {
+                return false
+            }
+
+            return true
+        }
+
+        guard filtered.count < models.count else {
+            return catalogData
+        }
+        root["models"] = filtered
         return try? JSONSerialization.data(withJSONObject: root)
     }
 }
@@ -315,8 +450,11 @@ public actor DispatcherCatalogCache {
     public static let shared = DispatcherCatalogCache()
 
     private var cached: [BridgedModel] = []
+    private var cachedReachable = false
     private var cachedAt: Date?
-    private var inFlight: Task<[BridgedModel], Never>?
+    private var everSeenDispatcherSlugs: Set<String> = []
+    private var inFlight: Task<DispatcherUpstream.RosterFetchOutcome, Never>?
+    private var inFlightWaiters: Set<UUID> = []
     private let ttlSeconds: TimeInterval
     private let upstream: DispatcherUpstream
     private let codexSlugs: CodexCatalogSlugCache
@@ -332,25 +470,154 @@ public actor DispatcherCatalogCache {
     }
 
     public func models(httpClient: HTTPClient) async -> [BridgedModel] {
+        guard !Task.isCancelled else { return [] }
         if let cachedAt, Date().timeIntervalSince(cachedAt) < ttlSeconds {
             return cached
         }
-        let task: Task<[BridgedModel], Never>
+        switch await fetchCoalesced(httpClient: httpClient) {
+        case .reachable(let fresh): return fresh
+        case .unreachable, .cancelled: return []
+        }
+    }
+
+    public func invalidate() {
+        cached = []
+        cachedReachable = false
+        cachedAt = nil
+        inFlight?.cancel()
+        inFlight = nil
+        inFlightWaiters.removeAll()
+    }
+
+    public func knownCodexSlugs() async -> Set<String> {
+        await codexSlugs.slugs()
+    }
+
+    /// Returns lowercase dispatcher model IDs observed in prior fetches (excluding any
+    /// genuine Codex slugs) without issuing network requests. Fails closed (`[]`) until
+    /// genuine Codex slugs are known so colliding genuine models can never be stripped.
+    public func cachedKnownDispatcherSlugs() async -> Set<String> {
+        guard !everSeenDispatcherSlugs.isEmpty else { return [] }
+        let genuine = await codexSlugs.peekSlugs()
+        guard !genuine.isEmpty else { return [] }
+        let genuineLower = Set(genuine.map { $0.lowercased() })
+        return everSeenDispatcherSlugs.subtracting(genuineLower)
+    }
+
+    /// Fetches trusted dispatcher slugs from the local OpenCode Proxy (fast-failing when the
+    /// loopback listener is closed) excluding genuine Codex slugs, for one-time legacy catalog
+    /// sanitization on gateway startup. Fails closed (`[]`) if genuine Codex slugs are unavailable.
+    public func probeKnownDispatcherSlugs(httpClient: HTTPClient = .shared) async -> Set<String> {
+        let genuine = await codexSlugs.slugs()
+        guard !genuine.isEmpty else { return [] }
+        let snapshot = await liveRosterSnapshot(httpClient: httpClient, forceInvalidate: false)
+        let candidateSlugs: Set<String>
+        if snapshot.reachable, !snapshot.models.isEmpty {
+            candidateSlugs = Set(
+                snapshot.models.map { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
+            )
+        } else {
+            candidateSlugs = everSeenDispatcherSlugs
+        }
+        guard !candidateSlugs.isEmpty else { return [] }
+        let genuineLower = Set(genuine.map { $0.lowercased() })
+        return candidateSlugs.subtracting(genuineLower)
+    }
+
+    public func liveRosterSnapshot(
+        httpClient: HTTPClient = .shared,
+        forceInvalidate: Bool = false
+    ) async -> (reachable: Bool, models: [BridgedModel]) {
+        guard !Task.isCancelled else { return (false, []) }
+        if forceInvalidate {
+            invalidate()
+        } else if let cachedAt,
+                  Date().timeIntervalSince(cachedAt) < ttlSeconds,
+                  cachedReachable,
+                  !cached.isEmpty {
+            return (true, cached)
+        }
+        // Bypass any cached empty or offline probe with a direct HTTP status-checked fetch.
+        switch await upstream.fetchRoster(httpClient: httpClient) {
+        case .reachable(let fresh):
+            if !Task.isCancelled {
+                cached = fresh
+                cachedReachable = true
+                cachedAt = Date()
+                for model in fresh {
+                    let slug = model.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !slug.isEmpty {
+                        everSeenDispatcherSlugs.insert(slug)
+                    }
+                }
+            }
+            return (true, fresh)
+        case .unreachable:
+            if !Task.isCancelled {
+                cached = []
+                cachedReachable = false
+                cachedAt = nil
+            }
+            return (false, [])
+        case .cancelled:
+            return (false, [])
+        }
+    }
+
+    private func fetchCoalesced(httpClient: HTTPClient) async -> DispatcherUpstream.RosterFetchOutcome {
+        guard !Task.isCancelled else { return .cancelled }
+        let waiterID = UUID()
+        let task: Task<DispatcherUpstream.RosterFetchOutcome, Never>
         if let existing = inFlight {
             task = existing
         } else {
             let upstream = self.upstream
-            let created = Task { await upstream.models(httpClient: httpClient) }
+            let created = Task { await upstream.fetchRoster(httpClient: httpClient) }
             inFlight = created
             task = created
         }
-        let fresh = await task.value
+        inFlightWaiters.insert(waiterID)
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterID, task: task) }
+        }
+        inFlightWaiters.remove(waiterID)
         if inFlight == task {
             inFlight = nil
-            cached = fresh
-            cachedAt = Date()
+            inFlightWaiters.removeAll()
+            switch outcome {
+            case .reachable(let fresh):
+                cached = fresh
+                cachedReachable = true
+                cachedAt = Date()
+                for model in fresh {
+                    let slug = model.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !slug.isEmpty {
+                        everSeenDispatcherSlugs.insert(slug)
+                    }
+                }
+            case .unreachable:
+                cached = []
+                cachedReachable = false
+                cachedAt = Date()
+            case .cancelled:
+                break
+            }
         }
-        return fresh
+        return outcome
+    }
+
+    private func cancelWaiter(
+        _ waiterID: UUID,
+        task: Task<DispatcherUpstream.RosterFetchOutcome, Never>
+    ) {
+        guard inFlight == task else { return }
+        inFlightWaiters.remove(waiterID)
+        if inFlightWaiters.isEmpty {
+            task.cancel()
+        }
     }
 
     /// Merged bridged catalog: user-declared bridged models plus the routable
@@ -359,7 +626,13 @@ public actor DispatcherCatalogCache {
         settings: Settings,
         httpClient: HTTPClient
     ) async -> [BridgedModel] {
-        let dispatcher = await models(httpClient: httpClient)
+        guard settings.openCodeProxyModelsEnabled else {
+            return settings.bridgedModels
+        }
+        let dispatcher = DispatcherUpstream.filterDispatcherModels(
+            await models(httpClient: httpClient),
+            settings: settings
+        )
         guard !dispatcher.isEmpty else { return settings.bridgedModels }
         return Self.routableBridgedModels(
             declared: settings.bridgedModels,
@@ -370,14 +643,25 @@ public actor DispatcherCatalogCache {
 
     /// Dispatcher entries safe to advertise in `/models`, kept identical to the
     /// routable set so Codex never lists a model the proxy would not route.
-    public func routableDispatcherModels(httpClient: HTTPClient) async -> [BridgedModel] {
-        let dispatcher = await models(httpClient: httpClient)
+    public func routableDispatcherModels(
+        settings: Settings,
+        httpClient: HTTPClient
+    ) async -> [BridgedModel] {
+        guard settings.openCodeProxyModelsEnabled else { return [] }
+        let dispatcher = DispatcherUpstream.filterDispatcherModels(
+            await models(httpClient: httpClient),
+            settings: settings
+        )
         guard !dispatcher.isEmpty else { return [] }
         return Self.routableBridgedModels(
             declared: [],
             dispatcher: dispatcher,
             codexSlugs: await codexSlugs.peekSlugs()
         )
+    }
+
+    public func routableDispatcherModels(httpClient: HTTPClient) async -> [BridgedModel] {
+        await routableDispatcherModels(settings: .default, httpClient: httpClient)
     }
 
     /// Codex slugs win collisions, and the dispatcher fails closed: without a known

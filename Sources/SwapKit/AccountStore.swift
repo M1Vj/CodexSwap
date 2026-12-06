@@ -2475,15 +2475,39 @@ public actor AccountStore {
         return "\(canonicalCapturedAt)|\(normalizedUsageLabel(sample.label))"
     }
 
-    /// Applies a complete ranking (top first) to the active roster. Archived accounts
-    /// are intentionally outside this visible rank sequence.
+    /// Applies a complete ranking (top first) to the active roster, or a complete ranking of
+    /// all routing-enabled active accounts (preserving paused active accounts below them in
+    /// their existing priority-sorted order). Archived accounts stay outside this rank sequence.
     public func applyRanking(_ orderedAliases: [String]) {
         refreshExternalStateIfNeeded()
-        let activeAliases = Set(data.accounts.filter { !$0.isArchived }.map(\.alias))
-        guard orderedAliases.count == activeAliases.count,
-              Set(orderedAliases) == activeAliases else { return }
-        let count = orderedAliases.count
-        for (position, alias) in orderedAliases.enumerated() {
+        guard !orderedAliases.isEmpty else { return }
+        let uniqueOrdered = Set(orderedAliases)
+        guard uniqueOrdered.count == orderedAliases.count else { return }
+
+        let activeAccounts = data.accounts.filter { !$0.isArchived }
+        let activeAliases = Set(activeAccounts.map(\.alias))
+        let enabledAliases = Set(activeAccounts.filter(\.routingEnabled).map(\.alias))
+
+        let resolvedOrder: [String]
+        if uniqueOrdered == activeAliases {
+            resolvedOrder = orderedAliases
+        } else if !enabledAliases.isEmpty && uniqueOrdered == enabledAliases {
+            let pausedAliases = activeAccounts
+                .filter { !$0.routingEnabled }
+                .sorted { lhs, rhs in
+                    if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                    let cmp = lhs.alias.localizedCaseInsensitiveCompare(rhs.alias)
+                    if cmp != .orderedSame { return cmp == .orderedAscending }
+                    return lhs.alias < rhs.alias
+                }
+                .map(\.alias)
+            resolvedOrder = orderedAliases + pausedAliases
+        } else {
+            return
+        }
+
+        let count = resolvedOrder.count
+        for (position, alias) in resolvedOrder.enumerated() {
             if let i = index(alias) {
                 data.accounts[i].priority = count - position
             }

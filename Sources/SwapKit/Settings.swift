@@ -156,6 +156,12 @@ public struct Settings: Codable, Sendable, Equatable {
     public var subagentModelPolicy: SubagentPolicyProfiles
     /// Local metadata-only usage telemetry is explicit opt-in.
     public var metadataTelemetryEnabled: Bool
+    /// Whether models discovered from the local OpenCode Proxy are exposed to Codex and routed.
+    public var openCodeProxyModelsEnabled: Bool
+    /// When true, only free chat models from the local OpenCode Proxy are exposed and routed.
+    public var openCodeProxyFreeModelsOnly: Bool
+    /// Case-insensitive model IDs excluded from local OpenCode Proxy exposure and routing.
+    public var openCodeProxyExcludedModels: [String]
 
     public static let defaultProxyPort = 58_432
 
@@ -196,7 +202,10 @@ public struct Settings: Codable, Sendable, Equatable {
                 enabled: false
             )
         ],
-        metadataTelemetryEnabled: false
+        metadataTelemetryEnabled: false,
+        openCodeProxyModelsEnabled: true,
+        openCodeProxyFreeModelsOnly: false,
+        openCodeProxyExcludedModels: []
     )
 
     public init(
@@ -230,7 +239,10 @@ public struct Settings: Codable, Sendable, Equatable {
         proxyPort: Int,
         bridgedModels: [BridgedModel]? = nil,
         subagentModelPolicy: SubagentPolicyProfiles = .default,
-        metadataTelemetryEnabled: Bool = false
+        metadataTelemetryEnabled: Bool = false,
+        openCodeProxyModelsEnabled: Bool = true,
+        openCodeProxyFreeModelsOnly: Bool = false,
+        openCodeProxyExcludedModels: [String] = []
     ) {
         self.rotationStrategy = rotationStrategy
         self.primaryThresholdPercent = primaryThresholdPercent
@@ -263,6 +275,9 @@ public struct Settings: Codable, Sendable, Equatable {
         self.bridgedModels = bridgedModels ?? Settings.default.bridgedModels
         self.subagentModelPolicy = subagentModelPolicy
         self.metadataTelemetryEnabled = metadataTelemetryEnabled
+        self.openCodeProxyModelsEnabled = openCodeProxyModelsEnabled
+        self.openCodeProxyFreeModelsOnly = openCodeProxyFreeModelsOnly
+        self.openCodeProxyExcludedModels = Self.normalizeOpenCodeProxyExcludedModels(openCodeProxyExcludedModels)
     }
 
     /// Tolerant decoder: missing keys fall back to defaults so new fields never invalidate an old file.
@@ -313,6 +328,25 @@ public struct Settings: Codable, Sendable, Equatable {
             subagentModelPolicy = d.subagentModelPolicy
         }
         metadataTelemetryEnabled = try c.decodeIfPresent(Bool.self, forKey: .metadataTelemetryEnabled) ?? d.metadataTelemetryEnabled
+        openCodeProxyModelsEnabled = try c.decodeIfPresent(Bool.self, forKey: .openCodeProxyModelsEnabled) ?? d.openCodeProxyModelsEnabled
+        openCodeProxyFreeModelsOnly = try c.decodeIfPresent(Bool.self, forKey: .openCodeProxyFreeModelsOnly) ?? d.openCodeProxyFreeModelsOnly
+        let decodedExcluded = try c.decodeIfPresent([String].self, forKey: .openCodeProxyExcludedModels) ?? d.openCodeProxyExcludedModels
+        openCodeProxyExcludedModels = Self.normalizeOpenCodeProxyExcludedModels(decodedExcluded)
+    }
+
+    public static func normalizeOpenCodeProxyExcludedModels(_ raw: [String]) -> [String] {
+        var seen: Set<String> = []
+        var normalized: [String] = []
+        normalized.reserveCapacity(raw.count)
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                normalized.append(trimmed)
+            }
+        }
+        return normalized
     }
 }
 

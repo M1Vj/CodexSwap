@@ -507,7 +507,8 @@ public actor AppEngine {
             },
             loadModels: { [weak self] in
                 guard let self else { return [] }
-                return await self.loadQuotaHubModels()
+                let cachedSlugs = await DispatcherCatalogCache.shared.cachedKnownDispatcherSlugs()
+                return await self.loadQuotaHubModels(knownDispatcherSlugs: cachedSlugs)
             },
             cachedCredits: { alias in
                 await quotaResetCoordinator.cachedCreditSnapshots()[alias]
@@ -540,7 +541,7 @@ public actor AppEngine {
         }
     }
 
-    func loadQuotaHubModels() async -> [String] {
+    func loadQuotaHubModels(knownDispatcherSlugs: Set<String> = []) async -> [String] {
         let supportFD = open(supportDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard supportFD >= 0 else { return [] }
         defer { _ = close(supportFD) }
@@ -569,7 +570,7 @@ public actor AppEngine {
             size: st.st_size
         )
         let rawSlugs: [String]
-        if let cached = quotaHubModelCatalogCache, cached.key == cacheKey {
+        if knownDispatcherSlugs.isEmpty, let cached = quotaHubModelCatalogCache, cached.key == cacheKey {
             rawSlugs = cached.slugs
         } else {
             let maxBytes = CodexModelCatalogService.maximumOutputBytes
@@ -577,12 +578,18 @@ public actor AppEngine {
             guard let data = try? handle.read(upToCount: maxBytes + 1),
                   !data.isEmpty,
                   data.count <= maxBytes,
-                  let slugs = try? CodexModelCatalogService.parseSlugs(data),
+                  let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(
+                      from: data,
+                      knownDispatcherSlugs: knownDispatcherSlugs
+                  ) ?? Optional(data),
+                  let slugs = try? CodexModelCatalogService.parseSlugs(sanitized),
                   !slugs.isEmpty else {
                 return []
             }
             rawSlugs = slugs.sorted()
-            quotaHubModelCatalogCache = (cacheKey, rawSlugs)
+            if knownDispatcherSlugs.isEmpty {
+                quotaHubModelCatalogCache = (cacheKey, rawSlugs)
+            }
         }
         let settings = await settingsStore.get()
         let bridgedIDs = Set(settings.bridgedModels.map { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines) })
@@ -978,17 +985,87 @@ public actor AppEngine {
     private static let localUsageCacheTTL: TimeInterval = 60
 
     /// Moves an account within the priority ranking; `toIndex` 0 is the top rank.
-    public func reorderRank(_ alias: String, toIndex: Int) async {
-        guard gatewayAccounts == nil else { return }
+    @discardableResult
+    public func reorderRank(
+        _ alias: String,
+        toIndex: Int,
+        expectedEngine: CodexRoutingEngine? = nil
+    ) async -> String? {
+        let currentGatewayAccounts = gatewayAccounts
+        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
+        if let expectedEngine, expectedEngine != currentEngine {
+            emit(.snapshotChanged)
+            return nil
+        }
+        if let currentGatewayAccounts {
+            do {
+                try await currentGatewayAccounts.reorderAccount(alias, toIndex: toIndex)
+                emit(.snapshotChanged)
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch {
+                emit(.snapshotChanged)
+                return (error as? GatewayCodexAccountsError)?.errorDescription
+                    ?? (error as? GatewayError)?.localizedDescription
+                    ?? "The gateway request failed."
+            }
+        }
         await store.reorderAccount(alias, toIndex: toIndex)
         emit(.snapshotChanged)
+        return nil
     }
 
-    /// Applies a full drag-and-drop ranking (top rank first) from the reorder sheet.
-    public func applyRanking(_ orderedAliases: [String]) async {
-        guard gatewayAccounts == nil else { return }
+    /// Applies a full drag-and-drop ranking (top rank first) from the menu bar or reorder sheet.
+    @discardableResult
+    public func applyRanking(
+        _ orderedAliases: [String],
+        expectedEngine: CodexRoutingEngine? = nil
+    ) async -> String? {
+        let currentGatewayAccounts = gatewayAccounts
+        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
+        if let expectedEngine, expectedEngine != currentEngine {
+            emit(.snapshotChanged)
+            return nil
+        }
+        if let currentGatewayAccounts {
+            do {
+                try await currentGatewayAccounts.applyRanking(orderedAliases)
+                emit(.snapshotChanged)
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch {
+                emit(.snapshotChanged)
+                return (error as? GatewayCodexAccountsError)?.errorDescription
+                    ?? (error as? GatewayError)?.localizedDescription
+                    ?? "The gateway request failed."
+            }
+        }
         await store.applyRanking(orderedAliases)
         emit(.snapshotChanged)
+        return nil
+    }
+
+    /// Performs a fresh authoritative check of routing/priority state before clearing a
+    /// pending recovery gate. In gateway mode, verifies live reachability, disk-vs-live
+    /// parity, and any pending rollback expectations.
+    public func verifyAuthoritativeRoutingState(explicitAdoption: Bool = false) async -> Bool {
+        if let currentGatewayAccounts = gatewayAccounts {
+            return await currentGatewayAccounts.verifyAuthoritativeRoutingState(
+                explicitAdoption: explicitAdoption
+            )
+        }
+        return !Task.isCancelled
+    }
+
+    /// Read-only check indicating whether live gateway reachability and disk-vs-live parity
+    /// hold so the UI may offer explicit user confirmation to adopt the current order.
+    public func canExplicitlyAdoptGatewayRoutingState() async -> Bool {
+        if let currentGatewayAccounts = gatewayAccounts {
+            return await currentGatewayAccounts.canExplicitlyAdoptRoutingState()
+        }
+        return false
     }
 
     public func refreshResetCreditStatuses(aliases: Set<String>? = nil) async {
@@ -1490,7 +1567,9 @@ public actor AppEngine {
                 return nil
             } catch {
                 emit(.snapshotChanged)
-                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+                return (error as? GatewayCodexAccountsError)?.errorDescription
+                    ?? (error as? GatewayError)?.localizedDescription
+                    ?? "The gateway request failed."
             }
         }
         needsLoginNotified.remove(alias)
@@ -1520,7 +1599,9 @@ public actor AppEngine {
                 return nil
             } catch {
                 emit(.snapshotChanged)
-                return (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+                return (error as? GatewayCodexAccountsError)?.errorDescription
+                    ?? (error as? GatewayError)?.localizedDescription
+                    ?? "The gateway request failed."
             }
         } else {
             await store.setRoutingEnabled(alias, enabled: enabled)

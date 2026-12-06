@@ -13,7 +13,7 @@ struct AccountsSettingsView: View {
                 Text("Codex Accounts")
                     .font(.headline)
                 Text(usesGateway
-                    ? "Codex quota and resets per account. Priority, weight, and every other provider are managed under Gateway Accounts below."
+                    ? "Codex quota, drag-and-drop ranking, and resets per account. Weight and non-Codex providers are managed under Gateway Accounts below."
                     : "CodexBar manages account credentials when available. CodexSwap imports its roster automatically.")
                     .foregroundStyle(.secondary)
 
@@ -26,18 +26,18 @@ struct AccountsSettingsView: View {
                     )
                     .padding(.top, 40)
                 } else {
-                    if !usesGateway {
-                        HStack {
-                            Button {
-                                rankingSheetPresented = true
-                            } label: {
-                                Label("Reorder Ranking…", systemImage: "arrow.up.arrow.down")
-                            }
-                            .accessibilityLabel("Open the ranking reorder sheet")
-                            Text("Top rank is picked first.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
+                    HStack {
+                        Button {
+                            rankingSheetPresented = true
+                        } label: {
+                            Label("Reorder Ranking…", systemImage: "arrow.up.arrow.down")
                         }
+                        .disabled(rankingDisabledReason != nil)
+                        .help(rankingDisabledReason ?? "Drag accounts to reorder routing priority")
+                        .accessibilityLabel("Open the ranking reorder sheet")
+                        Text("Top rank is picked first. You can also drag accounts directly in the menu bar.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                     }
 
                     ForEach(model.presentation.accounts) { account in
@@ -104,13 +104,27 @@ struct AccountsSettingsView: View {
         }
     }
 
-    /// The gateway credential backing a Codex card, matched unambiguously by email.
-    private func gatewayAccount(for row: AccountSettingsRow) -> GatewayAccount? {
-        guard !row.email.isEmpty, gateway.snapshot.status == .reachable else { return nil }
-        let matches = gateway.snapshot.accounts.filter {
-            $0.provider == "codex" && $0.email?.caseInsensitiveCompare(row.email) == .orderedSame
+    private var rankingDisabledReason: String? {
+        guard model.presentation.accounts.count > 1 else {
+            return "Add at least two accounts to reorder ranking."
         }
-        return matches.count == 1 ? matches[0] : nil
+        guard usesGateway else { return nil }
+        if !gateway.canEditRouting {
+            return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+        }
+        if gateway.snapshot.status != .reachable {
+            return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
+        }
+        if gateway.accountOperationInFlight {
+            return gateway.accountOperationSummary ?? "Another account change is still running."
+        }
+        return nil
+    }
+
+    /// The gateway credential backing a Codex card, matched unambiguously by email + workspace identity.
+    private func gatewayAccount(for row: AccountSettingsRow) -> GatewayAccount? {
+        guard gateway.snapshot.status == .reachable else { return nil }
+        return SettingsPresentation.matchGatewayAccount(for: row, in: gateway.snapshot.accounts)
     }
 }
 
@@ -144,9 +158,32 @@ private struct RankingSheet: View {
                             .font(.callout.monospacedDigit().weight(.semibold))
                             .frame(width: 34, alignment: .leading)
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(row.email.isEmpty ? row.alias : row.email)
-                                .font(.body.weight(.medium))
-                                .lineLimit(1)
+                            HStack(spacing: 6) {
+                                Text(row.alias)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                                if let plan = MenuAccountPresentation.deduplicatedPlanBadge(
+                                    planType: row.planType,
+                                    alias: row.alias
+                                ) {
+                                    Text(plan)
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.08), in: Capsule())
+                                }
+                                if model.snapshot.routingEngine == .gateway {
+                                    Text("P\(row.priority)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            if !row.email.isEmpty && row.email.caseInsensitiveCompare(row.alias) != .orderedSame {
+                                Text(row.email)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                             if !row.usageWindows.isEmpty {
                                 Text(row.usageWindows.map { "\($0.label) \($0.usedPercent)%" }.joined(separator: " · "))
                                     .font(.caption)
@@ -161,8 +198,37 @@ private struct RankingSheet: View {
                         if !row.routingEnabled {
                             TintedStatusLabel("Paused", systemImage: "pause.circle.fill", tint: .orange)
                         }
+                        HStack(spacing: 4) {
+                            Button {
+                                moveRow(at: index, delta: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == 0)
+                            .help("Move \(row.alias) up")
+                            .accessibilityLabel("Move \(row.alias) up")
+
+                            Button {
+                                moveRow(at: index, delta: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index >= order.count - 1)
+                            .help("Move \(row.alias) down")
+                            .accessibilityLabel("Move \(row.alias) down")
+                        }
                     }
                     .padding(.vertical, 2)
+                    .modifier(RankingRowMoveAccessibilityModifier(
+                        canMoveUp: index > 0,
+                        canMoveDown: index < order.count - 1,
+                        onMoveUp: { moveRow(at: index, delta: -1) },
+                        onMoveDown: { moveRow(at: index, delta: 1) }
+                    ))
                 }
                 .onMove { source, destination in
                     order.move(fromOffsets: source, toOffset: destination)
@@ -185,6 +251,38 @@ private struct RankingSheet: View {
         }
         .frame(minWidth: 480, idealWidth: 520, minHeight: 420, idealHeight: 500)
         .onAppear { order = model.presentation.accounts }
+    }
+
+    private func moveRow(at index: Int, delta: Int) {
+        let target = index + delta
+        guard order.indices.contains(index), order.indices.contains(target) else { return }
+        let moved = order.remove(at: index)
+        order.insert(moved, at: target)
+    }
+}
+
+private struct RankingRowMoveAccessibilityModifier: ViewModifier {
+    let canMoveUp: Bool
+    let canMoveDown: Bool
+    let onMoveUp: () -> Void
+    let onMoveDown: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        switch (canMoveUp, canMoveDown) {
+        case (true, true):
+            content
+                .accessibilityAction(named: "Move up", onMoveUp)
+                .accessibilityAction(named: "Move down", onMoveDown)
+        case (true, false):
+            content
+                .accessibilityAction(named: "Move up", onMoveUp)
+        case (false, true):
+            content
+                .accessibilityAction(named: "Move down", onMoveDown)
+        case (false, false):
+            content
+        }
     }
 }
 
@@ -272,8 +370,19 @@ private struct AccountCard: View {
                     : (account.canRemoveStandalone ? "Standalone" : "External / Unknown"),
                 tint: .secondary
             )
+            if let planLabel = GatewayAccount.formatPlanLabel(account.planType) {
+                StatusChip(text: planLabel, tint: planLabel.lowercased() == "team" ? .blue : .secondary)
+            }
             if let gatewayAccount {
-                GatewayPriorityWeightChip(account: gatewayAccount, gateway: gateway)
+                let gatewayDisplayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(
+                    gatewayAccount,
+                    among: gateway.snapshot.accounts
+                )
+                GatewayPriorityWeightChip(
+                    account: gatewayAccount,
+                    displayIdentity: gatewayDisplayIdentity,
+                    gateway: gateway
+                )
             }
             if account.isDraining {
                 StatusChip(text: "Draining by others", tint: .orange)
@@ -289,7 +398,7 @@ private struct AccountCard: View {
 
     private var subtitle: String {
         var parts = [account.alias]
-        if !usesGateway && account.rank > 0 { parts.append("Rank #\(account.rank) of \(account.rankCount)") }
+        if account.rank > 0 { parts.append("Rank #\(account.rank) of \(account.rankCount)") }
         return parts.joined(separator: " · ")
     }
 
@@ -538,7 +647,7 @@ private struct AccountCard: View {
 
     private var controls: some View {
         HStack(spacing: 12) {
-            if !usesGateway { rankControl }
+            rankControl
             Spacer()
             if !usesGateway { activationControl }
             routingControl
@@ -571,7 +680,8 @@ private struct AccountCard: View {
                 .accessibilityLabel("Rank \(account.rank) of \(account.rankCount)")
             Button("Reorder…", action: openRankingSheet)
                 .controlSize(.small)
-                .help("Open the drag-and-drop ranking editor")
+                .disabled(account.rankCount <= 1 || isRoutingMutationDisabled)
+                .help(isRoutingMutationDisabled ? (routingMutationDisabledReason ?? "Unavailable") : "Open the drag-and-drop ranking editor")
             }
     }
 

@@ -146,7 +146,7 @@ struct GatewayAccountsSection: View {
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(group.accounts.enumerated()), id: \.element.id) { index, account in
                                 if index > 0 { Divider().padding(.vertical, 6) }
-                                GatewayAccountSettingsRow(account: account, gateway: gateway)
+                                GatewayAccountSettingsRow(account: account, peers: group.accounts, gateway: gateway)
                             }
                         }
                         .padding(.vertical, 2)
@@ -165,8 +165,13 @@ struct GatewayAccountsSection: View {
 
 struct GatewayAccountSettingsRow: View {
     let account: GatewayAccount
+    var peers: [GatewayAccount] = []
     @ObservedObject var gateway: GatewayViewModel
     @State private var removalConfirmationPresented = false
+
+    private var displayIdentity: String {
+        GatewayAccountListPresentation.disambiguatedIdentity(account, among: peers.isEmpty ? [account] : peers)
+    }
 
     private var disabledReason: String? {
         GatewayAccountListPresentation.mutationDisabledReason(
@@ -187,7 +192,7 @@ struct GatewayAccountSettingsRow: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(GatewayAccountListPresentation.identity(account))
+                    Text(displayIdentity)
                         .font(.body.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -222,7 +227,7 @@ struct GatewayAccountSettingsRow: View {
                 .lineLimit(1)
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(GatewayAccountListPresentation.rowAccessibilityLabel(account: account, now: now))
+            .accessibilityLabel(GatewayAccountListPresentation.rowAccessibilityLabel(account: account, displayIdentity: displayIdentity, now: now))
             .help(GatewayMenuPresentation.accountHelp(account, now: now))
             Spacer(minLength: 8)
             if account.disabled != nil {
@@ -232,9 +237,9 @@ struct GatewayAccountSettingsRow: View {
                     .labelsHidden()
                     .disabled(disabledReason != nil || busy)
                     .help(disabledReason ?? (account.disabled == true ? "Enable this account" : "Disable this account"))
-                    .accessibilityLabel("Use \(GatewayAccountListPresentation.identity(account))")
+                    .accessibilityLabel("Use \(displayIdentity)")
             }
-            GatewayPriorityWeightChip(account: account, gateway: gateway)
+            GatewayPriorityWeightChip(account: account, displayIdentity: displayIdentity, gateway: gateway)
             Menu {
                 Button("Refresh Credentials") { run(.refresh) }
                 ForEach(GatewaySettingsAccountAction.allCases, id: \.self) { action in
@@ -256,10 +261,10 @@ struct GatewayAccountSettingsRow: View {
             .fixedSize()
             .disabled(disabledReason != nil || busy)
             .help(disabledReason ?? "More actions")
-            .accessibilityLabel("More actions for \(GatewayAccountListPresentation.identity(account))")
+            .accessibilityLabel("More actions for \(displayIdentity)")
         }
         .confirmationDialog(
-            "Remove \(GatewayMenuPresentation.providerName(account.provider)) · \(GatewayAccountListPresentation.identity(account))?",
+            "Remove \(GatewayMenuPresentation.providerName(account.provider)) · \(displayIdentity)?",
             isPresented: $removalConfirmationPresented,
             titleVisibility: .visible
         ) {
@@ -320,6 +325,7 @@ struct GatewayAccountActionFeedbackBanner: View {
 /// Compact priority/weight badge that opens an inline editor.
 struct GatewayPriorityWeightChip: View {
     let account: GatewayAccount
+    var displayIdentity: String? = nil
     @ObservedObject var gateway: GatewayViewModel
     @State private var editorPresented = false
 
@@ -327,6 +333,17 @@ struct GatewayPriorityWeightChip: View {
         GatewayAccountListPresentation.mutationDisabledReason(
             account, settingsLocked: !gateway.canEditRouting, lockReason: gateway.cutoverLockReason
         )
+    }
+
+    private var resolvedDisplayIdentity: String {
+        if let displayIdentity, !displayIdentity.isEmpty {
+            return displayIdentity
+        }
+        let base = GatewayAccountListPresentation.identity(account)
+        if let plan = account.workspacePlanLabel, !plan.isEmpty {
+            return "\(base) · \(plan)"
+        }
+        return base
     }
 
     var body: some View {
@@ -345,13 +362,19 @@ struct GatewayPriorityWeightChip: View {
         .help(disabledReason ?? "Edit priority and weight")
         .accessibilityLabel(GatewayAccountListPresentation.priorityWeightAccessibilityLabel(account))
         .popover(isPresented: $editorPresented, arrowEdge: .bottom) {
-            GatewayPriorityWeightEditor(account: account, gateway: gateway, isPresented: $editorPresented)
+            GatewayPriorityWeightEditor(
+                account: account,
+                displayIdentity: resolvedDisplayIdentity,
+                gateway: gateway,
+                isPresented: $editorPresented
+            )
         }
     }
 }
 
 private struct GatewayPriorityWeightEditor: View {
     let account: GatewayAccount
+    var displayIdentity: String? = nil
     @ObservedObject var gateway: GatewayViewModel
     @Binding var isPresented: Bool
     @State private var priorityText = ""
@@ -363,10 +386,20 @@ private struct GatewayPriorityWeightEditor: View {
     private var weight: GatewayAccountFieldValidation { GatewayAccountListPresentation.parseWeight(weightText) }
     private var weightActive: Bool { GatewayRoutingPresentation.weightIsActive(gateway.configuration.routing.strategy) }
     private var fieldsDisabled: Bool { saving || !gateway.canEditRouting }
+    private var headerTitle: String {
+        if let displayIdentity, !displayIdentity.isEmpty {
+            return displayIdentity
+        }
+        let base = GatewayAccountListPresentation.identity(account)
+        if let plan = account.workspacePlanLabel, !plan.isEmpty {
+            return "\(base) · \(plan)"
+        }
+        return base
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(GatewayAccountListPresentation.identity(account))
+            Text(headerTitle)
                 .font(.headline)
                 .lineLimit(1)
                 .truncationMode(.middle)

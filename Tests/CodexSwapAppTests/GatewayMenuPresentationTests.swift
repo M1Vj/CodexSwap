@@ -256,7 +256,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
     func testEmbeddedModeRosterCaptionAndCutoverLockedDisabledRow() {
         XCTAssertEqual(
             GatewayMenuPresentation.embeddedRosterCaption,
-            "Embedded engine — double-click an account to pin."
+            "Embedded engine — drag to rank · double-click to pin."
         )
         let lockedRow = MenuAccountRow(
             rank: 1,
@@ -766,5 +766,36 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertTrue(coalescer.beginPass(generation: freshGen))
         XCTAssertFalse(coalescer.finishPass(generation: freshGen))
         XCTAssertFalse(coalescer.isRunning)
+    }
+
+    func testEmailLessNonTeamAccountNeverDisplaysRawHexAccountIDInMenu() throws {
+        let rawHexID = "a1b2c3d4e5f60718293a4b5c"
+        let emailLessPlus = GatewayAccount(
+            id: rawHexID,
+            provider: "codex",
+            email: nil,
+            disabled: false,
+            success: nil,
+            failed: nil,
+            recentRequests: [],
+            quota: nil,
+            modelQuotas: [:],
+            credentialName: "codex-anon.json",
+            authIndex: "fixture-index",
+            planType: "plus"
+        )
+        let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: [emailLessPlus])
+        let model = GatewayViewModel(runtime: GatewayRuntime(.running, connection: snapshot))
+        let presentation = GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway)
+
+        XCTAssertNil(GatewayMenuPresentation.menuDisplayIdentity(for: emailLessPlus, among: [emailLessPlus]))
+
+        let menu = NSMenu()
+        presentation.append(to: menu, model: model)
+        let allTitles = menu.items.flatMap { item in
+            [item.title] + (item.submenu?.items.map(\.title) ?? [])
+        }
+        XCTAssertFalse(allTitles.contains(where: { $0.contains(rawHexID) }), "Raw hex ID leaked into menu titles: \(allTitles)")
+        XCTAssertTrue(allTitles.contains("Codex account"), "Expected fallback 'Codex account' in \(allTitles)")
     }
 }

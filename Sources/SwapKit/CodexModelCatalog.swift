@@ -155,13 +155,16 @@ public struct CodexModelCatalogService: Sendable {
     /// Every slug the Codex catalog reports, including entries `load()` drops as
     /// unassignable, so routing guards never miss a genuine codex model.
     public func loadSlugs() async throws -> Set<String> {
-        try Self.parseSlugs(try await runCatalogCommand())
+        let stdout = try await runCatalogCommand()
+        let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(from: stdout) ?? stdout
+        return try Self.parseSlugs(sanitized)
     }
 
     public func loadGatewayCatalog() async throws -> Data {
         let catalog = try await runCatalogCommand()
-        _ = try Self.parseSlugs(catalog)
-        return catalog
+        let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(from: catalog) ?? catalog
+        _ = try Self.parseSlugs(sanitized)
+        return sanitized
     }
 
     public static func parseSlugs(_ data: Data) throws -> Set<String> {

@@ -238,16 +238,27 @@ public actor GatewaySupervisor {
     func hasBundledExecutable() -> Bool { FileManager.default.isExecutableFile(atPath: binary.path) }
 
     public func refreshAccounts() async {
-        guard let (instance, client) = managedInstance, process?.isRunning == true else { return }
+        _ = await performAccountRefresh()
+    }
+
+    /// Runs an awaited live gateway probe against the active managed instance and returns
+    /// `true` only when the probe completes uncancelled with `.reachable` status.
+    public func refreshAccountsAuthoritatively() async -> Bool {
+        await performAccountRefresh()
+    }
+
+    private func performAccountRefresh() async -> Bool {
+        guard let (instance, client) = managedInstance, process?.isRunning == true else { return false }
         let probeGen = nextProbeGeneration()
         let snapshot = await probe(client)
         guard !Task.isCancelled, managedInstance?.0.secret == instance.secret,
-              process?.isRunning == true else { return }
+              process?.isRunning == true else { return false }
         let wasUnreachable = runtime.connection.status == .unreachable
         if publishProbeSnapshot(snapshot, generation: probeGen),
            snapshot.status == .unreachable, !wasUnreachable {
             manualUnreachableNeedsConfirmation = true
         }
+        return snapshot.status == .reachable
     }
 
     private func nextProbeGeneration() -> UInt64 {
@@ -276,13 +287,50 @@ public actor GatewaySupervisor {
         snapshot.status == .reachable ? nil : snapshot.status.message
     }
 
-    public func writeModelCatalog(_ data: Data) throws {
+    public func writeModelCatalog(_ data: Data, knownDispatcherSlugs: Set<String> = []) throws {
         try Task.checkCancellation()
         guard data.count <= CodexModelCatalogService.maximumOutputBytes,
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               root["models"] is [Any] else { throw GatewayError.invalidResponse }
+        let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(
+            from: data,
+            knownDispatcherSlugs: knownDispatcherSlugs
+        ) ?? data
         try Self.createPrivateDirectory(dataDirectory)
-        try Self.writePrivate(data, to: catalogFile)
+        try Self.writePrivate(sanitized, to: catalogFile)
+    }
+
+    @discardableResult
+    func sanitizeExistingModelCatalogIfNeeded(knownDispatcherSlugs: Set<String> = []) throws -> Bool {
+        let dirFD = open(dataDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { return false }
+        defer { _ = close(dirFD) }
+
+        let fileFD = openat(dirFD, "models.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fileFD >= 0 else { return false }
+        defer { _ = close(fileFD) }
+
+        var st = stat()
+        guard fstat(fileFD, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size <= off_t(CodexModelCatalogService.maximumOutputBytes) else {
+            return false
+        }
+
+        let handle = FileHandle(fileDescriptor: fileFD, closeOnDealloc: false)
+        guard let original = try? handle.read(upToCount: CodexModelCatalogService.maximumOutputBytes + 1),
+              !original.isEmpty,
+              original.count <= CodexModelCatalogService.maximumOutputBytes,
+              let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(
+                  from: original,
+                  knownDispatcherSlugs: knownDispatcherSlugs
+              ),
+              sanitized != original else {
+            return false
+        }
+        try Self.writePrivate(sanitized, to: catalogFile)
+        return true
     }
 
     private var configFile: URL { dataDirectory.appendingPathComponent("config.yaml") }
@@ -364,6 +412,9 @@ public actor GatewaySupervisor {
                 let client = try CLIProxyAPIClient(
                     configuration: settings.connection, managementKey: key, embeddedInstanceSecret: instance.secret
                 )
+                // Use cached dispatcher provenance only (zero network requests when OpenCode Proxy is disabled).
+                let knownSlugs = await DispatcherCatalogCache.shared.cachedKnownDispatcherSlugs()
+                _ = try? sanitizeExistingModelCatalogIfNeeded(knownDispatcherSlugs: knownSlugs)
                 let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
                 process = child
                 let exit = await monitor(child, settings: settings, client: client, instance: instance,

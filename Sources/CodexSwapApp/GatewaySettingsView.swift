@@ -10,6 +10,7 @@ struct GatewayViewModelActions: Sendable {
     var listModels: @Sendable () async throws -> [GatewayModelDescriptor]
     var refreshModelDefinitions: @Sendable () async throws -> Void
     var refreshAccounts: @Sendable () async -> Void
+    var refreshAccountsAuthoritatively: @Sendable () async -> Bool
     var verifyAccount: @Sendable (GatewayAccount) async throws -> GatewayCredentialVerificationResult
     var resetCooldown: @Sendable (GatewayAccount) async throws -> Void
     var clearSessionAffinity: @Sendable (GatewayAccount) async throws -> Int
@@ -28,6 +29,7 @@ struct GatewayViewModelActions: Sendable {
         listModels: @escaping @Sendable () async throws -> [GatewayModelDescriptor] = { throw GatewayError.unavailable },
         refreshModelDefinitions: @escaping @Sendable () async throws -> Void = { throw GatewayError.unavailable },
         refreshAccounts: @escaping @Sendable () async -> Void = {},
+        refreshAccountsAuthoritatively: @escaping @Sendable () async -> Bool = { false },
         verifyAccount: @escaping @Sendable (GatewayAccount) async throws -> GatewayCredentialVerificationResult = { _ in
             throw GatewayError.unavailable
         },
@@ -65,6 +67,7 @@ struct GatewayViewModelActions: Sendable {
         self.listModels = listModels
         self.refreshModelDefinitions = refreshModelDefinitions
         self.refreshAccounts = refreshAccounts
+        self.refreshAccountsAuthoritatively = refreshAccountsAuthoritatively
         self.verifyAccount = verifyAccount
         self.resetCooldown = resetCooldown
         self.clearSessionAffinity = clearSessionAffinity
@@ -89,6 +92,7 @@ struct GatewayViewModelActions: Sendable {
             listModels: { try await supervisor.listModels() },
             refreshModelDefinitions: { try await supervisor.refreshModelDefinitions() },
             refreshAccounts: { await supervisor.refreshAccounts() },
+            refreshAccountsAuthoritatively: { await supervisor.refreshAccountsAuthoritatively() },
             verifyAccount: { try await supervisor.accountManagement().verify($0) },
             resetCooldown: { try await supervisor.accountManagement().resetCooldown(for: $0) },
             clearSessionAffinity: { try await supervisor.accountManagement().clearSessionAffinity(for: $0) },

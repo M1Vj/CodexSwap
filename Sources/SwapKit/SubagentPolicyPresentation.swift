@@ -155,6 +155,165 @@ public actor BridgedSettingsPersistenceCoordinator {
     }
 }
 
+/// Snapshot of the user-editable OpenCode Proxy model exposure fields persisted in `Settings`.
+public struct OpenCodeProxyModelSettings: Sendable, Equatable {
+    public var modelsEnabled: Bool
+    public var freeModelsOnly: Bool
+    public var excludedModels: [String]
+
+    public init(
+        modelsEnabled: Bool = Settings.default.openCodeProxyModelsEnabled,
+        freeModelsOnly: Bool = Settings.default.openCodeProxyFreeModelsOnly,
+        excludedModels: [String] = Settings.default.openCodeProxyExcludedModels
+    ) {
+        self.modelsEnabled = modelsEnabled
+        self.freeModelsOnly = freeModelsOnly
+        self.excludedModels = Settings.normalizeOpenCodeProxyExcludedModels(excludedModels)
+    }
+
+    public init(from settings: Settings) {
+        self.init(
+            modelsEnabled: settings.openCodeProxyModelsEnabled,
+            freeModelsOnly: settings.openCodeProxyFreeModelsOnly,
+            excludedModels: settings.openCodeProxyExcludedModels
+        )
+    }
+}
+
+/// Serializes OpenCode Proxy model-exposure reads and writes behind one queue.
+/// Operation IDs belong to this process-wide coordinator rather than a view
+/// instance, so a recreated view or overlapping save cannot revert a newer edit.
+public actor OpenCodeProxySettingsPersistenceCoordinator {
+    private let store: SettingsStore
+    private let writeDelayNanoseconds: UInt64
+    private var nextOperationID: UInt = 0
+    private var latestWriteID: UInt = 0
+    private var isDraining = false
+    private var pending: [PendingOperation] = []
+
+    private enum PendingOperation {
+        case write(
+            value: OpenCodeProxyModelSettings,
+            operationID: UInt,
+            continuation: CheckedContinuation<Bool, any Error>
+        )
+        case read(CheckedContinuation<Settings, Never>)
+    }
+
+    public init(store: SettingsStore, writeDelayNanoseconds: UInt64 = 0) {
+        self.store = store
+        self.writeDelayNanoseconds = writeDelayNanoseconds
+    }
+
+    @discardableResult
+    public func persist(_ value: OpenCodeProxyModelSettings) async throws -> Bool {
+        nextOperationID += 1
+        return try await enqueueWrite(value, operationID: nextOperationID)
+    }
+
+    @discardableResult
+    public func persist(
+        modelsEnabled: Bool,
+        freeModelsOnly: Bool,
+        excludedModels: [String]
+    ) async throws -> Bool {
+        try await persist(OpenCodeProxyModelSettings(
+            modelsEnabled: modelsEnabled,
+            freeModelsOnly: freeModelsOnly,
+            excludedModels: excludedModels
+        ))
+    }
+
+    /// Test seam for assigning operation IDs before launching concurrent
+    /// writes; production callers should use `persist(_:)`.
+    public func allocateOperationID() -> UInt {
+        nextOperationID += 1
+        return nextOperationID
+    }
+
+    @discardableResult
+    public func persist(_ value: OpenCodeProxyModelSettings, operationID: UInt) async throws -> Bool {
+        nextOperationID = max(nextOperationID, operationID)
+        return try await enqueueWrite(value, operationID: operationID)
+    }
+
+    @discardableResult
+    public func persist(
+        modelsEnabled: Bool,
+        freeModelsOnly: Bool,
+        excludedModels: [String],
+        operationID: UInt
+    ) async throws -> Bool {
+        try await persist(
+            OpenCodeProxyModelSettings(
+                modelsEnabled: modelsEnabled,
+                freeModelsOnly: freeModelsOnly,
+                excludedModels: excludedModels
+            ),
+            operationID: operationID
+        )
+    }
+
+    public func current() async -> Settings {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Settings, Never>) in
+            pending.append(.read(continuation))
+            startDrainingIfNeeded()
+        }
+    }
+
+    private func enqueueWrite(_ value: OpenCodeProxyModelSettings, operationID: UInt) async throws -> Bool {
+        guard operationID >= latestWriteID else { return false }
+        latestWriteID = operationID
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, any Error>) in
+            pending.append(.write(value: value, operationID: operationID, continuation: continuation))
+            startDrainingIfNeeded()
+        }
+    }
+
+    private func startDrainingIfNeeded() {
+        guard !isDraining else { return }
+        isDraining = true
+        Task { [weak self] in
+            await self?.drain()
+        }
+    }
+
+    private func drain() async {
+        while !pending.isEmpty {
+            let operation = pending.removeFirst()
+            switch operation {
+            case let .read(continuation):
+                let settings = await store.get()
+                continuation.resume(returning: settings)
+            case let .write(value, operationID, continuation):
+                guard operationID == latestWriteID else {
+                    continuation.resume(returning: false)
+                    continue
+                }
+                if writeDelayNanoseconds > 0 {
+                    try? await Task.sleep(nanoseconds: writeDelayNanoseconds)
+                }
+                guard operationID == latestWriteID else {
+                    continuation.resume(returning: false)
+                    continue
+                }
+                do {
+                    let normalizedExcluded = Settings.normalizeOpenCodeProxyExcludedModels(value.excludedModels)
+                    _ = try await store.updatePersisting { settings in
+                        settings.openCodeProxyModelsEnabled = value.modelsEnabled
+                        settings.openCodeProxyFreeModelsOnly = value.freeModelsOnly
+                        settings.openCodeProxyExcludedModels = normalizedExcluded
+                    }
+                    continuation.resume(returning: operationID == latestWriteID)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        isDraining = false
+    }
+}
+
 /// A testable presentation model for the Advanced Settings policy editor.
 /// SwiftUI owns no policy semantics; it edits this value and delegates I/O to
 /// the app action path. Draft values are never discarded when a refresh or
@@ -1272,6 +1431,7 @@ public enum CodexSubagentPolicyRuntimeResolver {
 public enum SettingsStoreBridge {
     public static let shared = SettingsStore()
     public static let bridgedModelsPersistence = BridgedSettingsPersistenceCoordinator(store: shared)
+    public static let openCodeProxyPersistence = OpenCodeProxySettingsPersistenceCoordinator(store: shared)
 
     public static func current() async -> Settings {
         await shared.get()

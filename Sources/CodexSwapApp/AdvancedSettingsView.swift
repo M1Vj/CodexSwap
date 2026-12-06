@@ -15,7 +15,7 @@ struct AdvancedSettingsView: View {
             }
 
             SettingsSection(title: "Models") {
-                Text("Subagent model policy and free or bridged models now live in Models.")
+                Text("Model catalog, aliases, client connections, and OpenCode Proxy settings live in Models.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Button("Open Models") { model.requestedPane = .models }

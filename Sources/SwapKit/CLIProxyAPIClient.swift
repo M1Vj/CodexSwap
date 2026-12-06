@@ -86,6 +86,8 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectab
     public let id: String
     public let provider: String
     public let email: String?
+    public let accountID: String?
+    public let planType: String?
     public let disabled: Bool?
     public let success: Int?
     public let failed: Int?
@@ -100,8 +102,27 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectab
     let authIndex: String?
     public var canManage: Bool { credentialName != nil }
     public var hasAuthIndex: Bool { !(authIndex ?? "").isEmpty }
+    public var workspacePlanLabel: String? { Self.formatPlanLabel(planType) }
+
+    public static func formatPlanLabel(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        switch trimmed.lowercased() {
+        case "team": return "Team"
+        case "plus": return "Plus"
+        case "pro": return "Pro"
+        case "k12": return "K12"
+        case "free": return "Free"
+        case "edu": return "Edu"
+        case "enterprise": return "Enterprise"
+        default: return trimmed.capitalized
+        }
+    }
+
     public var customMirror: Mirror {
         Mirror(self, children: ["id": id, "provider": provider, "email": email as Any,
+                                "hasAccountID": accountID != nil, "planType": planType as Any,
                                 "disabled": disabled as Any, "priority": priority as Any,
                                 "weight": weight as Any, "status": status as Any,
                                 "statusMessage": statusMessage as Any, "canManage": canManage,
@@ -112,23 +133,27 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectab
         id: String, provider: String, email: String? = nil, disabled: Bool? = nil, success: Int? = nil,
         failed: Int? = nil, recentRequests: [GatewayRequestBucket] = [],
         quota: GatewayQuota? = nil, modelQuotas: [String: GatewayQuota] = [:],
-        priority: Int? = nil, weight: Int? = nil, status: String? = nil, statusMessage: String? = nil
+        priority: Int? = nil, weight: Int? = nil, status: String? = nil, statusMessage: String? = nil,
+        accountID: String? = nil, planType: String? = nil
     ) {
         self.init(id: id, provider: provider, email: email, disabled: disabled, success: success, failed: failed,
                   recentRequests: recentRequests, quota: quota, modelQuotas: modelQuotas,
                   priority: priority, weight: weight, status: status, statusMessage: statusMessage,
-                  credentialName: nil, authIndex: nil)
+                  credentialName: nil, authIndex: nil, accountID: accountID, planType: planType)
     }
 
     init(
         id: String, provider: String, email: String?, disabled: Bool?, success: Int?, failed: Int?,
         recentRequests: [GatewayRequestBucket], quota: GatewayQuota?, modelQuotas: [String: GatewayQuota],
         priority: Int? = nil, weight: Int? = nil, status: String? = nil, statusMessage: String? = nil,
-        credentialName: String?, authIndex: String?
+        credentialName: String?, authIndex: String?,
+        accountID: String? = nil, planType: String? = nil
     ) {
         self.id = id
         self.provider = provider
         self.email = email
+        self.accountID = accountID
+        self.planType = planType
         self.disabled = disabled
         self.success = success
         self.failed = failed
@@ -417,6 +442,24 @@ private struct Credentials: Decodable {
 }
 
 private struct Credential: Decodable {
+    private struct IDTokenClaims: Decodable {
+        let chatgptAccountID: String?
+        let planType: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case chatgptAccountID = "chatgpt_account_id"
+            case planType = "plan_type"
+            case chatgptPlanType = "chatgpt_plan_type"
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            chatgptAccountID = try? container.decode(String.self, forKey: .chatgptAccountID)
+            planType = (try? container.decode(String.self, forKey: .planType))
+                ?? (try? container.decode(String.self, forKey: .chatgptPlanType))
+        }
+    }
+
     let id: String?
     let name: String?
     let authIndex: String?
@@ -424,6 +467,9 @@ private struct Credential: Decodable {
     let runtimeOnly: Bool?
     let provider: String?
     let email: String?
+    let accountID: String?
+    let planType: String?
+    private let idToken: IDTokenClaims?
     let disabled: Bool?
     let success: Int?
     let failed: Int?
@@ -443,6 +489,9 @@ private struct Credential: Decodable {
         case runtimeOnly = "runtime_only"
         case recentRequests = "recent_requests"
         case modelQuotas = "model_quotas"
+        case accountID = "account_id"
+        case planType = "plan_type"
+        case idToken = "id_token"
     }
 
     init(from decoder: Decoder) throws {
@@ -454,6 +503,9 @@ private struct Credential: Decodable {
         runtimeOnly = try? fields.decode(Bool.self, forKey: .runtimeOnly)
         provider = (try? fields.decode(String.self, forKey: .provider)) ?? (try? fields.decode(String.self, forKey: .type))
         email = try? fields.decode(String.self, forKey: .email)
+        accountID = try? fields.decode(String.self, forKey: .accountID)
+        planType = try? fields.decode(String.self, forKey: .planType)
+        idToken = try? fields.decode(IDTokenClaims.self, forKey: .idToken)
         disabled = try? fields.decode(Bool.self, forKey: .disabled)
         success = try? fields.decode(Int.self, forKey: .success)
         failed = try? fields.decode(Int.self, forKey: .failed)
@@ -470,8 +522,16 @@ private struct Credential: Decodable {
         let provider = safe(provider?.lowercased(), limit: 48, excluding: key.lowercased(), pattern: #"^[a-z0-9_-]+$"#)
             ?? "unknown"
         let safeEmail = safe(email, limit: 254, excluding: key, pattern: #"^[^\s@]+@[^\s@]+$"#)
+        let nonEmpty: (String?) -> String? = { value in
+            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return value
+        }
+        let resolvedAccountID = nonEmpty(idToken?.chatgptAccountID) ?? nonEmpty(accountID)
+        let resolvedPlanType = nonEmpty(idToken?.planType) ?? nonEmpty(planType)
+        let safeAccountID = safe(resolvedAccountID, limit: 128, excluding: key, pattern: #"^[a-zA-Z0-9_.:-]+$"#)
+        let safePlanType = safe(resolvedPlanType, limit: 32, excluding: key, pattern: #"^[a-zA-Z0-9 _.-]+$"#)
         let reference = SHA256.hash(data: Data("\(provider):\(id ?? safeEmail ?? String(index))".utf8))
-        let accountID = reference.prefix(12).map { String(format: "%02x", $0) }.joined()
+        let opaqueID = reference.prefix(12).map { String(format: "%02x", $0) }.joined()
         let buckets = recentRequests.map {
             GatewayRequestBucket(
                 time: safe($0.time, limit: 48, excluding: key, pattern: #"^[0-9T:.-]+(?:Z|[+-][0-9:]+)?$"#),
@@ -486,7 +546,7 @@ private struct Credential: Decodable {
         let file = source == "file" && runtimeOnly != true
             ? name.flatMap { GatewayAccountManagement.safeCredentialName($0, excluding: key) } : nil
         return GatewayAccount(
-            id: accountID, provider: provider, email: safeEmail, disabled: disabled,
+            id: opaqueID, provider: provider, email: safeEmail, disabled: disabled,
             success: nonnegative(success), failed: nonnegative(failed), recentRequests: buckets,
             quota: quota?.projected, modelQuotas: models,
             priority: nonnegative(priority),
@@ -494,7 +554,9 @@ private struct Credential: Decodable {
             status: safe(status, limit: 48, excluding: key, pattern: #"^[a-zA-Z0-9_.-]+$"#),
             statusMessage: safeMessage(statusMessage, limit: 160, excluding: key),
             credentialName: file,
-            authIndex: safe(authIndex, limit: 128, excluding: key, pattern: #"^[a-zA-Z0-9_-]+$"#)
+            authIndex: safe(authIndex, limit: 128, excluding: key, pattern: #"^[a-zA-Z0-9_-]+$"#),
+            accountID: safeAccountID,
+            planType: safePlanType
         )
     }
 
