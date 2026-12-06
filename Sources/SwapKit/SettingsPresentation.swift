@@ -303,9 +303,10 @@ public struct SettingsPresentation: Sendable, Equatable {
     /// Resolves a verified Gateway Codex credential for an account row.
     ///
     /// Because callers use the matched credential to drive writable priority/weight controls,
-    /// every identity field present on `row` must be verified on the candidate rather than
-    /// falling back across omitted identifiers (which could cross-bind two Team workspaces
-    /// for the same email or two Team members sharing a workspace `account_id`).
+    /// both `email` and workspace `accountID` must be non-empty and verified on BOTH `row` and
+    /// the candidate (with no contradicting `planType`, and a unique match). Uniqueness among
+    /// loaded credentials is never treated as proof of workspace or member identity when either
+    /// `email` or `accountID` is missing — incomplete rows stay read-only (`nil`).
     public static func matchGatewayAccount(
         for row: AccountSettingsRow,
         in accounts: [GatewayAccount]
@@ -313,20 +314,16 @@ public struct SettingsPresentation: Sendable, Equatable {
         let rowEmail = row.email.trimmingCharacters(in: .whitespacesAndNewlines)
         let rowAccountID = row.accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         let rowPlan = row.planType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !rowEmail.isEmpty || !rowAccountID.isEmpty else { return nil }
+        guard !rowEmail.isEmpty && !rowAccountID.isEmpty else { return nil }
 
-        // Reject any Codex candidate that contradicts a known non-empty identity field
-        // on the row so partial snapshots can never cross-bind Plus↔Team or Alice↔Bob.
-        let codex = accounts.filter { account in
+        let matches = accounts.filter { account in
             guard account.provider.lowercased() == "codex" else { return false }
             let accountEmail = account.email?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !rowEmail.isEmpty && !accountEmail.isEmpty,
-               accountEmail.lowercased() != rowEmail.lowercased() {
+            guard !accountEmail.isEmpty, accountEmail.lowercased() == rowEmail.lowercased() else {
                 return false
             }
             let accountID = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !rowAccountID.isEmpty && !accountID.isEmpty,
-               accountID != rowAccountID {
+            guard !accountID.isEmpty, accountID == rowAccountID else {
                 return false
             }
             let accountPlan = account.planType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -335,51 +332,6 @@ public struct SettingsPresentation: Sendable, Equatable {
                 return false
             }
             return true
-        }
-
-        // Verified workspace binding: when the row knows its workspace `accountID`, require
-        // an exact `accountID` match (and exact `email` match whenever `row` knows its email).
-        if !rowAccountID.isEmpty {
-            let matches = codex.filter { account in
-                guard let accountID = account.accountID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      accountID == rowAccountID else {
-                    return false
-                }
-                if !rowEmail.isEmpty {
-                    guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          email.lowercased() == rowEmail.lowercased() else {
-                        return false
-                    }
-                } else if !rowPlan.isEmpty {
-                    guard let accountPlan = account.planType?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          accountPlan.lowercased() == rowPlan.lowercased() else {
-                        return false
-                    }
-                }
-                return true
-            }
-            return matches.count == 1 ? matches[0] : nil
-        }
-
-        // Legacy row without `accountID`: require matching `email`, and when `row` knows its
-        // plan, require a matching non-empty `planType` so Plus and Team never cross-bind.
-        if !rowPlan.isEmpty {
-            let matches = codex.filter { account in
-                guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      let accountPlan = account.planType?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-                    return false
-                }
-                return email.lowercased() == rowEmail.lowercased()
-                    && accountPlan.lowercased() == rowPlan.lowercased()
-            }
-            return matches.count == 1 ? matches[0] : nil
-        }
-
-        let matches = codex.filter { account in
-            guard let email = account.email?.trimmingCharacters(in: .whitespacesAndNewlines) else {
-                return false
-            }
-            return email.lowercased() == rowEmail.lowercased()
         }
         return matches.count == 1 ? matches[0] : nil
     }

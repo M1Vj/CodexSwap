@@ -316,7 +316,6 @@ public struct DispatcherUpstream: Sendable {
         )
 
         var canonicalFingerprints: Set<LegacyCloneFingerprint> = []
-        var nonMatchingFingerprintSlugs: [LegacyCloneFingerprint: Set<String>] = [:]
 
         for entry in models {
             let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
@@ -327,26 +326,13 @@ public struct DispatcherUpstream: Sendable {
             let description = (entry["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let normSlug = normalizedAlphanumericLowercase(slug)
             let normDisplayName = normalizedAlphanumericLowercase(displayName)
-            if !normSlug.isEmpty, normSlug == normDisplayName {
-                if !displayName.isEmpty, !description.isEmpty {
-                    canonicalFingerprints.insert(
-                        LegacyCloneFingerprint(displayName: displayName, description: description)
-                    )
-                }
-            } else if !slug.isEmpty, !displayName.isEmpty, !description.isEmpty {
-                let fp = LegacyCloneFingerprint(displayName: displayName, description: description)
-                nonMatchingFingerprintSlugs[fp, default: []].insert(slug.lowercased())
+            guard !normSlug.isEmpty, normSlug == normDisplayName else { continue }
+            if !displayName.isEmpty, !description.isEmpty {
+                canonicalFingerprints.insert(
+                    LegacyCloneFingerprint(displayName: displayName, description: description)
+                )
             }
         }
-
-        // Legacy template clones written without the explicit marker share an identical
-        // `(display_name, description)` across multiple non-matching slugs even if the
-        // genuine canonical peer is absent from the payload.
-        let duplicatedNonMatchingFingerprints = Set(
-            nonMatchingFingerprintSlugs.compactMap { fingerprint, slugs in
-                slugs.count >= 2 ? fingerprint : nil
-            }
-        )
 
         let filtered = models.filter { entry in
             let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
@@ -368,7 +354,7 @@ public struct DispatcherUpstream: Sendable {
 
             if !displayName.isEmpty, !description.isEmpty {
                 let fp = LegacyCloneFingerprint(displayName: displayName, description: description)
-                if canonicalFingerprints.contains(fp) || duplicatedNonMatchingFingerprints.contains(fp) {
+                if canonicalFingerprints.contains(fp) {
                     return false
                 }
             }

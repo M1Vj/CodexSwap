@@ -235,7 +235,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         )
     }
 
-    func testTerminationDrainCoordinatorAwaitsDelayedRankingRollbackBeforeShutdown() async {
+    func testTerminationDrainCoordinatorAwaitsDelayedRankingRollbackAndEnforcesTrueDeadline() async {
         final class Timeline: @unchecked Sendable {
             private let lock = NSLock()
             private var entries: [String] = []
@@ -246,37 +246,195 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
                 lock.lock(); defer { lock.unlock() }; return entries
             }
         }
-        let timeline = Timeline()
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var released = false
+            private var finished = false
+            private var continuation: CheckedContinuation<Void, Never>?
 
-        // Simulate a cancelled ranking task running an uncancelled detached rollback write.
-        let rankingTask = Task<Void, Never> {
-            await Task.detached {
-                try? await Task.sleep(nanoseconds: 60_000_000)
-                timeline.append("rollback-complete")
-            }.value
+            func waitUntilReleased() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if released {
+                        lock.unlock()
+                        cont.resume()
+                    } else {
+                        continuation = cont
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func release() {
+                lock.lock()
+                released = true
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume()
+            }
+
+            func markFinished() {
+                lock.lock(); finished = true; lock.unlock()
+            }
+
+            var isFinished: Bool {
+                lock.lock(); defer { lock.unlock() }; return finished
+            }
         }
-        rankingTask.cancel()
+
+        // 1. Delayed non-@MainActor rollback completes BEFORE shutdown runs.
+        let timeline = Timeline()
+        let rankingEngineOp = Task.detached {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            timeline.append("rollback-complete")
+        }
+        rankingEngineOp.cancel()
+        let drain = Task.detached { await rankingEngineOp.value }
 
         let finishedInTime = await TerminationDrainCoordinator.awaitPendingTasks(
-            [rankingTask],
+            [drain],
             timeoutNanoseconds: 2_000_000_000
         )
         timeline.append("gateway-stop")
-
         XCTAssertTrue(finishedInTime)
         XCTAssertEqual(timeline.snapshot(), ["rollback-complete", "gateway-stop"])
 
-        // Bounded timeout returns false without hanging if a task never exits.
-        let hungTask = Task<Void, Never> {
-            await Task.detached {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-            }.value
+        // 2. Real bounded deadline returns IMMEDIATELY while an intentionally held mutation
+        //    is still unfinished, then lets the gate release cleanly afterwards.
+        let gate = Gate()
+        let heldTask = Task.detached {
+            await gate.waitUntilReleased()
+            gate.markFinished()
         }
+        let startedAt = Date()
         let timedOut = await TerminationDrainCoordinator.awaitPendingTasks(
-            [hungTask],
-            timeoutNanoseconds: 40_000_000
+            [heldTask],
+            timeoutNanoseconds: 50_000_000
         )
-        XCTAssertFalse(timedOut)
+        let elapsed = Date().timeIntervalSince(startedAt)
+
+        XCTAssertFalse(timedOut, "Deadline must report false when held task has not finished")
+        XCTAssertLessThan(elapsed, 0.5, "Deadline must return promptly without waiting for held task (took \(elapsed)s)")
+        XCTAssertFalse(gate.isFinished, "Held mutation must still be unfinished at deadline return")
+        gate.release()
+        await heldTask.value
+        XCTAssertTrue(gate.isFinished)
+    }
+
+    func testTerminationDrainCoordinatorCompletesDetachedRollbackWhileMainThreadBlocks() {
+        final class Timeline: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [String] = []
+            func append(_ value: String) {
+                lock.lock(); entries.append(value); lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock(); defer { lock.unlock() }; return entries
+            }
+        }
+        // Mirrors applicationWillTerminate: main thread blocks on DispatchSemaphore while
+        // a detached task awaits a non-@MainActor engine rollback before stopping the gateway.
+        let sem = DispatchSemaphore(value: 0)
+        let detachedTimeline = Timeline()
+        let detachedOp = Task.detached {
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            detachedTimeline.append("detached-rollback-done")
+        }
+        let startedBlocked = Date()
+        Task.detached {
+            let ok = await TerminationDrainCoordinator.awaitPendingTasks(
+                [detachedOp],
+                timeoutNanoseconds: 1_500_000_000
+            )
+            if ok {
+                detachedTimeline.append("gateway-stopped")
+            }
+            sem.signal()
+        }
+        let waitResult = sem.wait(timeout: .now() + 1.0)
+        let blockedElapsed = Date().timeIntervalSince(startedBlocked)
+        XCTAssertEqual(waitResult, .success)
+        XCTAssertLessThan(blockedElapsed, 0.8)
+        XCTAssertEqual(detachedTimeline.snapshot(), ["detached-rollback-done", "gateway-stopped"])
+    }
+
+    func testWriteControlBoundaryKeepsIncompleteSingleCandidateTeamRowsReadOnly() {
+        let gwTeam = GatewayAccount(
+            id: "gw-team-a",
+            provider: "codex",
+            email: "member@example.com",
+            priority: 4,
+            accountID: "acct-team-a",
+            planType: "team"
+        )
+        let completeRow = AccountSettingsRow(
+            alias: "member-team",
+            email: "member@example.com",
+            accountID: "acct-team-a",
+            planType: "team",
+            priority: 4,
+            rank: 1,
+            rankCount: 1,
+            ownership: .standalone,
+            canRemoveStandalone: false,
+            isActive: false,
+            isSticky: false,
+            needsLogin: false,
+            routingEnabled: true,
+            isDraining: false,
+            usageSummary: "",
+            usageWindows: [],
+            usageLimitSettings: .disabled,
+            usageLimitReachedWindows: [],
+            resetCreditStatus: .unavailable
+        )
+        let missingIDRow = AccountSettingsRow(
+            alias: "member-team-missing-id",
+            email: "member@example.com",
+            accountID: "",
+            planType: "team",
+            priority: 4,
+            rank: 1,
+            rankCount: 1,
+            ownership: .standalone,
+            canRemoveStandalone: false,
+            isActive: false,
+            isSticky: false,
+            needsLogin: false,
+            routingEnabled: true,
+            isDraining: false,
+            usageSummary: "",
+            usageWindows: [],
+            usageLimitSettings: .disabled,
+            usageLimitReachedWindows: [],
+            resetCreditStatus: .unavailable
+        )
+        let missingEmailRow = AccountSettingsRow(
+            alias: "member-team-missing-email",
+            email: "",
+            accountID: "acct-team-a",
+            planType: "team",
+            priority: 4,
+            rank: 1,
+            rankCount: 1,
+            ownership: .standalone,
+            canRemoveStandalone: false,
+            isActive: false,
+            isSticky: false,
+            needsLogin: false,
+            routingEnabled: true,
+            isDraining: false,
+            usageSummary: "",
+            usageWindows: [],
+            usageLimitSettings: .disabled,
+            usageLimitReachedWindows: [],
+            resetCreditStatus: .unavailable
+        )
+
+        XCTAssertEqual(SettingsPresentation.matchGatewayAccount(for: completeRow, in: [gwTeam])?.id, "gw-team-a")
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: missingIDRow, in: [gwTeam]))
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: missingEmailRow, in: [gwTeam]))
     }
 
     func testOpenCodeProxySettingsDraftBlocksEditsBeforeDelayedHydrationAndPreservesSavedExclusions() async throws {

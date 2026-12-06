@@ -146,9 +146,9 @@ struct RankingRequestCoalescer: Equatable, Sendable {
     }
 }
 
-/// Awaits cancelled in-flight mutation tasks (such as ranking rollback writes)
-/// before termination tears down the gateway or local proxy, bounded by a timeout
-/// so app quit can never hang forever.
+/// Awaits cancelled in-flight non-`@MainActor` mutation tasks (such as ranking rollback
+/// writes) before termination tears down the gateway or local proxy, bounded by a real
+/// deadline that returns immediately if a task remains unfinished.
 enum TerminationDrainCoordinator {
     @discardableResult
     static func awaitPendingTasks(
@@ -156,20 +156,44 @@ enum TerminationDrainCoordinator {
         timeoutNanoseconds: UInt64 = 5_000_000_000
     ) async -> Bool {
         guard !tasks.isEmpty else { return true }
-        return await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
+        final class Settler: @unchecked Sendable {
+            private let lock = NSLock()
+            private var settled = false
+            private var continuation: CheckedContinuation<Bool, Never>?
+
+            func install(_ continuation: CheckedContinuation<Bool, Never>) {
+                lock.lock()
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func settle(_ completedInTime: Bool) {
+                lock.lock()
+                guard !settled, let continuation = self.continuation else {
+                    lock.unlock()
+                    return
+                }
+                settled = true
+                self.continuation = nil
+                lock.unlock()
+                continuation.resume(returning: completedInTime)
+            }
+        }
+        let settler = Settler()
+        return await withCheckedContinuation { continuation in
+            settler.install(continuation)
+            let timerTask = Task.detached {
+                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
+                guard !Task.isCancelled else { return }
+                settler.settle(false)
+            }
+            Task.detached {
                 for task in tasks {
                     await task.value
                 }
-                return true
+                timerTask.cancel()
+                settler.settle(true)
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                return false
-            }
-            let completedInTime = await group.next() ?? false
-            group.cancelAll()
-            return completedInTime
         }
     }
 }

@@ -174,9 +174,8 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
             "gw-verified-noplan"
         )
 
-        // 4. Omitted accountID or omitted email on gateway refuses to bind a writable chip
-        //    when the row knows its workspace accountID / email (prevents Team A <-> Team B
-        //    or Alice <-> Bob cross-binding on incomplete snapshots).
+        // 4. Incomplete identity on EITHER row or gateway candidate refuses to bind a writable
+        //    chip (uniqueness among loaded credentials is never proof of workspace or member identity).
         let gwPlusNoID = GatewayAccount(id: "gw-plus-noid", provider: "codex", email: "user@example.com", planType: "PLUS")
         let gwTeamNoID = GatewayAccount(id: "gw-team-noid", provider: "codex", email: "user@example.com", planType: "TEAM")
         XCTAssertNil(
@@ -190,27 +189,32 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
         let gwEmailOnly = GatewayAccount(id: "gw-email-only", provider: "codex", email: "SOLO@example.com")
         XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: soloRowWithID, in: [gwEmailOnly]))
 
-        // 5. Legacy row without accountID verifies email + planType when planType is known,
-        //    and refuses a candidate that omits planType; legacy row with neither matches unique email.
-        let legacyTeamNoID = makeRow(alias: "legacy-team", email: "user@example.com", accountID: "", planType: "team")
-        XCTAssertEqual(
-            SettingsPresentation.matchGatewayAccount(for: legacyTeamNoID, in: [gwPlusNoID, gwTeamNoID])?.id,
-            "gw-team-noid"
+        // 5. Single-candidate incomplete Team rows stay read-only (`nil`) when row omits accountID
+        //    or omits email (could belong to another Team workspace or another Team member).
+        let teamRowMissingID = makeRow(alias: "team-no-id", email: "user@example.com", accountID: "", planType: "team")
+        XCTAssertNil(
+            SettingsPresentation.matchGatewayAccount(for: teamRowMissingID, in: [gwTeam]),
+            "Team row without workspace accountID must stay read-only even with a single Team candidate"
         )
-        let gwUserEmailOnly = GatewayAccount(id: "gw-user-email-only", provider: "codex", email: "user@example.com")
-        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: legacyTeamNoID, in: [gwUserEmailOnly]))
+        XCTAssertNil(
+            SettingsPresentation.matchGatewayAccount(for: teamRowMissingID, in: [gwTeamNoID])
+        )
+        let teamRowMissingEmail = makeRow(alias: "team-no-email", email: "", accountID: "acct-team-shared", planType: "team")
+        XCTAssertNil(
+            SettingsPresentation.matchGatewayAccount(for: teamRowMissingEmail, in: [gwAlice]),
+            "Team row without email must stay read-only even with a single candidate sharing accountID"
+        )
         let legacyEmailOnlyRow = makeRow(alias: "solo-legacy", email: "solo@example.com", accountID: "", planType: nil)
-        XCTAssertEqual(SettingsPresentation.matchGatewayAccount(for: legacyEmailOnlyRow, in: [gwEmailOnly])?.id, "gw-email-only")
+        XCTAssertNil(
+            SettingsPresentation.matchGatewayAccount(for: legacyEmailOnlyRow, in: [gwEmailOnly]),
+            "Rows without both verified email and workspace accountID must not bind writable chips"
+        )
 
-        // 6. Ambiguous matches return nil rather than guessing.
-        let gwSharedNoEmailA = GatewayAccount(id: "gw-shared-a", provider: "codex", email: nil, accountID: "acct-team-shared")
-        let gwSharedNoEmailB = GatewayAccount(id: "gw-shared-b", provider: "codex", email: nil, accountID: "acct-team-shared")
-        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: aliceRow, in: [gwSharedNoEmailA, gwSharedNoEmailB]))
-
-        let gwDupEmailA = GatewayAccount(id: "gw-dup-a", provider: "codex", email: "dup@example.com")
-        let gwDupEmailB = GatewayAccount(id: "gw-dup-b", provider: "codex", email: "dup@example.com")
-        let dupRow = makeRow(alias: "dup", email: "dup@example.com", accountID: "", planType: nil)
-        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: dupRow, in: [gwDupEmailA, gwDupEmailB]))
+        // 6. Ambiguous duplicate matches return nil rather than guessing.
+        let gwDupA = GatewayAccount(id: "gw-dup-a", provider: "codex", email: "dup@example.com", accountID: "acct-dup")
+        let gwDupB = GatewayAccount(id: "gw-dup-b", provider: "codex", email: "dup@example.com", accountID: "acct-dup")
+        let dupRow = makeRow(alias: "dup", email: "dup@example.com", accountID: "acct-dup", planType: nil)
+        XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: dupRow, in: [gwDupA, gwDupB]))
 
         // Non-codex only -> nil.
         XCTAssertNil(SettingsPresentation.matchGatewayAccount(for: presentation.accounts[1], in: [gwClaude]))
