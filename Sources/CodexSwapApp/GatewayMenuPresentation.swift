@@ -154,16 +154,19 @@ enum TerminationDrainOutcome: Equatable, Sendable {
 }
 
 /// Tracks active non-`@MainActor` engine mutation operations (ranking and pin writes)
-/// so cutover and quit can drain them without main-thread deadlocks, fence conflicting
-/// mutations while a timed-out operation is still settling, and reject pre-start spawns
-/// when cancelled before the wrapper runs.
+/// plus any unresolved recovery errors from cancelled/timed-out operations so cutover
+/// and quit can drain them without main-thread deadlocks, fence conflicting mutations
+/// while a timed-out operation is still settling, retain late rollback failures even
+/// after the task handle disappears, and reject pre-start spawns when cancelled.
 @MainActor
 final class EngineMutationLifecycleTracker {
     private var inFlightOps: [UUID: Task<String?, Never>] = [:]
+    private(set) var unresolvedRecoveryErrors: [String] = []
     private(set) var preparingToTerminate = false
 
     var hasInFlightOperation: Bool { !inFlightOps.isEmpty }
     var inFlightCount: Int { inFlightOps.count }
+    var hasUnresolvedRecoveryErrors: Bool { !unresolvedRecoveryErrors.isEmpty }
 
     /// Spawns a detached non-`@MainActor` engine mutation only if caller is not cancelled,
     /// cutover and termination are inactive, and no prior tracked mutation is still settling.
@@ -181,10 +184,27 @@ final class EngineMutationLifecycleTracker {
         }
         inFlightOps[id] = task
         Task { @MainActor [weak self] in
-            _ = await task.value
-            self?.inFlightOps.removeValue(forKey: id)
+            let errorMessage = await task.value
+            guard let self else { return }
+            self.inFlightOps.removeValue(forKey: id)
+            if let errorMessage, !errorMessage.isEmpty,
+               !self.unresolvedRecoveryErrors.contains(errorMessage) {
+                self.unresolvedRecoveryErrors.append(errorMessage)
+            }
         }
         return task
+    }
+
+    /// Clears a recovery error once the foreground UI wrapper has surfaced it to the user.
+    func acknowledgeRecoveryError(_ message: String) {
+        unresolvedRecoveryErrors.removeAll { $0 == message }
+    }
+
+    /// Consumes and returns any retained recovery errors once surfaced by quit or cutover.
+    func consumeUnresolvedRecoveryErrors() -> [String] {
+        let errors = unresolvedRecoveryErrors
+        unresolvedRecoveryErrors.removeAll()
+        return errors
     }
 
     func beginTermination() -> [Task<String?, Never>] {
@@ -206,6 +226,73 @@ final class EngineMutationLifecycleTracker {
             op.cancel()
         }
         return ops
+    }
+
+    /// Drains active ops (captured synchronously via `beginTermination()`) and checks
+    /// retained unresolved recovery errors for quit. Delivers `replyToTerminate(false)`
+    /// synchronously BEFORE `cancelTermination()` or any async refresh work so AppKit
+    /// never blocks on refresh and no second quit can race ahead of the refusal.
+    func settleQuit(
+        pendingOps: [Task<String?, Never>],
+        timeoutNanoseconds: UInt64 = 5_000_000_000,
+        replyToTerminate: @MainActor (Bool) -> Void,
+        onCleanBeforeReply: @MainActor () async -> Void,
+        onTimedOutAfterRefusal: @MainActor () -> Void,
+        onFailedAfterRefusal: @MainActor ([String]) -> Void
+    ) async -> TerminationDrainOutcome {
+        let drainOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
+            pendingOps,
+            timeoutNanoseconds: timeoutNanoseconds
+        )
+        let retainedErrors = consumeUnresolvedRecoveryErrors()
+        switch drainOutcome {
+        case .timedOut:
+            if !retainedErrors.isEmpty {
+                replyToTerminate(false)
+                cancelTermination()
+                onFailedAfterRefusal(retainedErrors)
+                return .failed(retainedErrors)
+            }
+            replyToTerminate(false)
+            cancelTermination()
+            onTimedOutAfterRefusal()
+            return .timedOut
+        case let .failed(drainedErrors):
+            var combined = drainedErrors
+            for err in retainedErrors where !combined.contains(err) {
+                combined.append(err)
+            }
+            replyToTerminate(false)
+            cancelTermination()
+            onFailedAfterRefusal(combined)
+            return .failed(combined)
+        case .clean:
+            if !retainedErrors.isEmpty {
+                replyToTerminate(false)
+                cancelTermination()
+                onFailedAfterRefusal(retainedErrors)
+                return .failed(retainedErrors)
+            }
+            await onCleanBeforeReply()
+            replyToTerminate(true)
+            return .clean
+        }
+    }
+
+    /// Drains pending engine operations (captured synchronously via `cancelAndSnapshotForCutover()`)
+    /// before cutover and reports any failure or retained unresolved recovery error so cutover
+    /// aborts instead of proceeding over broken rollback state.
+    func drainAndCheckCutoverPrecondition(pendingOps: [Task<String?, Never>]) async -> [String] {
+        var errors: [String] = []
+        for op in pendingOps {
+            if let message = await op.value, !message.isEmpty, !errors.contains(message) {
+                errors.append(message)
+            }
+        }
+        for retained in consumeUnresolvedRecoveryErrors() where !errors.contains(retained) {
+            errors.append(retained)
+        }
+        return errors
     }
 }
 

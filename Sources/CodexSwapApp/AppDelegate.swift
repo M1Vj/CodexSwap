@@ -234,7 +234,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if preparingToTerminate { return .terminateLater }
         let pendingEngineOps = mutationLifecycle.beginTermination()
         startupTask?.cancel()
-        cutoverCommands?.cancel()
         pinToggleTask?.cancel()
         pinToggleTask = nil
         rankingTask?.cancel()
@@ -246,47 +245,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshotRefreshCoalescer.reset()
         cancelGatewayUsageAutoRefresh(clearAttempts: false)
         Task { @MainActor [weak self] in
-            let drainOutcome = await TerminationDrainCoordinator.awaitPendingOperations(pendingEngineOps)
             guard let self else {
                 sender.reply(toApplicationShouldTerminate: true)
                 return
             }
-            switch drainOutcome {
-            case .clean:
-                await self.cutover.shutdownLocalProxyForTermination()
-                sender.reply(toApplicationShouldTerminate: true)
-            case .timedOut:
-                DiagnosticsLog.shared.record(
-                    component: .app,
-                    operation: .lifecycle,
-                    outcome: .failed,
-                    level: .error,
-                    code: .timeout
-                )
-                self.mutationLifecycle.cancelTermination()
-                sender.reply(toApplicationShouldTerminate: false)
-                self.showMenuActionError(
-                    title: "Account update still finishing",
-                    message: "An in-flight account update did not finish before the quit deadline. Wait a moment or refresh accounts, then try quitting again."
-                )
-            case let .failed(errors):
-                DiagnosticsLog.shared.record(
-                    component: .app,
-                    operation: .lifecycle,
-                    outcome: .failed,
-                    level: .error
-                )
-                self.mutationLifecycle.cancelTermination()
-                await self.refreshSnapshot()
-                if self.latest.routingEngine == .gateway {
-                    self.gateway.refreshGatewayAccounts()
+            _ = await self.mutationLifecycle.settleQuit(
+                pendingOps: pendingEngineOps,
+                replyToTerminate: { shouldTerminate in
+                    sender.reply(toApplicationShouldTerminate: shouldTerminate)
+                },
+                onCleanBeforeReply: {
+                    self.cutoverCommands?.cancel()
+                    await self.cutover.shutdownLocalProxyForTermination()
+                },
+                onTimedOutAfterRefusal: {
+                    DiagnosticsLog.shared.record(
+                        component: .app,
+                        operation: .lifecycle,
+                        outcome: .failed,
+                        level: .error,
+                        code: .timeout
+                    )
+                    self.showMenuActionError(
+                        title: "Account update still finishing",
+                        message: "An in-flight account update did not finish before the quit deadline. Wait a moment or refresh accounts, then try quitting again."
+                    )
+                },
+                onFailedAfterRefusal: { errors in
+                    DiagnosticsLog.shared.record(
+                        component: .app,
+                        operation: .lifecycle,
+                        outcome: .failed,
+                        level: .error
+                    )
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        await self.refreshSnapshot()
+                        if self.latest.routingEngine == .gateway {
+                            self.gateway.refreshGatewayAccounts()
+                        }
+                    }
+                    self.showMenuActionError(
+                        title: "Account update needs attention before quitting",
+                        message: errors.joined(separator: "\n")
+                    )
                 }
-                sender.reply(toApplicationShouldTerminate: false)
-                self.showMenuActionError(
-                    title: "Account update needs attention before quitting",
-                    message: errors.joined(separator: "\n")
-                )
-            }
+            )
         }
         return .terminateLater
     }
@@ -466,8 +470,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         await pendingAutoRefresh?.value
         await pendingPin?.value
         await pendingRanking?.value
-        for op in pendingEngineOps {
-            _ = await op.value
+        let blockingErrors = await mutationLifecycle.drainAndCheckCutoverPrecondition(pendingOps: pendingEngineOps)
+        if !blockingErrors.isEmpty {
+            cutoverActive = false
+            gateway.setCutoverOperation(nil)
+            await refreshSnapshot()
+            if latest.routingEngine == .gateway {
+                gateway.refreshGatewayAccounts()
+            }
+            rebuildMenu()
+            showMenuActionError(
+                title: "Resolve account update before switching engines",
+                message: blockingErrors.joined(separator: "\n")
+            )
+            return .busy(operation)
         }
         cutoverProgress = startCutoverProgressUpdates()
         let result = await cutover.run(
@@ -1636,6 +1652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             if let errorMessage {
                 guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+                self.mutationLifecycle.acknowledgeRecoveryError(errorMessage)
                 self.showMenuActionError(title: "Couldn’t update pin for \(alias)", message: errorMessage)
             }
         }
@@ -1752,6 +1769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     if let errorMessage {
                         guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+                        self.mutationLifecycle.acknowledgeRecoveryError(errorMessage)
                         if next.fromMenu {
                             self.showMenuActionError(title: "Couldn’t update account ranking", message: errorMessage)
                         } else {

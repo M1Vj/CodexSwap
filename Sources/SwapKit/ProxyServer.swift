@@ -1769,11 +1769,15 @@ public actor ProxyServer {
                            GatewayProxyRelay.isUncompressed(response.headers) {
                             let catalog = try await self.collect(response.body, cap: Self.codexModelsCatalogByteCap)
                             let originalData = Data(buffer: catalog)
-                            let cleanCatalog = DispatcherUpstream.strippingClonedDispatcherEntries(from: originalData) ?? originalData
                             let models = await self.config.dispatcherCatalog.routableDispatcherModels(
                                 settings: settings,
                                 httpClient: self.httpClient
                             )
+                            let knownDispatcherSlugs = await self.config.dispatcherCatalog.cachedKnownDispatcherSlugs()
+                            let cleanCatalog = DispatcherUpstream.strippingClonedDispatcherEntries(
+                                from: originalData,
+                                knownDispatcherSlugs: knownDispatcherSlugs
+                            ) ?? originalData
                             let finalData: Data
                             if !models.isEmpty,
                                let merged = DispatcherUpstream.mergingDispatcherSlugs(
@@ -3154,12 +3158,16 @@ public actor ProxyServer {
     ) async throws -> ProxyAttemptResult {
         let upstreamCatalog = try await collect(resp.body, cap: Self.codexModelsCatalogByteCap)
         let originalData = Data(buffer: upstreamCatalog)
-        let cleanCatalog = DispatcherUpstream.strippingClonedDispatcherEntries(from: originalData) ?? originalData
         let settings = await settingsProvider()
         let dispatcherModels = await config.dispatcherCatalog.routableDispatcherModels(
             settings: settings,
             httpClient: self.httpClient
         )
+        let knownDispatcherSlugs = await config.dispatcherCatalog.cachedKnownDispatcherSlugs()
+        let cleanCatalog = DispatcherUpstream.strippingClonedDispatcherEntries(
+            from: originalData,
+            knownDispatcherSlugs: knownDispatcherSlugs
+        ) ?? originalData
         let finalData: Data
         if !dispatcherModels.isEmpty,
            let merged = DispatcherUpstream.mergingDispatcherSlugs(

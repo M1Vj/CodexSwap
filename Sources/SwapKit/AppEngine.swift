@@ -540,7 +540,7 @@ public actor AppEngine {
         }
     }
 
-    func loadQuotaHubModels() async -> [String] {
+    func loadQuotaHubModels(knownDispatcherSlugs: Set<String> = []) async -> [String] {
         let supportFD = open(supportDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard supportFD >= 0 else { return [] }
         defer { _ = close(supportFD) }
@@ -569,7 +569,7 @@ public actor AppEngine {
             size: st.st_size
         )
         let rawSlugs: [String]
-        if let cached = quotaHubModelCatalogCache, cached.key == cacheKey {
+        if knownDispatcherSlugs.isEmpty, let cached = quotaHubModelCatalogCache, cached.key == cacheKey {
             rawSlugs = cached.slugs
         } else {
             let maxBytes = CodexModelCatalogService.maximumOutputBytes
@@ -577,13 +577,18 @@ public actor AppEngine {
             guard let data = try? handle.read(upToCount: maxBytes + 1),
                   !data.isEmpty,
                   data.count <= maxBytes,
-                  let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(from: data) ?? Optional(data),
+                  let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(
+                      from: data,
+                      knownDispatcherSlugs: knownDispatcherSlugs
+                  ) ?? Optional(data),
                   let slugs = try? CodexModelCatalogService.parseSlugs(sanitized),
                   !slugs.isEmpty else {
                 return []
             }
             rawSlugs = slugs.sorted()
-            quotaHubModelCatalogCache = (cacheKey, rawSlugs)
+            if knownDispatcherSlugs.isEmpty {
+                quotaHubModelCatalogCache = (cacheKey, rawSlugs)
+            }
         }
         let settings = await settingsStore.get()
         let bridgedIDs = Set(settings.bridgedModels.map { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines) })

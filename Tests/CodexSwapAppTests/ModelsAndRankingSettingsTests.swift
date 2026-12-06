@@ -315,8 +315,9 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertEqual(timeline.snapshot(), ["rollback-complete", "gateway-stop"])
         _ = await op1.value
 
-        // 2. Incomplete rollback finishing BEFORE the deadline propagates `.failed([message])`
-        //    so quit is cancelled and recovery error is surfaced (never silently `.clean`).
+        // 2. Pre-deadline incomplete rollback delivers `replyToTerminate(false)` BEFORE any
+        //    held async snapshot refresh completes, and keeps `preparingToTerminate == true`
+        //    until refusal is delivered so no repeated quit can race ahead of refusal.
         let failedTracker = EngineMutationLifecycleTracker()
         let incompleteMsg = "Account ranking failed and partial priority changes could not be rolled back for alpha."
         let failOp = try XCTUnwrap(failedTracker.launch(cutoverActive: false) {
@@ -325,69 +326,127 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
             }.value
             return incompleteMsg
         })
-        let failOps = failedTracker.beginTermination()
-        let failOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
-            failOps,
-            timeoutNanoseconds: 2_000_000_000
+        let failTimeline = Timeline()
+        let heldRefreshGate = Gate()
+        var refreshTask: Task<Void, Never>?
+        let failPending = failedTracker.beginTermination()
+        XCTAssertTrue(failedTracker.preparingToTerminate, "Second quit must see preparingToTerminate immediately")
+        let failOutcome = await failedTracker.settleQuit(
+            pendingOps: failPending,
+            timeoutNanoseconds: 2_000_000_000,
+            replyToTerminate: { shouldQuit in
+                XCTAssertFalse(shouldQuit)
+                XCTAssertTrue(failedTracker.preparingToTerminate, "preparingToTerminate must stay true until refusal is sent")
+                failTimeline.append("replied-false")
+            },
+            onCleanBeforeReply: {
+                XCTFail("Incomplete rollback must never take clean quit branch")
+            },
+            onTimedOutAfterRefusal: {
+                XCTFail("Pre-deadline failure must not be reported as timeout")
+            },
+            onFailedAfterRefusal: { errors in
+                XCTAssertEqual(errors, [incompleteMsg])
+                failTimeline.append("alert-shown")
+                refreshTask = Task {
+                    await heldRefreshGate.waitUntilReleased()
+                    failTimeline.append("refresh-finished")
+                }
+            }
         )
         XCTAssertEqual(failOutcome, .failed([incompleteMsg]))
+        XCTAssertFalse(failedTracker.preparingToTerminate)
+        // Refusal was already delivered while async snapshot refresh is still held!
+        XCTAssertEqual(failTimeline.snapshot(), ["replied-false", "alert-shown"])
+        heldRefreshGate.release()
+        await refreshTask?.value
+        XCTAssertEqual(failTimeline.snapshot(), ["replied-false", "alert-shown", "refresh-finished"])
         _ = await failOp.value
 
-        // 3. Timed-out quit returns `.timedOut` promptly while held mutation stays unfinished,
-        //    keeps the original handle tracked, fences new pin/rank work, lets cutover await it,
-        //    and lets a retry quit drain the exact same handle once released.
-        let fencedTracker = EngineMutationLifecycleTracker()
-        let gate = Gate()
-        let fencedCounter = Counter()
-        let heldOp = try XCTUnwrap(fencedTracker.launch(cutoverActive: false) {
-            await gate.waitUntilReleased()
-            gate.markFinished()
-            return nil
+        // 3. Timed-out quit -> held op later finishes with incomplete rollback -> its handle
+        //    disappears (`inFlightCount == 0`) -> retry quit STILL detects retained recovery error
+        //    and blocks teardown instead of taking `.clean`!
+        let lateFailTracker = EngineMutationLifecycleTracker()
+        let lateGate = Gate()
+        let lateErrMsg = "Partial rollback failure for team-work."
+        let lateOp = try XCTUnwrap(lateFailTracker.launch(cutoverActive: false) {
+            await lateGate.waitUntilReleased()
+            lateGate.markFinished()
+            return lateErrMsg
         })
-
-        let firstQuitOps = fencedTracker.beginTermination()
-        let startedAt = Date()
-        let timeoutOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
-            firstQuitOps,
-            timeoutNanoseconds: 50_000_000
+        let firstQuitPending = lateFailTracker.beginTermination()
+        var firstQuitReplies: [Bool] = []
+        let startedLate = Date()
+        let firstLateOutcome = await lateFailTracker.settleQuit(
+            pendingOps: firstQuitPending,
+            timeoutNanoseconds: 50_000_000,
+            replyToTerminate: { firstQuitReplies.append($0) },
+            onCleanBeforeReply: { XCTFail("Timed-out quit must not run clean shutdown") },
+            onTimedOutAfterRefusal: {},
+            onFailedAfterRefusal: { _ in XCTFail("Held op has not returned yet") }
         )
-        let elapsed = Date().timeIntervalSince(startedAt)
+        let elapsedLate = Date().timeIntervalSince(startedLate)
+        XCTAssertEqual(firstLateOutcome, .timedOut)
+        XCTAssertEqual(firstQuitReplies, [false])
+        XCTAssertLessThan(elapsedLate, 0.5, "Deadline must return promptly while op is held (took \(elapsedLate)s)")
+        XCTAssertFalse(lateGate.isFinished)
 
-        XCTAssertEqual(timeoutOutcome, .timedOut)
-        XCTAssertLessThan(elapsed, 0.5, "Deadline must return promptly without waiting for held task (took \(elapsed)s)")
-        XCTAssertFalse(gate.isFinished, "Held mutation must still be unfinished at deadline return")
-
-        // Quit cancels after timeout, reopening UI — original handle must STILL fence new mutations.
-        fencedTracker.cancelTermination()
-        XCTAssertTrue(fencedTracker.hasInFlightOperation)
-        XCTAssertEqual(fencedTracker.inFlightCount, 1)
-        let fencedAttempt = fencedTracker.launch(cutoverActive: false) {
+        // While op is still held after timeout, conflicting pin/rank work is fenced.
+        let fencedCounter = Counter()
+        XCTAssertTrue(lateFailTracker.hasInFlightOperation)
+        XCTAssertNil(lateFailTracker.launch(cutoverActive: false) {
             fencedCounter.increment()
             return nil
-        }
-        XCTAssertNil(fencedAttempt, "Conflicting pin/rank work must be fenced until timed-out op finishes")
+        })
         XCTAssertEqual(fencedCounter.value, 0)
 
-        // Cutover snapshot still observes the exact original held op.
-        XCTAssertEqual(fencedTracker.cancelAndSnapshotForCutover().count, 1)
-
-        // Second quit drains the SAME original held op once released.
-        let retryQuitOps = fencedTracker.beginTermination()
-        XCTAssertEqual(retryQuitOps.count, 1)
-        gate.release()
-        let retryOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
-            retryQuitOps,
-            timeoutNanoseconds: 1_000_000_000
-        )
-        XCTAssertEqual(retryOutcome, .clean)
-        XCTAssertTrue(gate.isFinished)
-        _ = await heldOp.value
-        // Allow MainActor cleanup task to clear the finished op entry.
+        // Now release held op with incomplete rollback error and wait until its handle is gone.
+        lateGate.release()
+        _ = await lateOp.value
         await Task.yield()
-        try await Task.sleep(nanoseconds: 20_000_000)
-        XCTAssertFalse(fencedTracker.hasInFlightOperation)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(lateFailTracker.inFlightCount, 0, "Handle is gone after op finishes")
+        XCTAssertTrue(lateFailTracker.hasUnresolvedRecoveryErrors, "Unresolved recovery error must persist")
 
-        // 4. Pre-start cancellation before first @MainActor tick produces ZERO engine calls.
+        // Retry quit sees 0 running handles yet STILL blocks teardown with `.failed([lateErrMsg])`!
+        let retryPending = lateFailTracker.beginTermination()
+        XCTAssertTrue(retryPending.isEmpty)
+        var retryReplies: [Bool] = []
+        var retrySurfacedErrors: [String] = []
+        let retryOutcome = await lateFailTracker.settleQuit(
+            pendingOps: retryPending,
+            timeoutNanoseconds: 1_000_000_000,
+            replyToTerminate: { retryReplies.append($0) },
+            onCleanBeforeReply: { XCTFail("Late failed rollback must block retry quit") },
+            onTimedOutAfterRefusal: { XCTFail("Should surface retained failure, not timeout") },
+            onFailedAfterRefusal: { retrySurfacedErrors = $0 }
+        )
+        XCTAssertEqual(retryOutcome, .failed([lateErrMsg]))
+        XCTAssertEqual(retryReplies, [false])
+        XCTAssertEqual(retrySurfacedErrors, [lateErrMsg])
+
+        // 4. Cutover precondition aborts with ZERO cutover.run calls when a held op finishes
+        //    with an incomplete rollback error.
+        let cutoverTracker = EngineMutationLifecycleTracker()
+        let cutoverGate = Gate()
+        let cutoverErr = "Incomplete ranking rollback for plus-work."
+        let cutoverOp = try XCTUnwrap(cutoverTracker.launch(cutoverActive: false) {
+            await cutoverGate.waitUntilReleased()
+            return cutoverErr
+        })
+        let cutoverPending = cutoverTracker.cancelAndSnapshotForCutover()
+        XCTAssertEqual(cutoverPending.count, 1)
+        cutoverGate.release()
+        var cutoverRunCount = 0
+        let cutoverBlockingErrors = await cutoverTracker.drainAndCheckCutoverPrecondition(pendingOps: cutoverPending)
+        if cutoverBlockingErrors.isEmpty {
+            cutoverRunCount += 1
+        }
+        XCTAssertEqual(cutoverBlockingErrors, [cutoverErr])
+        XCTAssertEqual(cutoverRunCount, 0, "Cutover must not run after an incomplete rollback")
+        _ = await cutoverOp.value
+
+        // 5. Pre-start cancellation before first @MainActor tick produces ZERO engine calls.
         let preCancelTracker = EngineMutationLifecycleTracker()
         let preCancelCalls = Counter()
         let queuedPinWrapper = Task { @MainActor in

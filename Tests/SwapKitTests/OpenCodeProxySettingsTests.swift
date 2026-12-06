@@ -258,17 +258,23 @@ final class OpenCodeProxySettingsTests: XCTestCase {
             ],
         ]
         let input = try JSONSerialization.data(withJSONObject: catalog)
-        let stripped = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: input))
+        let stripped = try XCTUnwrap(
+            DispatcherUpstream.strippingClonedDispatcherEntries(
+                from: input,
+                knownDispatcherSlugs: ["big-pickle", "text-embedding-3-small", "claude-opus-5"]
+            )
+        )
         let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: stripped) as? [String: Any])
         let models = try XCTUnwrap(root["models"] as? [[String: Any]])
         XCTAssertEqual(models.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol", "gpt-5.6-sol"])
     }
 
-    func testStrippingPreservesGenuineCanonicalAndSiblingAliasesAndStripsProvenanceClones() throws {
-        // 1. Three-row genuine control: canonical `family` alongside `family-latest` and
-        //    `family-stable` sharing display_name, description, and even template metadata —
-        //    all three genuine rows MUST survive while ONLY the explicit marker clone is stripped.
-        let threeRowGenuinePlusMarkedClone: [String: Any] = [
+    func testStrippingPreservesGenuineCanonicalPrefixedAndNonPrefixedAliasesAndStripsProvenanceClones() throws {
+        // 1. Four-row genuine control: canonical `family`, prefixed aliases (`family-latest`,
+        //    `family-stable`), AND non-prefixed alias (`latest-family`) all sharing identical
+        //    display_name, description, comp_hash, base_instructions, and list — ALL FOUR genuine
+        //    rows MUST survive while ONLY the explicit marker clone is stripped.
+        let fourRowGenuinePlusMarkedClone: [String: Any] = [
             "client_version": "0.101.0",
             "models": [
                 [
@@ -278,6 +284,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
                     "comp_hash": "abc123",
                     "base_instructions": "Be concise.",
                     "visibility": "list",
+                    "list": true,
                 ],
                 [
                     "slug": "family-latest",
@@ -286,6 +293,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
                     "comp_hash": "abc123",
                     "base_instructions": "Be concise.",
                     "visibility": "list",
+                    "list": true,
                 ],
                 [
                     "slug": "family-stable",
@@ -294,6 +302,16 @@ final class OpenCodeProxySettingsTests: XCTestCase {
                     "comp_hash": "abc123",
                     "base_instructions": "Be concise.",
                     "visibility": "list",
+                    "list": true,
+                ],
+                [
+                    "slug": "latest-family",
+                    "display_name": "Family",
+                    "description": "Shared family description.",
+                    "comp_hash": "abc123",
+                    "base_instructions": "Be concise.",
+                    "visibility": "list",
+                    "list": true,
                 ],
                 [
                     "slug": "marked-proxy-model",
@@ -305,73 +323,18 @@ final class OpenCodeProxySettingsTests: XCTestCase {
                 ],
             ],
         ]
-        let threeRowInput = try JSONSerialization.data(withJSONObject: threeRowGenuinePlusMarkedClone)
-        let threeRowResult = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: threeRowInput))
-        let threeRowRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: threeRowResult) as? [String: Any])
-        let threeRowModels = try XCTUnwrap(threeRowRoot["models"] as? [[String: Any]])
+        let fourRowInput = try JSONSerialization.data(withJSONObject: fourRowGenuinePlusMarkedClone)
+        let fourRowResult = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: fourRowInput))
+        let fourRowRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: fourRowResult) as? [String: Any])
+        let fourRowModels = try XCTUnwrap(fourRowRoot["models"] as? [[String: Any]])
         XCTAssertEqual(
-            threeRowModels.compactMap { $0["slug"] as? String },
-            ["family", "family-latest", "family-stable"],
-            "Canonical row + versioned aliases sharing label/description must all be preserved"
+            fourRowModels.compactMap { $0["slug"] as? String },
+            ["family", "family-latest", "family-stable", "latest-family"],
+            "Canonical row plus both prefixed and non-prefixed genuine aliases must all be preserved"
         )
 
-        // 2. Two genuine sibling aliases without a canonical peer are also preserved intact.
-        let genuineSiblings: [String: Any] = [
-            "client_version": "0.101.0",
-            "models": [
-                [
-                    "slug": "family-latest",
-                    "display_name": "Family",
-                    "description": "Shared family description.",
-                    "visibility": "list",
-                    "list": true,
-                ],
-                [
-                    "slug": "family-stable",
-                    "display_name": "Family",
-                    "description": "Shared family description.",
-                    "visibility": "list",
-                    "list": true,
-                ],
-            ],
-        ]
-        let siblingInput = try JSONSerialization.data(withJSONObject: genuineSiblings)
-        let siblingResult = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: siblingInput))
-        let siblingRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: siblingResult) as? [String: Any])
-        let siblingModels = try XCTUnwrap(siblingRoot["models"] as? [[String: Any]])
-        XCTAssertEqual(siblingModels.compactMap { $0["slug"] as? String }, ["family-latest", "family-stable"])
-
-        // 3. Exact legacy byte-clone carrying internal Codex template fields (mirroring pre-PR
-        //    Gateway/models.json) strips cleanly alongside canonical peer, while an unrelated
-        //    genuine entry sharing only display_name + description without template clone proof survives.
-        let legacyTemplateVsGenuine: [String: Any] = [
-            "models": [
-                [
-                    "slug": "gpt-6.2-sol",
-                    "display_name": "GPT-6.2-Sol",
-                    "description": "Latest frontier coding model.",
-                    "comp_hash": "hash-sol",
-                    "base_instructions": "You are Codex.",
-                    "visibility": "list",
-                ],
-                [
-                    "slug": "big-pickle",
-                    "display_name": "GPT-6.2-Sol",
-                    "description": "Latest frontier coding model.",
-                    "comp_hash": "hash-sol",
-                    "base_instructions": "You are Codex.",
-                    "visibility": "list",
-                ],
-            ],
-        ]
-        let legacyTemplateInput = try JSONSerialization.data(withJSONObject: legacyTemplateVsGenuine)
-        let legacyTemplateStripped = try XCTUnwrap(DispatcherUpstream.strippingClonedDispatcherEntries(from: legacyTemplateInput))
-        let legacyTemplateRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: legacyTemplateStripped) as? [String: Any])
-        let legacyTemplateModels = try XCTUnwrap(legacyTemplateRoot["models"] as? [[String: Any]])
-        XCTAssertEqual(legacyTemplateModels.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol"])
-
-        // 4. Unmarked clone-only singleton without provenance stays untouched (fail-safe),
-        //    while passing trusted knownDispatcherSlugs strips it cleanly to an empty catalog.
+        // 2. Unmarked clone-only entry without provenance stays untouched (fail-safe against
+        //    deleting genuine aliases), while passing trusted knownDispatcherSlugs strips it cleanly.
         let singleLegacyOnly: [String: Any] = [
             "client_version": "0.101.0",
             "models": [
@@ -379,6 +342,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
                     "slug": "big-pickle",
                     "display_name": "GPT-6.2-Sol",
                     "description": "Latest frontier coding model.",
+                    "comp_hash": "hash-sol",
                     "visibility": "list",
                     "list": true,
                 ],
@@ -595,13 +559,17 @@ final class OpenCodeProxySettingsTests: XCTestCase {
 
         let mixedPayload = try JSONSerialization.data(withJSONObject: [
             "models": [
-                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship", "comp_hash": "hash-sol"],
-                ["slug": "big-pickle", "display_name": "GPT-6.2-Sol", "description": "Flagship", "comp_hash": "hash-sol"],
+                ["slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "description": "Flagship"],
                 [
                     "slug": "deepseek-v4.1-flash-free",
                     "display_name": "deepseek-v4.1-flash-free",
                     "description": DispatcherUpstream.dispatcherCloneDescription,
                     DispatcherUpstream.dispatcherCloneMarkerKey: true,
+                ],
+                [
+                    "slug": "description-only-clone",
+                    "display_name": "description-only-clone",
+                    "description": DispatcherUpstream.dispatcherCloneDescription,
                 ],
             ],
         ])
@@ -655,7 +623,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
             ],
         ]
         let payload = try JSONSerialization.data(withJSONObject: pollutedCatalog)
-        try await supervisor.writeModelCatalog(payload)
+        try await supervisor.writeModelCatalog(payload, knownDispatcherSlugs: ["big-pickle"])
 
         let written = try Data(contentsOf: dir.appendingPathComponent("models.json"))
         let decoded = try XCTUnwrap(try JSONSerialization.jsonObject(with: written) as? [String: Any])
@@ -700,7 +668,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: polluted).write(to: modelsURL)
 
         let supervisor = GatewaySupervisor(dataDirectory: dir)
-        let changed = try await supervisor.sanitizeExistingModelCatalogIfNeeded()
+        let changed = try await supervisor.sanitizeExistingModelCatalogIfNeeded(knownDispatcherSlugs: ["big-pickle"])
         XCTAssertTrue(changed)
 
         let cleaned = try Data(contentsOf: modelsURL)
@@ -709,7 +677,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         XCTAssertEqual(cleanedModels.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol"])
 
         // Running again on clean catalog is a no-op.
-        let secondPass = try await supervisor.sanitizeExistingModelCatalogIfNeeded()
+        let secondPass = try await supervisor.sanitizeExistingModelCatalogIfNeeded(knownDispatcherSlugs: ["big-pickle"])
         XCTAssertFalse(secondPass)
 
         // All-clone pre-existing catalog becomes sanitized empty {"models":[]}.
@@ -759,7 +727,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
             ],
         ]
         try JSONSerialization.data(withJSONObject: mixed).write(to: modelsFile)
-        let loadedMixed = await engine.loadQuotaHubModels()
+        let loadedMixed = await engine.loadQuotaHubModels(knownDispatcherSlugs: ["big-pickle"])
         XCTAssertEqual(loadedMixed, ["gpt-6.2-sol"])
 
         // Atomic replace with all-clone catalog -> returns [] cleanly.

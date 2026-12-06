@@ -284,19 +284,6 @@ public struct DispatcherUpstream: Sendable {
         return try? JSONSerialization.data(withJSONObject: root)
     }
 
-    private struct LegacyTemplateSignature: Hashable {
-        let canonicalSlugLowercased: String
-        let normalizedTemplateJSON: Data
-        let canonicalHasListTrue: Bool
-        let hasInternalTemplateFields: Bool
-    }
-
-    private static let internalTemplateMetadataKeys: Set<String> = [
-        "base_instructions",
-        "comp_hash",
-        "supported_reasoning_levels",
-    ]
-
     private static func normalizedAlphanumericLowercase(_ value: String) -> String {
         String(value.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
     }
@@ -309,28 +296,19 @@ public struct DispatcherUpstream: Sendable {
         return try? JSONSerialization.data(withJSONObject: stripped, options: [.sortedKeys])
     }
 
-    private static func isVersionedAlias(_ slugLowercased: String, of canonicalSlugLowercased: String) -> Bool {
-        guard slugLowercased.hasPrefix(canonicalSlugLowercased),
-              slugLowercased.count > canonicalSlugLowercased.count else {
-            return false
-        }
-        let nextChar = slugLowercased[slugLowercased.index(slugLowercased.startIndex, offsetBy: canonicalSlugLowercased.count)]
-        return nextChar == "-" || nextChar == "_" || nextChar == "." || nextChar == "/" || nextChar == ":"
-    }
-
-    /// Removes dispatcher-cloned entries from a Codex `/models` catalog payload using:
-    /// 1. Explicit clone provenance (`dispatcherCloneMarkerKey == true` or `dispatcherCloneDescription`),
-    /// 2. Trusted dispatcher slug provenance (`knownDispatcherSlugs`), or
-    /// 3. Exact legacy template-clone matching (pre-marker entries whose entire non-slug/list/visibility
-    ///    payload is byte-for-byte identical to a canonical peer, whose slug is not a versioned alias of
-    ///    that peer, and that either carry a synthetic `list: true` flag absent on the peer or duplicate
-    ///    internal Codex template metadata such as `comp_hash`/`base_instructions`).
+    /// Removes dispatcher-cloned entries from a Codex `/models` catalog payload using
+    /// strictly explicit/trusted provenance (never heuristic label/description matching):
+    /// 1. Explicit clone marker (`dispatcherCloneMarkerKey == true` or `dispatcherCloneDescription`),
+    /// 2. Trusted non-canonical dispatcher slug provenance (`knownDispatcherSlugs`), or
+    /// 3. Pre-marker synthetic `list: true` clone injection (a non-canonical entry whose entire
+    ///    non-slug/list/visibility payload is byte-identical to a canonical peer AND carries a
+    ///    synthetic `list: true` flag that is absent/false on the canonical peer).
     ///
-    /// Genuine versioned aliases (including a 3-row `family` / `family-latest` / `family-stable` set
-    /// sharing a display name and description) are preserved intact. Returns `nil` for malformed or empty
-    /// payloads, returns `catalogData` untouched if zero entries were removed, and returns an empty
-    /// sanitized catalog (`models: []`, preserving any other top-level JSON fields) when every model
-    /// entry was a clone.
+    /// Genuine entries sharing identical `display_name`, `description`, template metadata, and
+    /// `list` status — including both prefixed (`family-latest`) and non-prefixed (`latest-family`)
+    /// aliases — are ALWAYS preserved intact. Returns `nil` for malformed or empty payloads,
+    /// returns `catalogData` untouched if zero entries were removed, and returns an empty sanitized
+    /// catalog (`models: []`, preserving any other top-level JSON fields) when every entry was a clone.
     public static func strippingClonedDispatcherEntries(
         from catalogData: Data,
         knownDispatcherSlugs: Set<String> = []
@@ -347,8 +325,8 @@ public struct DispatcherUpstream: Sendable {
                 .filter { !$0.isEmpty }
         )
 
-        var canonicalTemplatesByBody: [Data: [LegacyTemplateSignature]] = [:]
-
+        // Bodies of canonical genuine models that do NOT carry a synthetic `list: true` flag.
+        var canonicalNonListedBodies: Set<Data> = []
         for entry in models {
             let isExplicitClone = (entry[dispatcherCloneMarkerKey] as? Bool) == true
                 || (entry["description"] as? String) == dispatcherCloneDescription
@@ -358,14 +336,9 @@ public struct DispatcherUpstream: Sendable {
             let normSlug = normalizedAlphanumericLowercase(slug)
             let normDisplayName = normalizedAlphanumericLowercase(displayName)
             guard !normSlug.isEmpty, normSlug == normDisplayName,
+                  (entry["list"] as? Bool) != true,
                   let body = normalizedTemplateBody(for: entry) else { continue }
-            let signature = LegacyTemplateSignature(
-                canonicalSlugLowercased: slug.lowercased(),
-                normalizedTemplateJSON: body,
-                canonicalHasListTrue: (entry["list"] as? Bool) == true,
-                hasInternalTemplateFields: internalTemplateMetadataKeys.contains { entry[$0] != nil }
-            )
-            canonicalTemplatesByBody[body, default: []].append(signature)
+            canonicalNonListedBodies.insert(body)
         }
 
         let filtered = models.filter { entry in
@@ -386,20 +359,10 @@ public struct DispatcherUpstream: Sendable {
                 return false
             }
 
-            if !slugLower.isEmpty,
+            if (entry["list"] as? Bool) == true,
                let body = normalizedTemplateBody(for: entry),
-               let matchingPeers = canonicalTemplatesByBody[body] {
-                let entryHasSyntheticListTrue = (entry["list"] as? Bool) == true
-                let isLegacyTemplateClone = matchingPeers.contains { peer in
-                    guard !Self.isVersionedAlias(slugLower, of: peer.canonicalSlugLowercased) else {
-                        return false
-                    }
-                    let hasSyntheticListMismatch = entryHasSyntheticListTrue && !peer.canonicalHasListTrue
-                    return hasSyntheticListMismatch || peer.hasInternalTemplateFields
-                }
-                if isLegacyTemplateClone {
-                    return false
-                }
+               canonicalNonListedBodies.contains(body) {
+                return false
             }
 
             return true
@@ -521,6 +484,7 @@ public actor DispatcherCatalogCache {
     private var cached: [BridgedModel] = []
     private var cachedReachable = false
     private var cachedAt: Date?
+    private var everSeenDispatcherSlugs: Set<String> = []
     private var inFlight: Task<DispatcherUpstream.RosterFetchOutcome, Never>?
     private var inFlightWaiters: Set<UUID> = []
     private let ttlSeconds: TimeInterval
@@ -561,6 +525,38 @@ public actor DispatcherCatalogCache {
         await codexSlugs.slugs()
     }
 
+    /// Returns lowercase dispatcher model IDs observed in prior fetches (excluding any
+    /// genuine Codex slugs) without issuing network requests. Fails closed (`[]`) until
+    /// genuine Codex slugs are known so colliding genuine models can never be stripped.
+    public func cachedKnownDispatcherSlugs() async -> Set<String> {
+        guard !everSeenDispatcherSlugs.isEmpty else { return [] }
+        let genuine = await codexSlugs.peekSlugs()
+        guard !genuine.isEmpty else { return [] }
+        let genuineLower = Set(genuine.map { $0.lowercased() })
+        return everSeenDispatcherSlugs.subtracting(genuineLower)
+    }
+
+    /// Fetches trusted dispatcher slugs from the local OpenCode Proxy (fast-failing when the
+    /// loopback listener is closed) excluding genuine Codex slugs, for one-time legacy catalog
+    /// sanitization on gateway startup. Fails closed (`[]`) if genuine Codex slugs are unavailable.
+    public func probeKnownDispatcherSlugs(httpClient: HTTPClient = .shared) async -> Set<String> {
+        let genuine = await codexSlugs.slugs()
+        guard !genuine.isEmpty else { return [] }
+        let snapshot = await liveRosterSnapshot(httpClient: httpClient, forceInvalidate: false)
+        let candidateSlugs: Set<String>
+        if snapshot.reachable, !snapshot.models.isEmpty {
+            candidateSlugs = Set(
+                snapshot.models.map { $0.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
+            )
+        } else {
+            candidateSlugs = everSeenDispatcherSlugs
+        }
+        guard !candidateSlugs.isEmpty else { return [] }
+        let genuineLower = Set(genuine.map { $0.lowercased() })
+        return candidateSlugs.subtracting(genuineLower)
+    }
+
     public func liveRosterSnapshot(
         httpClient: HTTPClient = .shared,
         forceInvalidate: Bool = false
@@ -581,6 +577,12 @@ public actor DispatcherCatalogCache {
                 cached = fresh
                 cachedReachable = true
                 cachedAt = Date()
+                for model in fresh {
+                    let slug = model.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !slug.isEmpty {
+                        everSeenDispatcherSlugs.insert(slug)
+                    }
+                }
             }
             return (true, fresh)
         case .unreachable:
@@ -622,6 +624,12 @@ public actor DispatcherCatalogCache {
                 cached = fresh
                 cachedReachable = true
                 cachedAt = Date()
+                for model in fresh {
+                    let slug = model.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !slug.isEmpty {
+                        everSeenDispatcherSlugs.insert(slug)
+                    }
+                }
             case .unreachable:
                 cached = []
                 cachedReachable = false

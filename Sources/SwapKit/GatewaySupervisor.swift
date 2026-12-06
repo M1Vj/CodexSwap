@@ -276,18 +276,21 @@ public actor GatewaySupervisor {
         snapshot.status == .reachable ? nil : snapshot.status.message
     }
 
-    public func writeModelCatalog(_ data: Data) throws {
+    public func writeModelCatalog(_ data: Data, knownDispatcherSlugs: Set<String> = []) throws {
         try Task.checkCancellation()
         guard data.count <= CodexModelCatalogService.maximumOutputBytes,
               let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               root["models"] is [Any] else { throw GatewayError.invalidResponse }
-        let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(from: data) ?? data
+        let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(
+            from: data,
+            knownDispatcherSlugs: knownDispatcherSlugs
+        ) ?? data
         try Self.createPrivateDirectory(dataDirectory)
         try Self.writePrivate(sanitized, to: catalogFile)
     }
 
     @discardableResult
-    func sanitizeExistingModelCatalogIfNeeded() throws -> Bool {
+    func sanitizeExistingModelCatalogIfNeeded(knownDispatcherSlugs: Set<String> = []) throws -> Bool {
         let dirFD = open(dataDirectory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dirFD >= 0 else { return false }
         defer { _ = close(dirFD) }
@@ -308,7 +311,10 @@ public actor GatewaySupervisor {
         guard let original = try? handle.read(upToCount: CodexModelCatalogService.maximumOutputBytes + 1),
               !original.isEmpty,
               original.count <= CodexModelCatalogService.maximumOutputBytes,
-              let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(from: original),
+              let sanitized = DispatcherUpstream.strippingClonedDispatcherEntries(
+                  from: original,
+                  knownDispatcherSlugs: knownDispatcherSlugs
+              ),
               sanitized != original else {
             return false
         }
@@ -395,7 +401,8 @@ public actor GatewaySupervisor {
                 let client = try CLIProxyAPIClient(
                     configuration: settings.connection, managementKey: key, embeddedInstanceSecret: instance.secret
                 )
-                _ = try? sanitizeExistingModelCatalogIfNeeded()
+                let knownSlugs = await DispatcherCatalogCache.shared.probeKnownDispatcherSlugs()
+                _ = try? sanitizeExistingModelCatalogIfNeeded(knownDispatcherSlugs: knownSlugs)
                 let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
                 process = child
                 let exit = await monitor(child, settings: settings, client: client, instance: instance,
