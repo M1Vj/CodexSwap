@@ -1591,6 +1591,377 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         XCTAssertEqual(secondJSON["model"] as? String, "big-pickle")
         XCTAssertNil(secondJSON["reasoning_effort"])
     }
+
+    func testZenModelsParsingAssignsResponsesPassthroughWireAndClampsSummaryFields() throws {
+        let zenPayload = #"""
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "subq-savant-1.4-free",
+              "name": "SubQ Savant 1.4 Free",
+              "type": "chat",
+              "recommended_api": "responses",
+              "api": {"responses": {"base_url": "https://opencode.ai/inference/openai/v1"}},
+              "capabilities": {
+                "reasoning": {"supported": true, "default": {"type": "effort", "value": "high"}, "effort": ["low", "high", "max"]},
+                "effort_updates": false
+              },
+              "limit": {"context": 4194304},
+              "modalities": {"input": ["text", "image/png", "application/pdf"], "output": ["text"]},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "api-only-responses-free",
+              "name": "API Only Responses Free",
+              "type": "chat",
+              "api": {"responses": {"base_url": "https://opencode.ai/inference/openai/v1"}},
+              "capabilities": {"reasoning": {"supported": true, "effort": ["max"]}},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "deepseek-v4.1-flash-free",
+              "name": "DeepSeek V4.1 Flash Free",
+              "type": "chat",
+              "recommended_api": "chat-completions",
+              "api": {"chat-completions": {"base_url": "https://opencode.ai/inference/openai/v1"}},
+              "capabilities": {"reasoning": {"supported": true, "effort": ["low", "high", "max"]}},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "claude-messages-paid",
+              "name": "Claude Messages",
+              "type": "chat",
+              "recommended_api": "messages",
+              "api": {"messages": {"base_url": "https://opencode.ai/inference/anthropic/v1"}},
+              "cost": {"text": {"input": {"price": 3}, "output": {"price": 15}}}
+            }
+          ]
+        }
+        """#
+        let parsed = DispatcherUpstream.parseModels(
+            body: Data(zenPayload.utf8),
+            baseURL: DispatcherUpstream.defaultBaseURL
+        )
+        let byID = Dictionary(uniqueKeysWithValues: parsed.map { ($0.modelID, $0) })
+
+        let subq = try XCTUnwrap(byID["subq-savant-1.4-free"])
+        XCTAssertEqual(subq.upstream, .responsesPassthrough)
+        XCTAssertTrue(subq.baseURL.hasSuffix("/zen/v1"))
+        XCTAssertEqual(subq.capabilities?.inputModalities, ["text", "image"])
+
+        XCTAssertEqual(byID["api-only-responses-free"]?.upstream, .responsesPassthrough)
+        XCTAssertEqual(byID["deepseek-v4.1-flash-free"]?.upstream, .chatCompletions)
+        XCTAssertEqual(byID["claude-messages-paid"]?.upstream, .chatCompletions)
+
+        let genuineCatalog: [String: Any] = [
+            "models": [
+                [
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "gpt-6.2-sol",
+                    "visibility": "list",
+                    "list": NSNull(),
+                    "supports_reasoning_summaries": true,
+                    "default_reasoning_summary": "auto",
+                    "reasoning_summary_format": "experimental",
+                    "supports_image_detail_original": true,
+                    "input_modalities": ["text", "image"],
+                ],
+            ],
+        ]
+        let merged = try XCTUnwrap(
+            DispatcherUpstream.mergingDispatcherSlugs(
+                upstreamCatalogBody: try JSONSerialization.data(withJSONObject: genuineCatalog),
+                dispatcherModels: [subq]
+            )
+        )
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: merged) as? [String: Any])
+        let models = try XCTUnwrap(root["models"] as? [[String: Any]])
+        let mergedSubq = try XCTUnwrap(models.first { ($0["slug"] as? String) == "subq-savant-1.4-free" })
+        XCTAssertEqual(mergedSubq["input_modalities"] as? [String], ["text", "image"])
+        XCTAssertEqual(mergedSubq["supports_image_detail_original"] as? Bool, false)
+        XCTAssertEqual(mergedSubq["supports_reasoning_summaries"] as? Bool, false)
+        XCTAssertEqual(mergedSubq["default_reasoning_summary"] as? String, "none")
+        XCTAssertNil(mergedSubq["reasoning_summary_format"])
+    }
+
+    func testResponsesPassthroughHelpersAndEndToEndRouting() async throws {
+        // 1. Path suffix selection for versioned vs bare root base URLs.
+        XCTAssertEqual(
+            AlphaPassthrough.responsesPathSuffix(
+                for: URL(string: DispatcherUpstream.chatCompletionsBaseURL(from: DispatcherUpstream.defaultBaseURL))!
+            ),
+            "responses"
+        )
+        XCTAssertEqual(
+            AlphaPassthrough.responsesPathSuffix(for: URL(string: "https://api.openai.com/v1")!),
+            "responses"
+        )
+        XCTAssertEqual(
+            AlphaPassthrough.responsesPathSuffix(for: URL(string: "http://127.0.0.1:9999")!),
+            "codex/responses"
+        )
+
+        // 2. preparedResponsesBody unit coverage: nil capabilities, unknown efforts, fixed empty efforts, invalid inputs.
+        let untouched = Data(#"{"model":"manual","input":"raw bytes"}"#.utf8)
+        XCTAssertEqual(AlphaPassthrough.preparedResponsesBody(from: untouched, capabilities: nil), .ready(untouched))
+        XCTAssertEqual(
+            AlphaPassthrough.preparedResponsesBody(
+                from: untouched,
+                capabilities: BridgedModelCapabilities(supportedReasoningEfforts: nil, contextWindow: 128_000)
+            ),
+            .ready(untouched)
+        )
+        let fixedCaps = BridgedModelCapabilities(reasoningSupported: true, supportedReasoningEfforts: [])
+        if case let .ready(stripped) = AlphaPassthrough.preparedResponsesBody(
+            from: Data(#"{"model":"fixed","reasoning":{"effort":"high"},"input":"hi"}"#.utf8),
+            capabilities: fixedCaps
+        ) {
+            let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: stripped) as? [String: Any])
+            XCTAssertNil(obj["reasoning"])
+        } else {
+            XCTFail("expected fixed-reasoning effort to be stripped cleanly")
+        }
+        XCTAssertEqual(
+            AlphaPassthrough.preparedResponsesBody(
+                from: Data(#"{"model":"fixed","reasoning":"high","input":"hi"}"#.utf8),
+                capabilities: fixedCaps
+            ),
+            .invalid
+        )
+        XCTAssertEqual(
+            AlphaPassthrough.preparedResponsesBody(
+                from: Data(#"{"model":"fixed","reasoning":null,"input":"hi"}"#.utf8),
+                capabilities: fixedCaps
+            ),
+            .ready(Data(#"{"model":"fixed","reasoning":null,"input":"hi"}"#.utf8))
+        )
+
+        // 3. End-to-end ProxyServer test for Responses-native OpenCode Proxy models.
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opencode-responses-wire-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let zenPayload = #"""
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "tinsel-alpha-free",
+              "name": "Tinsel Alpha Free",
+              "type": "chat",
+              "recommended_api": "responses",
+              "api": {"responses": {"base_url": "https://opencode.ai/inference/openai/v1"}},
+              "capabilities": {"reasoning": {"supported": true, "effort": ["max"]}},
+              "limit": {"context": 1048576},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "subq-savant-1.4-free",
+              "name": "SubQ Savant 1.4 Free",
+              "type": "chat",
+              "recommended_api": "responses",
+              "api": {"responses": {"base_url": "https://opencode.ai/inference/openai/v1"}},
+              "capabilities": {"reasoning": {"supported": true, "default": {"type": "effort", "value": "high"}, "effort": ["low", "high", "max"]}},
+              "limit": {"context": 4194304},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "dual-api-free",
+              "name": "Dual API Free",
+              "type": "chat",
+              "recommended_api": "responses",
+              "api": {
+                "responses": {"base_url": "https://opencode.ai/inference/openai/v1"},
+                "chat-completions": {"base_url": "https://opencode.ai/inference/openai/v1"}
+              },
+              "capabilities": {"reasoning": {"supported": true, "effort": ["low", "high"]}},
+              "limit": {"context": 200000},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            }
+          ]
+        }
+        """#
+        let responsesBody = #"{"id":"resp_1","object":"response","status":"completed","model":"tinsel-alpha-free","output":[],"usage":{"input_tokens":19,"output_tokens":7,"total_tokens":26}}"#
+        let chatBody = #"{"id":"chatcmpl_1","object":"chat.completion","model":"dual-api-free","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}"#
+        let dispatcherServer = PathRoutingTestHTTPServer(routes: [
+            "/zen/v1/models": (.ok, zenPayload),
+            "/zen/v1/responses": (.ok, responsesBody),
+            "/zen/v1/chat/completions": (.ok, chatBody),
+        ])
+        let dispatcherURL = try await dispatcherServer.start()
+
+        let slugCache = CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+        let catalogCache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: dispatcherURL.absoluteString),
+            codexSlugs: slugCache
+        )
+        _ = await catalogCache.knownCodexSlugs()
+
+        var mutableSettings = Settings.default
+        // Include a DISABLED manual entry with the same ID as a live dispatcher model to verify
+        // disabled manual declarations never strip dispatcher identity headers from the live entry.
+        mutableSettings.bridgedModels = [
+            BridgedModel(
+                modelID: "subq-savant-1.4-free",
+                baseURL: "https://example.invalid/v1",
+                enabled: false,
+                upstream: .responsesPassthrough
+            )
+        ]
+        mutableSettings.openCodeProxyModelsEnabled = true
+        mutableSettings.openCodeProxyFreeModelsOnly = true
+        let settings = mutableSettings
+
+        let usageRecorder = RecordingUsageSink()
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
+        var config = ProxyServer.Config()
+        config.dispatcherCatalog = catalogCache
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let server = ProxyServer(
+            store: store,
+            config: config,
+            settingsProvider: { settings },
+            sink: usageRecorder,
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore,
+            routingLog: routingLog
+        )
+        try await server.start()
+        let boundProxyPort = await server.port()
+        let proxyPort = try XCTUnwrap(boundProxyPort)
+
+        // A. tinsel-alpha-free with reasoning.effort="medium" clamps to "max" and hits /zen/v1/responses.
+        var tinselReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+        tinselReq.method = .POST
+        tinselReq.headers.add(name: "Content-Type", value: "application/json")
+        tinselReq.body = .bytes(ByteBuffer(string: #"{"model":"tinsel-alpha-free","stream":false,"reasoning":{"effort":"medium"},"input":"hi"}"#))
+        let tinselResp = try await HTTPClient.shared.execute(tinselReq, timeout: .seconds(10))
+        _ = try await tinselResp.body.collect(upTo: 1024 * 1024)
+        XCTAssertEqual(tinselResp.status, .ok)
+
+        // B. subq-savant-1.4-free with omitted reasoning injects default "high" and hits /zen/v1/responses.
+        var subqReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+        subqReq.method = .POST
+        subqReq.headers.add(name: "Content-Type", value: "application/json")
+        subqReq.body = .bytes(ByteBuffer(string: #"{"model":"subq-savant-1.4-free","stream":false,"input":"hi"}"#))
+        let subqResp = try await HTTPClient.shared.execute(subqReq, timeout: .seconds(10))
+        _ = try await subqResp.body.collect(upTo: 1024 * 1024)
+        XCTAssertEqual(subqResp.status, .ok)
+
+        // C. Invalid reasoning.effort fails closed with 400 before hitting upstream.
+        var invalidReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+        invalidReq.method = .POST
+        invalidReq.headers.add(name: "Content-Type", value: "application/json")
+        invalidReq.body = .bytes(ByteBuffer(string: #"{"model":"subq-savant-1.4-free","stream":false,"reasoning":{"effort":"bogus"},"input":"hi"}"#))
+        let invalidResp = try await HTTPClient.shared.execute(invalidReq, timeout: .seconds(10))
+        XCTAssertEqual(invalidResp.status, .badRequest)
+
+        // D. POST /v1/chat/completions for a Responses-only model fails closed with 400 unsupported_endpoint.
+        var wrongPathReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/v1/chat/completions")
+        wrongPathReq.method = .POST
+        wrongPathReq.headers.add(name: "Content-Type", value: "application/json")
+        wrongPathReq.body = .bytes(ByteBuffer(string: #"{"model":"subq-savant-1.4-free","messages":[{"role":"user","content":"hi"}]}"#))
+        let wrongPathResp = try await HTTPClient.shared.execute(wrongPathReq, timeout: .seconds(10))
+        let wrongPathBody = String(buffer: try await wrongPathResp.body.collect(upTo: 64 * 1024))
+        XCTAssertEqual(wrongPathResp.status, .badRequest)
+        XCTAssertTrue(wrongPathBody.contains("unsupported_endpoint"), wrongPathBody)
+
+        // D2. Dual-API model (recommended_api: responses + chat-completions) STILL allows /v1/chat/completions.
+        var dualChatReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/v1/chat/completions")
+        dualChatReq.method = .POST
+        dualChatReq.headers.add(name: "Content-Type", value: "application/json")
+        dualChatReq.body = .bytes(ByteBuffer(string: #"{"model":"dual-api-free","messages":[{"role":"user","content":"hi"}]}"#))
+        let dualChatResp = try await HTTPClient.shared.execute(dualChatReq, timeout: .seconds(10))
+        _ = try await dualChatResp.body.collect(upTo: 1024 * 1024)
+        XCTAssertEqual(dualChatResp.status, .ok)
+
+        // E. zstd-compressed Responses body decodes and clamps reasoning.effort cleanly when libzstd is present.
+        let zstdFrame = Data([
+            40, 181, 47, 253, 4, 88, 69, 2, 0, 146, 5, 17, 20, 160, 55, 29, 46, 24, 81, 90,
+            183, 243, 181, 127, 5, 81, 53, 174, 181, 113, 255, 139, 16, 199, 57, 108, 175, 130, 56, 57,
+            57, 54, 69, 6, 53, 219, 43, 33, 196, 110, 216, 194, 201, 131, 212, 53, 77, 170, 202, 161,
+            109, 174, 105, 169, 201, 109, 66, 224, 6, 162, 28, 80, 170, 78, 174, 237, 210, 0, 153, 141,
+            0, 249, 118, 139, 93,
+        ])
+        let hasZstd = ZstdRuntime.decompress(zstdFrame) != nil
+        if hasZstd {
+            var zstdReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+            zstdReq.method = .POST
+            zstdReq.headers.add(name: "Content-Type", value: "application/json")
+            zstdReq.headers.add(name: "Content-Encoding", value: "zstd")
+            zstdReq.body = .bytes(ByteBuffer(data: zstdFrame))
+            let zstdResp = try await HTTPClient.shared.execute(zstdReq, timeout: .seconds(10))
+            _ = try await zstdResp.body.collect(upTo: 1024 * 1024)
+            XCTAssertEqual(zstdResp.status, .ok)
+        }
+
+        let expectedPostCount = hasZstd ? 4 : 3
+        let usages = await usageRecorder.waitForSamples(count: expectedPostCount, timeout: .seconds(5))
+        XCTAssertEqual(usages.count, expectedPostCount)
+        XCTAssertEqual(usages.first?.model, "tinsel-alpha-free")
+        XCTAssertEqual(usages.first?.inputTokens, 19)
+        XCTAssertEqual(usages.first?.outputTokens, 7)
+
+        let postPaths = dispatcherServer.recordedPaths().filter { $0 != "/zen/v1/models" }
+        var expectedPaths = ["/zen/v1/responses", "/zen/v1/responses", "/zen/v1/chat/completions"]
+        if hasZstd { expectedPaths.append("/zen/v1/responses") }
+        XCTAssertEqual(postPaths, expectedPaths)
+
+        let postHeaders = dispatcherServer.recordedPostHeaders()
+        XCTAssertEqual(postHeaders.count, expectedPostCount)
+        for hdrs in postHeaders {
+            XCTAssertEqual(hdrs["accept-encoding"], "identity")
+            XCTAssertEqual(hdrs["x-opencode-client"], "codexswap", "alternate-port dispatcher origin must still carry x-opencode-* headers")
+            XCTAssertNotNil(hdrs["x-opencode-session"])
+        }
+
+        let postBodies = dispatcherServer.recordedPostBodies()
+        XCTAssertEqual(postBodies.count, expectedPostCount)
+        let firstJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: postBodies[0]) as? [String: Any])
+        XCTAssertEqual(firstJSON["model"] as? String, "tinsel-alpha-free")
+        XCTAssertEqual((firstJSON["reasoning"] as? [String: Any])?["effort"] as? String, "max")
+
+        let secondJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: postBodies[1]) as? [String: Any])
+        XCTAssertEqual(secondJSON["model"] as? String, "subq-savant-1.4-free")
+        XCTAssertEqual((secondJSON["reasoning"] as? [String: Any])?["effort"] as? String, "high")
+
+        if hasZstd {
+            let fourthJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: postBodies[3]) as? [String: Any])
+            XCTAssertEqual(fourthJSON["model"] as? String, "tinsel-alpha-free")
+            XCTAssertEqual((fourthJSON["reasoning"] as? [String: Any])?["effort"] as? String, "max")
+        }
+
+        let diagRecords = diagnosticsLog.snapshot(component: .alpha).records
+        XCTAssertTrue(diagRecords.contains { $0.operation == .request && $0.outcome == .succeeded && $0.status == 200 })
+
+        await server.stop()
+        await dispatcherServer.stop()
+    }
+}
+
+private actor RecordingUsageSink: ProxyEventSink {
+    private var recorded: [ProxyUsageSample] = []
+
+    func handle(_ event: ProxyEvent) async {
+        if event.kind == .usage, let sample = event.usage {
+            recorded.append(sample)
+        }
+    }
+
+    func samples() -> [ProxyUsageSample] { recorded }
+
+    func waitForSamples(count: Int, timeout: Duration) async -> [ProxyUsageSample] {
+        let deadline = ContinuousClock.now + timeout
+        while recorded.count < count && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return recorded
+    }
 }
 
 private final class PathRoutingTestHTTPServer: @unchecked Sendable {
@@ -1636,21 +2007,25 @@ private final class PathRoutingTestHTTPServer: @unchecked Sendable {
 
     func recordedPaths() -> [String] { recorder.paths() }
     func recordedPostBodies() -> [Data] { recorder.postBodies() }
+    func recordedPostHeaders() -> [[String: String]] { recorder.postHeaders() }
 
     private final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
         private var storedPaths: [String] = []
         private var storedPostBodies: [Data] = []
-        func add(path: String, method: HTTPMethod, body: Data) {
+        private var storedPostHeaders: [[String: String]] = []
+        func add(path: String, method: HTTPMethod, headers: [String: String], body: Data) {
             lock.lock()
             storedPaths.append(path)
             if method == .POST {
                 storedPostBodies.append(body)
+                storedPostHeaders.append(headers)
             }
             lock.unlock()
         }
         func paths() -> [String] { lock.lock(); defer { lock.unlock() }; return storedPaths }
         func postBodies() -> [Data] { lock.lock(); defer { lock.unlock() }; return storedPostBodies }
+        func postHeaders() -> [[String: String]] { lock.lock(); defer { lock.unlock() }; return storedPostHeaders }
     }
 
     private final class Handler: ChannelInboundHandler, @unchecked Sendable {
@@ -1675,7 +2050,11 @@ private final class PathRoutingTestHTTPServer: @unchecked Sendable {
             case .end:
                 guard let head else { return }
                 let path = head.uri.split(separator: "?", maxSplits: 1).first.map(String.init) ?? head.uri
-                recorder.add(path: path, method: head.method, body: Data(buffer: body))
+                var normalizedHeaders: [String: String] = [:]
+                for (name, value) in head.headers {
+                    normalizedHeaders[name.lowercased()] = value
+                }
+                recorder.add(path: path, method: head.method, headers: normalizedHeaders, body: Data(buffer: body))
                 let (status, respBody) = routes[path] ?? (.notFound, #"{"error":"not_found"}"#)
                 let payload = ByteBuffer(string: respBody)
                 var headers = HTTPHeaders()

@@ -515,7 +515,7 @@ struct OpenCodeProxySettingsSection: View {
             }
             guard !Task.isCancelled, rosterRefreshGeneration == generation else { return }
             async let snapshotTask = DispatcherCatalogCache.shared.liveRosterSnapshot(
-                httpClient: HTTPClient.shared,
+                httpClient: DispatcherUpstream.noRedirectHTTPClient,
                 forceInvalidate: forceInvalidate
             )
             async let codexSlugsTask = DispatcherCatalogCache.shared.knownCodexSlugs()

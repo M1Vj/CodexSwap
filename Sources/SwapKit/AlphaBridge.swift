@@ -18,6 +18,47 @@ enum AlphaBridge {
         case none
         case matched(BridgedModel)
         case ambiguous(modelID: String)
+        case payloadTooLarge(modelID: String, limit: Int)
+    }
+
+    enum DecodedRequestBody: Equatable {
+        case decoded(Data)
+        case invalidEncoding(String)
+        case payloadTooLarge(limit: Int)
+        case skippedUnavailableCodec
+    }
+
+    /// Decodes a request body according to its `Content-Encoding` header(s), distinguishing
+    /// valid identity/zstd payloads from corrupt, mislabeled, unsupported, or oversized input.
+    static func decodeRequestBody(
+        _ data: Data,
+        contentEncodings: [String],
+        maxDecompressedBytes: Int = AlphaBridge.maxBodyBytes,
+        decompressZstd: (Data, Int) -> ZstdRuntime.DecompressResult = ZstdRuntime.decompressResult
+    ) -> DecodedRequestBody {
+        let normalized = contentEncodings
+            .flatMap { $0.split(separator: ",", omittingEmptySubsequences: false) }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        if normalized.isEmpty || normalized == ["identity"] {
+            return .decoded(data)
+        }
+        if normalized == ["zstd"] || normalized == ["zstandard"] {
+            guard ZstdRuntime.hasValidMagic(data) else {
+                return .invalidEncoding("Invalid zstd-encoded request body")
+            }
+            switch decompressZstd(data, maxDecompressedBytes) {
+            case .decompressed(let inflated):
+                return .decoded(inflated)
+            case .tooLarge:
+                return .payloadTooLarge(limit: maxDecompressedBytes)
+            case .invalidFrame:
+                return .invalidEncoding("Invalid zstd-encoded request body")
+            case .runtimeUnavailable:
+                return .skippedUnavailableCodec
+            }
+        }
+        return .invalidEncoding("Unsupported Content-Encoding header")
     }
 
     /// Decodes a request body per its Content-Encoding so the model ID can be read.
@@ -28,14 +69,12 @@ enum AlphaBridge {
         contentEncoding: String?,
         maxDecompressedBytes: Int = AlphaBridge.maxBodyBytes
     ) -> Data? {
-        switch contentEncoding?.lowercased() {
-        case "zstd", "zstandard":
-            return ZstdRuntime.decompress(data, maxCapacity: maxDecompressedBytes) ?? data
-        case nil, "", "identity":
-            return data
-        default:
-            // Unknown encodings are passed through; matching will simply miss.
-            return data
+        let encodings = contentEncoding.map { [$0] } ?? []
+        switch decodeRequestBody(data, contentEncodings: encodings, maxDecompressedBytes: maxDecompressedBytes) {
+        case .decoded(let decoded):
+            return decoded
+        case .invalidEncoding, .payloadTooLarge, .skippedUnavailableCodec:
+            return nil
         }
     }
 
@@ -59,8 +98,15 @@ enum AlphaBridge {
         catalog: [BridgedModel]
     ) -> BridgedModelResolution {
         guard let body = decodedRequestBody(rawBody, contentEncoding: contentEncoding) else { return .none }
-        guard body.count <= maxBodyBytes,
-              body.count >= 2,
+        return resolveEntry(inDecodedBody: body, catalog: catalog)
+    }
+
+    static func resolveEntry(
+        inDecodedBody body: Data,
+        catalog: [BridgedModel],
+        maxBridgedBodyBytes: Int = AlphaBridge.maxBodyBytes
+    ) -> BridgedModelResolution {
+        guard body.count >= 2,
               let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               let requested = object["model"] as? String,
               !requested.isEmpty else { return .none }
@@ -70,6 +116,9 @@ enum AlphaBridge {
         case 0:
             return .none
         case 1:
+            if body.count > maxBridgedBodyBytes {
+                return .payloadTooLarge(modelID: sanitizedModelID(requested), limit: maxBridgedBodyBytes)
+            }
             return .matched(matches[0])
         default:
             return .ambiguous(modelID: sanitizedModelID(requested))
@@ -321,9 +370,9 @@ enum AlphaBridge {
             "stream": (root["stream"] as? Bool) ?? false,
         ]
         let rawEffort: String?
-        if let rawReasoning = root["reasoning"] {
+        if let rawReasoning = root["reasoning"], !(rawReasoning is NSNull) {
             guard let reasoning = rawReasoning as? [String: Any] else { return nil }
-            if let rawValue = reasoning["effort"] {
+            if let rawValue = reasoning["effort"], !(rawValue is NSNull) {
                 guard let effort = rawValue as? String else { return nil }
                 rawEffort = effort
             } else {
@@ -506,7 +555,8 @@ enum AlphaBridge {
         status: String,
         output: [[String: Any]],
         usage: [String: Any]? = nil,
-        error: [String: Any]? = nil
+        error: [String: Any]? = nil,
+        incompleteDetails: [String: Any]? = nil
     ) -> [String: Any] {
         var response: [String: Any] = [
             "id": id,
@@ -518,6 +568,7 @@ enum AlphaBridge {
         ]
         if let usage { response["usage"] = usage }
         if let error { response["error"] = error }
+        if let incompleteDetails { response["incomplete_details"] = incompleteDetails }
         return response
     }
 
@@ -639,8 +690,34 @@ struct AlphaSSETranslator {
     private(set) var failureMessage: String?
     private(set) var emittedVisibleOutput = false
     private var usageDict: [String: Any]?
+    private var sawFinishReason: String?
 
     var usage: [String: Any]? { usageDict }
+    var hasTerminalFinishReason: Bool { sawFinishReason != nil }
+
+    var terminalStatus: String {
+        switch sawFinishReason {
+        case "length", "content_filter":
+            return "incomplete"
+        default:
+            return "completed"
+        }
+    }
+
+    var terminalEventType: String {
+        terminalStatus == "incomplete" ? "response.incomplete" : "response.completed"
+    }
+
+    var incompleteDetails: [String: Any]? {
+        switch sawFinishReason {
+        case "length":
+            return ["reason": "max_output_tokens"]
+        case "content_filter":
+            return ["reason": "content_filter"]
+        default:
+            return nil
+        }
+    }
 
     /// Drains every pending event (test + error-path convenience).
     mutating func drainAll() -> Data {
@@ -688,8 +765,8 @@ struct AlphaSSETranslator {
             return
         }
         guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return }
-        if object["error"] != nil {
-            fail(errorObject: object["error"] as? [String: Any])
+        if let errorValue = object["error"], !(errorValue is NSNull) {
+            fail(errorObject: errorValue as? [String: Any])
             return
         }
         emitCreatedIfNeeded()
@@ -763,8 +840,64 @@ struct AlphaSSETranslator {
         }
 
         if let finishReason = choice["finish_reason"] as? String, !finishReason.isEmpty {
-            finish()
+            sawFinishReason = finishReason.lowercased()
         }
+    }
+
+    /// Translates a non-streaming Chat Completions JSON response object (`choices[].message`,
+    /// `tool_calls`, `finish_reason`, `usage`, or `error`) into the translator's accumulated state.
+    mutating func processChatCompletionObject(_ object: [String: Any]) {
+        guard !finished else { return }
+        if let errorValue = object["error"], !(errorValue is NSNull) {
+            fail(errorObject: errorValue as? [String: Any])
+            return
+        }
+        emitCreatedIfNeeded()
+        if let usage = object["usage"] as? [String: Any] {
+            usageDict = usage
+        }
+        if let choices = object["choices"] as? [[String: Any]], let choice = choices.first {
+            let body = (choice["message"] as? [String: Any])
+                ?? (choice["delta"] as? [String: Any])
+                ?? [:]
+            if let content = body["content"] as? String, !content.isEmpty {
+                startMessageIfNeeded()
+                messageText += content
+                emittedVisibleOutput = true
+            } else if let parts = body["content"] as? [[String: Any]] {
+                let text = parts.compactMap { $0["text"] as? String }.joined()
+                if !text.isEmpty {
+                    startMessageIfNeeded()
+                    messageText += text
+                    emittedVisibleOutput = true
+                }
+            }
+            if let calls = body["tool_calls"] as? [[String: Any]] {
+                for (offset, call) in calls.enumerated() {
+                    let index = UsageSafety.nonNegativeInteger(call["index"]) ?? offset
+                    var entry = toolCalls[index] ?? {
+                        toolOrder.append(index)
+                        let callID = (call["id"] as? String) ?? "call_\(UUID().uuidString)"
+                        let itemID = "fc_\(UUID().uuidString)"
+                        let name = ((call["function"] as? [String: Any])?["name"] as? String) ?? ""
+                        return (callID: callID, itemID: itemID, name: name, arguments: "")
+                    }()
+                    if let function = call["function"] as? [String: Any] {
+                        if let name = function["name"] as? String, !name.isEmpty {
+                            entry.name = name
+                        }
+                        if let arguments = function["arguments"] as? String {
+                            entry.arguments = arguments
+                        }
+                    }
+                    toolCalls[index] = entry
+                }
+            }
+            if let finishReason = choice["finish_reason"] as? String, !finishReason.isEmpty {
+                sawFinishReason = finishReason.lowercased()
+            }
+        }
+        finish()
     }
 
     /// Feeds a raw stream chunk; returns the translated event bytes to write.
@@ -892,26 +1025,43 @@ struct AlphaSSETranslator {
 
     private var toolAddedAnnounced: [Int: Bool] = [:]
 
+    private func resolvedToolArguments(
+        for entry: (callID: String, itemID: String, name: String, arguments: String),
+        itemStatus: String
+    ) -> String {
+        guard customTools.contains(entry.name),
+              itemStatus == "completed",
+              let data = entry.arguments.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let inner = obj["input"] as? String else {
+            return entry.arguments
+        }
+        return inner
+    }
+
     private func orderedOutputItems() -> [[String: Any]] {
+        let itemStatus = terminalStatus
         var items: [[String: Any]] = []
         if messageStarted {
             items.append([
                 "id": messageItemID,
                 "type": "message",
                 "role": "assistant",
-                "status": "completed",
+                "status": itemStatus,
                 "content": [["type": "output_text", "text": messageText, "annotations": [] as [Any]]],
             ])
         }
         for index in toolOrder {
             guard let entry = toolCalls[index] else { continue }
+            let isCustom = customTools.contains(entry.name)
+            let callArguments = resolvedToolArguments(for: entry, itemStatus: itemStatus)
             var item: [String: Any] = [
                 "id": entry.itemID,
-                "type": customTools.contains(entry.name) ? "custom_tool_call" : "function_call",
+                "type": isCustom ? "custom_tool_call" : "function_call",
                 "call_id": entry.callID,
                 "name": responseToolName(forChatName: entry.name),
-                "arguments": entry.arguments,
-                "status": "completed",
+                "arguments": callArguments,
+                "status": itemStatus,
             ]
             decorateNamespacedToolItem(&item, name: entry.name)
             items.append(item)
@@ -919,56 +1069,56 @@ struct AlphaSSETranslator {
         return items
     }
 
-    /// Emits done-events for every started item followed by response.completed.
+    /// Emits done-events for every started item followed by response.completed (or response.incomplete).
     mutating func finish() {
         guard !finished else { return }
         finished = true
         emitCreatedIfNeeded()
 
+        let isIncomplete = (terminalStatus == "incomplete")
+        let itemStatus = terminalStatus
+
         if messageStarted {
-            appendEvent(type: "response.output_text.done", payload: [
-                "item_id": messageItemID,
-                "output_index": 0,
-                "content_index": 0,
-                "text": messageText,
-            ])
+            if !isIncomplete {
+                appendEvent(type: "response.output_text.done", payload: [
+                    "item_id": messageItemID,
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": messageText,
+                ])
+            }
             appendEvent(type: "response.output_item.done", payload: [
                 "output_index": 0,
                 "item": [
                     "id": messageItemID,
                     "type": "message",
                     "role": "assistant",
-                    "status": "completed",
+                    "status": itemStatus,
                     "content": [["type": "output_text", "text": messageText, "annotations": [] as [Any]]],
                 ],
             ])
         }
         for index in toolOrder {
-            guard var entry = toolCalls[index] else { continue }
+            guard let entry = toolCalls[index] else { continue }
             let outputIndex = outputIndexForTool(index: index)
             let isCustom = customTools.contains(entry.name)
             if toolAddedAnnounced[index] != true {
                 ensureToolAdded(index: index, entry: entry)
             }
-            var callArguments = entry.arguments
-            var itemType = "function_call"
+            let callArguments = resolvedToolArguments(for: entry, itemStatus: itemStatus)
+            let itemType = isCustom ? "custom_tool_call" : "function_call"
             if isCustom {
-                itemType = "custom_tool_call"
-                if let data = entry.arguments.data(using: .utf8),
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let inner = obj["input"] as? String {
-                    callArguments = inner
-                    entry.arguments = inner
+                if !isIncomplete {
+                    appendEvent(type: "response.custom_tool_call_input.done", payload: [
+                        "item_id": entry.itemID,
+                        "input": callArguments,
+                    ])
                 }
-                appendEvent(type: "response.custom_tool_call_input.done", payload: [
-                    "item_id": entry.itemID,
-                    "input": callArguments,
-                ])
-            } else {
+            } else if !isIncomplete {
                 appendEvent(type: "response.function_call_arguments.done", payload: [
                     "item_id": entry.itemID,
                     "output_index": outputIndex,
-                    "arguments": entry.arguments,
+                    "arguments": callArguments,
                 ])
             }
             var doneItem: [String: Any] = [
@@ -977,7 +1127,7 @@ struct AlphaSSETranslator {
                 "call_id": entry.callID,
                 "name": responseToolName(forChatName: entry.name),
                 "arguments": callArguments,
-                "status": "completed",
+                "status": itemStatus,
             ]
             decorateNamespacedToolItem(&doneItem, name: entry.name)
             appendEvent(type: "response.output_item.done", payload: [
@@ -991,11 +1141,12 @@ struct AlphaSSETranslator {
             id: responseID,
             createdAt: createdAt,
             model: model,
-            status: "completed",
+            status: terminalStatus,
             output: orderedOutputItems(),
-            usage: usage
+            usage: usage,
+            incompleteDetails: incompleteDetails
         )
-        emit(eventJSON: ["type": "response.completed", "response": response])
+        emit(eventJSON: ["type": terminalEventType, "response": response])
     }
 
     /// Emits response.failed and stops further processing.
@@ -1037,6 +1188,8 @@ extension AlphaBridge {
         sink: ProxyEventSink,
         log: (@Sendable (String) -> Void)? = nil,
         diagnosticsLog: DiagnosticsLog = .shared,
+        bridgedUsageStore: BridgedUsageStore = .shared,
+        trailingFinishGrace: Duration = .milliseconds(500),
         extraHeaders: [String: String] = [:]
     ) async throws {
         let correlationID = UUID()
@@ -1070,12 +1223,13 @@ extension AlphaBridge {
         }
         defer {
             if !didRecordFinal {
+                let cancelled = Task.isCancelled
                 diagnosticsLog.record(
                     component: .alpha,
                     operation: .request,
-                    outcome: Task.isCancelled ? .cancelled : .failed,
-                    level: .error,
-                    code: Task.isCancelled ? .none : .unknown,
+                    outcome: cancelled ? .cancelled : .failed,
+                    level: cancelled ? .info : .error,
+                    code: cancelled ? .none : .unknown,
                     correlationID: correlationID,
                     durationMilliseconds: Self.diagnosticsDurationMilliseconds(since: startedAt)
                 )
@@ -1137,12 +1291,20 @@ extension AlphaBridge {
         var headWritten = false
 
         attemptLoop: for attempt in 1...maxUpstreamAttempts {
+            if Task.isCancelled {
+                recordFinal(outcome: .cancelled, level: .info, code: .none, count: attempt)
+                throw CancellationError()
+            }
             let attemptStartedAt = Date()
             wireLog("attempt \(attempt)/\(maxUpstreamAttempts)")
             let resp: HTTPClientResponse
             do {
                 resp = try await httpClient.execute(request, timeout: .seconds(600))
             } catch {
+                if Self.isCancellation(error) {
+                    recordFinal(outcome: .cancelled, level: .info, code: .none, count: attempt)
+                    throw CancellationError()
+                }
                 wireLog("attempt \(attempt) transport failure")
                 let transportCode = DiagnosticCode.classify(error)
                 if attempt < maxUpstreamAttempts {
@@ -1156,7 +1318,12 @@ extension AlphaBridge {
                         durationMilliseconds: Self.diagnosticsDurationMilliseconds(since: attemptStartedAt),
                         count: attempt
                     )
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 300_000_000)
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(attempt) * 300_000_000)
+                    } catch {
+                        recordFinal(outcome: .cancelled, level: .info, code: .none, count: attempt)
+                        throw CancellationError()
+                    }
                     continue attemptLoop
                 }
                 recordFinal(outcome: .failed, level: .error, code: transportCode, status: 502, count: attempt)
@@ -1171,9 +1338,18 @@ extension AlphaBridge {
 
             if resp.status != .ok {
                 var collected = ByteBuffer()
-                for try await chunk in resp.body {
-                    collected.writeImmutableBuffer(chunk)
-                    if collected.readableBytes > 64 * 1024 { break }
+                do {
+                    for try await chunk in resp.body {
+                        try Task.checkCancellation()
+                        collected.writeImmutableBuffer(chunk)
+                        if collected.readableBytes > 64 * 1024 { break }
+                    }
+                } catch {
+                    if Self.isCancellation(error) {
+                        recordFinal(outcome: .cancelled, level: .info, code: .none, count: attempt)
+                        throw CancellationError()
+                    }
+                    throw error
                 }
                 let detail = String(buffer: collected)
                 wireLog("attempt \(attempt) upstream status \(resp.status.code)")
@@ -1191,7 +1367,12 @@ extension AlphaBridge {
                         durationMilliseconds: Self.diagnosticsDurationMilliseconds(since: attemptStartedAt),
                         count: attempt
                     )
-                    try? await Task.sleep(nanoseconds: UInt64(attempt) * 300_000_000)
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(attempt) * 300_000_000)
+                    } catch {
+                        recordFinal(outcome: .cancelled, level: .info, code: .none, count: attempt)
+                        throw CancellationError()
+                    }
                     continue attemptLoop
                 }
                 recordFinal(
@@ -1211,27 +1392,47 @@ extension AlphaBridge {
 
             if !wantsStream {
                 var whole = ByteBuffer()
-                for try await chunk in resp.body {
-                    whole.writeImmutableBuffer(chunk)
-                    if whole.readableBytes > maxBodyBytes { break }
+                do {
+                    for try await chunk in resp.body {
+                        try Task.checkCancellation()
+                        whole.writeImmutableBuffer(chunk)
+                        if whole.readableBytes > maxBodyBytes { break }
+                    }
+                } catch {
+                    if Self.isCancellation(error) {
+                        recordFinal(outcome: .cancelled, level: .info, code: .none, count: attempt)
+                        throw CancellationError()
+                    }
+                    throw error
                 }
-                let text = String(buffer: whole)
-                for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
-                    translator.process(Array(raw.utf8))
+                let wholeData = Data(buffer: whole)
+                if let object = try? JSONSerialization.jsonObject(with: wholeData) as? [String: Any] {
+                    translator.processChatCompletionObject(object)
+                } else {
+                    let text = String(decoding: wholeData, as: UTF8.self)
+                    for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+                        translator.process(Array(raw.utf8))
+                    }
+                    if !translator.finished { translator.finish() }
                 }
-                if !translator.finished { translator.finish() }
                 if translator.failed {
                     recordFinal(outcome: .failed, level: .error, code: .unknown, status: 502, count: attempt)
-                    try await writeFailedEvent(outbound, code: "upstream_error", message: translator.failureMessage ?? "Free-model upstream failed")
+                    try await writeHTTPError(
+                        outbound,
+                        status: .badGateway,
+                        code: translator.failureCode ?? "upstream_error",
+                        message: translator.failureMessage ?? "Free-model upstream failed"
+                    )
                     return
                 }
                 let responseObj = AlphaBridge.responseObject(
                     id: translator.responseID,
                     createdAt: translator.createdAt,
                     model: entry.modelID,
-                    status: "completed",
+                    status: translator.terminalStatus,
                     output: translator.orderedOutputItemsPublic(),
-                    usage: translator.usage.map { AlphaBridge.usageDict(fromChatUsage: $0) }
+                    usage: translator.usage.map { AlphaBridge.usageDict(fromChatUsage: $0) },
+                    incompleteDetails: translator.incompleteDetails
                 )
                 var jsonHeaders = HTTPHeaders()
                 jsonHeaders.add(name: "Content-Type", value: "application/json")
@@ -1242,7 +1443,7 @@ extension AlphaBridge {
                 if let usage = translator.usage {
                     let sample = AlphaBridge.usageSample(model: entry.modelID, fromChatUsage: usage)
                     await sink.handle(ProxyEvent(kind: .usage, from: "alpha", to: nil, limit: nil, resetAt: nil, usage: sample))
-                    await BridgedUsageStore.shared.record(
+                    await bridgedUsageStore.record(
                         modelID: entry.modelID,
                         inputTokens: sample.inputTokens,
                         cachedInputTokens: sample.cachedInputTokens,
@@ -1264,46 +1465,140 @@ extension AlphaBridge {
                 try await outbound.write(.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers)))
             }
             if attempt > 1 {
-                translator = AlphaSSETranslator(model: entry.modelID)
+                translator = AlphaSSETranslator(
+                    model: entry.modelID,
+                    customTools: customToolNames,
+                    toolNamespaces: toolNamespaces,
+                    toolOriginalNames: toolOriginalNames
+                )
             }
 
-            var tail = Data()
-            for try await chunk in resp.body {
-                tail += translator.feed(chunk)
-                if translator.failed {
-                    let promptTooLong = isPromptLengthFailure(
-                        code: translator.failureCode ?? "",
-                        message: translator.failureMessage
-                    )
-                    // A prompt-length rejection before any client-visible output is
-                    // backend-specific: a fresh connection may land elsewhere.
-                    if promptTooLong && !translator.emittedVisibleOutput && attempt < maxUpstreamAttempts {
-                        diagnosticsLog.record(
-                            component: .alpha,
-                            operation: .request,
-                            outcome: .retrying,
-                            level: .warning,
-                            code: .invalidInput,
-                            correlationID: correlationID,
-                            durationMilliseconds: Self.diagnosticsDurationMilliseconds(since: attemptStartedAt),
-                            count: attempt
+            let loopState = StreamLoopState(translator: translator)
+            let graceBox = TrailingFinishGraceBox()
+            let readerTask = Task<Void, Error> {
+                for try await chunk in resp.body {
+                    try Task.checkCancellation()
+                    loopState.tail += loopState.translator.feed(chunk)
+                    if loopState.translator.failed {
+                        let promptTooLong = isPromptLengthFailure(
+                            code: loopState.translator.failureCode ?? "",
+                            message: loopState.translator.failureMessage
                         )
-                        continue attemptLoop
+                        // A prompt-length rejection before any client-visible output is
+                        // backend-specific: a fresh connection may land elsewhere.
+                        if promptTooLong && !loopState.translator.emittedVisibleOutput && attempt < maxUpstreamAttempts && !Task.isCancelled {
+                            diagnosticsLog.record(
+                                component: .alpha,
+                                operation: .request,
+                                outcome: .retrying,
+                                level: .warning,
+                                code: .invalidInput,
+                                correlationID: correlationID,
+                                durationMilliseconds: Self.diagnosticsDurationMilliseconds(since: attemptStartedAt),
+                                count: attempt
+                            )
+                            loopState.shouldRetryPromptLength = true
+                            break
+                        }
+                        break
                     }
-                    break
+                    if !loopState.tail.isEmpty {
+                        try await outbound.write(.body(.byteBuffer(ByteBuffer(bytes: Array(loopState.tail)))))
+                        if loopState.translator.finished && !loopState.translator.failed {
+                            loopState.terminalEventDelivered = true
+                        }
+                        loopState.tail.removeAll(keepingCapacity: true)
+                    }
+                    if loopState.translator.finished {
+                        graceBox.cancel()
+                        break
+                    }
+                    if loopState.translator.hasTerminalFinishReason {
+                        graceBox.armIfNeeded(grace: trailingFinishGrace)
+                    }
                 }
-                if !tail.isEmpty {
-                    try await outbound.write(.body(.byteBuffer(ByteBuffer(bytes: Array(tail)))))
-                    tail.removeAll(keepingCapacity: true)
+            }
+            graceBox.attach(readerTask: readerTask)
+            var readerError: Error?
+            do {
+                try await withTaskCancellationHandler {
+                    try await readerTask.value
+                } onCancel: {
+                    graceBox.cancel()
+                    readerTask.cancel()
                 }
+            } catch {
+                readerError = error
+            }
+            graceBox.cancel()
+
+            translator = loopState.translator
+            var tail = loopState.tail
+            var terminalEventDelivered = loopState.terminalEventDelivered
+            let shouldRetryPromptLength = loopState.shouldRetryPromptLength
+
+            if let error = readerError {
+                if graceBox.didExpire && !Task.isCancelled {
+                    // Upstream sent finish_reason and stayed open past the trailing-usage grace
+                    // window; finalize cleanly below and release the upstream body.
+                } else if terminalEventDelivered, Self.isCancellation(error) {
+                    if let usage = translator.usage {
+                        let sample = AlphaBridge.usageSample(model: entry.modelID, fromChatUsage: usage)
+                        await sink.handle(ProxyEvent(kind: .usage, from: "alpha", to: nil, limit: nil, resetAt: nil, usage: sample))
+                        await bridgedUsageStore.record(
+                            modelID: entry.modelID,
+                            inputTokens: sample.inputTokens,
+                            cachedInputTokens: sample.cachedInputTokens,
+                            cacheWriteInputTokens: sample.cacheWriteInputTokens,
+                            outputTokens: sample.outputTokens,
+                            cachedInputPresence: sample.cachedInputPresence,
+                            cacheWriteInputPresence: sample.cacheWriteInputPresence
+                        )
+                    }
+                    recordFinal(outcome: .succeeded, status: 200, count: attempt)
+                    throw CancellationError()
+                } else if Self.isCancellation(error) {
+                    recordFinal(outcome: .cancelled, level: .info, code: .none, count: attempt)
+                    throw CancellationError()
+                } else {
+                    throw error
+                }
+            }
+            if shouldRetryPromptLength {
+                continue attemptLoop
+            }
+            if Task.isCancelled {
+                if terminalEventDelivered {
+                    if let usage = translator.usage {
+                        let sample = AlphaBridge.usageSample(model: entry.modelID, fromChatUsage: usage)
+                        await sink.handle(ProxyEvent(kind: .usage, from: "alpha", to: nil, limit: nil, resetAt: nil, usage: sample))
+                        await bridgedUsageStore.record(
+                            modelID: entry.modelID,
+                            inputTokens: sample.inputTokens,
+                            cachedInputTokens: sample.cachedInputTokens,
+                            cacheWriteInputTokens: sample.cacheWriteInputTokens,
+                            outputTokens: sample.outputTokens,
+                            cachedInputPresence: sample.cachedInputPresence,
+                            cacheWriteInputPresence: sample.cacheWriteInputPresence
+                        )
+                    }
+                    recordFinal(outcome: .succeeded, status: 200, count: attempt)
+                } else {
+                    recordFinal(outcome: .cancelled, level: .info, code: .none, count: attempt)
+                }
+                throw CancellationError()
             }
 
             tail += translator.finishFeed()
             if !translator.finished && !translator.failed {
-                translator.fail(errorObject: [
-                    "code": "upstream_stream_ended",
-                    "message": "Free-model stream ended before completion",
-                ])
+                if translator.hasTerminalFinishReason {
+                    translator.finish()
+                } else {
+                    translator.fail(errorObject: [
+                        "code": "upstream_stream_ended",
+                        "message": "Free-model stream ended before completion",
+                    ])
+                }
                 tail += translator.finishFeed()
             } else if !translator.finished {
                 translator.finish()
@@ -1315,13 +1610,22 @@ extension AlphaBridge {
             }
             if !tail.isEmpty {
                 try await outbound.write(.body(.byteBuffer(ByteBuffer(bytes: Array(tail)))))
+                if translator.finished && !translator.failed {
+                    terminalEventDelivered = true
+                }
             }
-            try await outbound.write(.end(nil))
+            do {
+                try await outbound.write(.end(nil))
+            } catch {
+                if !terminalEventDelivered {
+                    throw error
+                }
+            }
 
             if let usage = translator.usage {
                 let sample = AlphaBridge.usageSample(model: entry.modelID, fromChatUsage: usage)
                 await sink.handle(ProxyEvent(kind: .usage, from: "alpha", to: nil, limit: nil, resetAt: nil, usage: sample))
-                await BridgedUsageStore.shared.record(
+                await bridgedUsageStore.record(
                     modelID: entry.modelID,
                     inputTokens: sample.inputTokens,
                     cachedInputTokens: sample.cachedInputTokens,
@@ -1338,6 +1642,71 @@ extension AlphaBridge {
             }
             return
         }
+    }
+
+    private final class StreamLoopState: @unchecked Sendable {
+        var translator: AlphaSSETranslator
+        var tail = Data()
+        var terminalEventDelivered = false
+        var shouldRetryPromptLength = false
+
+        init(translator: AlphaSSETranslator) {
+            self.translator = translator
+        }
+    }
+
+    private final class TrailingFinishGraceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var expired = false
+        private var cancelled = false
+        private var readerTask: Task<Void, Error>?
+        private var timer: Task<Void, Never>?
+
+        var didExpire: Bool { lock.withLock { expired } }
+
+        func attach(readerTask: Task<Void, Error>) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                self.readerTask = readerTask
+                return expired || cancelled
+            }
+            if shouldCancel {
+                readerTask.cancel()
+            }
+        }
+
+        func armIfNeeded(grace: Duration) {
+            lock.withLock {
+                guard timer == nil, !expired, !cancelled else { return }
+                timer = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: grace)
+                    } catch {
+                        return
+                    }
+                    guard let self else { return }
+                    let target = self.lock.withLock { () -> Task<Void, Error>? in
+                        guard !self.cancelled, !self.expired else { return nil }
+                        self.expired = true
+                        return self.readerTask
+                    }
+                    target?.cancel()
+                }
+            }
+        }
+
+        func cancel() {
+            let existingTimer = lock.withLock { () -> Task<Void, Never>? in
+                cancelled = true
+                let t = timer
+                timer = nil
+                return t
+            }
+            existingTimer?.cancel()
+        }
+    }
+
+    static func isCancellation(_ error: Error) -> Bool {
+        Task.isCancelled || error is CancellationError || (error as? HTTPClientError) == .cancelled
     }
 
     private static func diagnosticsDurationMilliseconds(since start: Date, at end: Date = Date()) -> Int {
@@ -1400,17 +1769,33 @@ extension AlphaBridge {
 
 /// Minimal runtime binding to libzstd for request-body inflation. Resolves the
 /// library through dlopen at first use (Homebrew or system paths) so the package
-/// carries no hard dependency; hosts without libzstd simply skip bridged-model
-/// detection for compressed bodies and fall through to account routing.
+/// carries no hard dependency. Hosts without libzstd fail closed on zstd candidate
+/// bodies whenever bridged models are active so bridged routing and body limits
+/// cannot be bypassed.
 enum ZstdRuntime {
+    static func hasValidMagic(_ data: Data) -> Bool {
+        data.count > 4 && data.starts(with: [0x28, 0xB5, 0x2F, 0xFD])
+    }
+    enum DecompressResult: Equatable {
+        case decompressed(Data)
+        case tooLarge
+        case invalidFrame
+        case runtimeUnavailable
+    }
+
     private typealias DecompressFn = @convention(c) (UnsafeMutableRawPointer?, Int, UnsafePointer<UInt8>, Int) -> Int
     private typealias FrameSizeFn = @convention(c) (UnsafePointer<UInt8>, Int) -> UInt64
     private typealias IsErrorFn = @convention(c) (Int) -> UInt32
+    private typealias ErrorNameFn = @convention(c) (Int) -> UnsafePointer<CChar>?
+
+    private static let contentSizeUnknown: UInt64 = UInt64.max
+    private static let contentSizeError: UInt64 = UInt64.max - 1
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var decompressFn: DecompressFn?
     nonisolated(unsafe) private static var frameSizeFn: FrameSizeFn?
     nonisolated(unsafe) private static var isErrorFn: IsErrorFn?
+    nonisolated(unsafe) private static var errorNameFn: ErrorNameFn?
     nonisolated(unsafe) private static var resolved = false
 
     private static func resolve() {
@@ -1437,23 +1822,41 @@ enum ZstdRuntime {
             decompressFn = unsafeBitCast(d, to: DecompressFn.self)
             frameSizeFn = unsafeBitCast(f, to: FrameSizeFn.self)
             isErrorFn = unsafeBitCast(e, to: IsErrorFn.self)
+            if let nameSym = dlsym(handle, "ZSTD_getErrorName") {
+                errorNameFn = unsafeBitCast(nameSym, to: ErrorNameFn.self)
+            }
             return
         }
     }
 
     static func decompress(_ data: Data, maxCapacity: Int = AlphaBridge.maxBodyBytes) -> Data? {
-        resolve()
-        guard let decompressFn, let frameSizeFn, let isErrorFn else { return nil }
-        guard data.count > 4, data.starts(with: [0x28, 0xB5, 0x2F, 0xFD]) else { return nil }
+        if case let .decompressed(output) = decompressResult(data, maxCapacity: maxCapacity) {
+            return output
+        }
+        return nil
+    }
 
-        var declared = data.withUnsafeBytes { raw -> UInt64 in
-            guard let base = raw.baseAddress else { return 0 }
+    static func decompressResult(_ data: Data, maxCapacity: Int = AlphaBridge.maxBodyBytes) -> DecompressResult {
+        guard hasValidMagic(data) else { return .invalidFrame }
+        resolve()
+        guard let decompressFn, let frameSizeFn, let isErrorFn else { return .runtimeUnavailable }
+
+        let declared = data.withUnsafeBytes { raw -> UInt64 in
+            guard let base = raw.baseAddress else { return contentSizeError }
             return frameSizeFn(base.assumingMemoryBound(to: UInt8.self), data.count)
         }
-        if declared == UInt64.max || declared == 0xFFFFFFFFFFFFFFFF {
-            declared = UInt64(data.count) * 8
+        if declared == contentSizeError {
+            return .invalidFrame
         }
-        var capacity = Int(clamping: declared)
+        if declared != contentSizeUnknown && declared > UInt64(max(0, maxCapacity)) {
+            return .tooLarge
+        }
+        var capacity: Int
+        if declared == contentSizeUnknown {
+            capacity = min(maxCapacity, max(data.count * 8, 1024))
+        } else {
+            capacity = Int(clamping: declared)
+        }
         if capacity <= 0 || capacity > maxCapacity { capacity = maxCapacity }
 
         while true {
@@ -1472,10 +1875,16 @@ enum ZstdRuntime {
             }
             if isErrorFn(written) == 0, written >= 0 {
                 output.removeSubrange(written..<output.count)
-                return output
+                return .decompressed(output)
             }
-            // ZSTD_error_dstSize_tooSmall -> grow once toward maxCapacity, then give up.
-            if capacity >= maxCapacity { return nil }
+            let errorName = errorNameFn?(written).map { String(cString: $0).lowercased() } ?? ""
+            let isDstTooSmall = errorName.contains("destination buffer is too small")
+            guard isDstTooSmall || errorName.isEmpty else {
+                return .invalidFrame
+            }
+            if capacity >= maxCapacity {
+                return isDstTooSmall ? .tooLarge : .invalidFrame
+            }
             capacity = min(maxCapacity, capacity * 2)
         }
     }

@@ -26,6 +26,14 @@ public struct BridgedModelCapabilities: Codable, Sendable, Equatable {
     public var inputModalities: [String]?
     /// Whether upstream reports zero input and output text token cost.
     public var isFreeCost: Bool?
+    /// Wire APIs explicitly advertised by upstream for this model (e.g. `["chat-completions"]`, `["responses"]`).
+    /// `nil` means the catalog did not declare per-API capability metadata.
+    public var supportedAPIs: [String]?
+
+    public var supportsChatCompletions: Bool? {
+        guard let supportedAPIs, !supportedAPIs.isEmpty else { return nil }
+        return supportedAPIs.contains("chat-completions")
+    }
 
     public init(
         modelType: String? = nil,
@@ -35,7 +43,8 @@ public struct BridgedModelCapabilities: Codable, Sendable, Equatable {
         supportsReasoningEffortUpdates: Bool? = nil,
         contextWindow: Int? = nil,
         inputModalities: [String]? = nil,
-        isFreeCost: Bool? = nil
+        isFreeCost: Bool? = nil,
+        supportedAPIs: [String]? = nil
     ) {
         self.modelType = modelType
         self.reasoningSupported = reasoningSupported
@@ -45,6 +54,7 @@ public struct BridgedModelCapabilities: Codable, Sendable, Equatable {
         self.contextWindow = contextWindow
         self.inputModalities = inputModalities
         self.isFreeCost = isFreeCost
+        self.supportedAPIs = supportedAPIs
     }
 }
 
