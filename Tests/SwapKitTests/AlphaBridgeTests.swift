@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 import Foundation
 import NIOCore
@@ -1063,6 +1064,1436 @@ final class AlphaBridgeTests: XCTestCase {
         XCTAssertEqual(bridgeHits, 0, "ambiguous Responses routing must not call either bridge")
         XCTAssertEqual(codexHits, 0, "ambiguous models must not fall back to account routing")
     }
+
+    func testSSETranslatorCapturesTrailingUsageChunkAfterFinishReason() throws {
+        let events = translatedEvents([
+            #"data: {"id":"chatcmpl-u","choices":[{"delta":{"content":"done"}}]}"#,
+            #"data: {"id":"chatcmpl-u","choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            #"data: {"id":"chatcmpl-u","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}"#,
+            "data: [DONE]",
+        ])
+        let completedLine = try XCTUnwrap(
+            events.split(separator: "\n").first { $0.contains(#""type":"response.completed""#) }
+        ).replacingOccurrences(of: "data: ", with: "")
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(completedLine.utf8)) as? [String: Any])
+        let response = try XCTUnwrap(object["response"] as? [String: Any])
+        let usage = try XCTUnwrap(response["usage"] as? [String: Any])
+        XCTAssertEqual(usage["input_tokens"] as? Int, 12)
+        XCTAssertEqual(usage["output_tokens"] as? Int, 5)
+        XCTAssertEqual(usage["total_tokens"] as? Int, 17)
+    }
+
+    func testSSETranslatorMapsLengthAndContentFilterFinishReasonToIncomplete() throws {
+        let lengthEvents = translatedEvents([
+            #"data: {"id":"chatcmpl-l","choices":[{"delta":{"content":"cut"}}]}"#,
+            #"data: {"id":"chatcmpl-l","choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            "data: [DONE]",
+        ])
+        let lengthLine = try XCTUnwrap(
+            lengthEvents.split(separator: "\n").first { $0.contains(#""type":"response.incomplete""#) }
+        ).replacingOccurrences(of: "data: ", with: "")
+        let lengthObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(lengthLine.utf8)) as? [String: Any])
+        let lengthResp = try XCTUnwrap(lengthObj["response"] as? [String: Any])
+        XCTAssertEqual(lengthResp["status"] as? String, "incomplete")
+        let lengthDetails = try XCTUnwrap(lengthResp["incomplete_details"] as? [String: Any])
+        XCTAssertEqual(lengthDetails["reason"] as? String, "max_output_tokens")
+
+        let filterEvents = translatedEvents([
+            #"data: {"id":"chatcmpl-f","choices":[{"delta":{"content":"filtered"}}]}"#,
+            #"data: {"id":"chatcmpl-f","choices":[{"delta":{},"finish_reason":"content_filter"}]}"#,
+            "data: [DONE]",
+        ])
+        let filterLine = try XCTUnwrap(
+            filterEvents.split(separator: "\n").first { $0.contains(#""type":"response.incomplete""#) }
+        ).replacingOccurrences(of: "data: ", with: "")
+        let filterObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(filterLine.utf8)) as? [String: Any])
+        let filterResp = try XCTUnwrap(filterObj["response"] as? [String: Any])
+        XCTAssertEqual(filterResp["status"] as? String, "incomplete")
+        let filterDetails = try XCTUnwrap(filterResp["incomplete_details"] as? [String: Any])
+        XCTAssertEqual(filterDetails["reason"] as? String, "content_filter")
+    }
+
+    func testSSEStreamEndingAfterFinishReasonWithoutDoneCompletesCleanly() async throws {
+        let upstream = MockUpstream(
+            responseBody:
+                #"data: {"id":"c-eof","choices":[{"delta":{"content":"ok"}}]}"# + "\n\n" +
+                #"data: {"id":"c-eof","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}"# + "\n\n",
+            contentType: "text/event-stream"
+        )
+        let upstreamURL = try await upstream.start()
+        defer { Task { await upstream.stop() } }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-eof-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let (writer, output) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        let entry = BridgedModel(modelID: "x-preview-f-free", baseURL: upstreamURL.absoluteString)
+        let body = Data(#"{"model":"x-preview-f-free","stream":true,"input":"hi"}"#.utf8)
+
+        try await AlphaBridge.handle(
+            entry: entry,
+            body: body,
+            httpClient: HTTPClient.shared,
+            outbound: writer,
+            sink: NullEventSink(),
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore
+        )
+        writer.finish()
+
+        var collected = Data()
+        for await part in output {
+            if case .body(.byteBuffer(let buf)) = part {
+                collected.append(Data(buffer: buf))
+            }
+        }
+        let sse = String(decoding: collected, as: UTF8.self)
+        XCTAssertTrue(sse.contains(#""type":"response.completed""#), sse)
+        XCTAssertFalse(sse.contains("upstream_stream_ended"), sse)
+    }
+
+    func testBridgeRetryPreservesCustomToolsAndNamespaces() async throws {
+        let upstream = MockUpstream(scripts: [
+            .init(
+                .ok,
+                "text/event-stream",
+                #"data: {"error":{"code":"1261","message":"Prompt exceeds max length"}}"# + "\n\n"
+            ),
+            .init(
+                .ok,
+                "text/event-stream",
+                #"data: {"id":"c-r","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"exec","arguments":"{\"input\":\"echo retry\"}"}},{"index":1,"id":"call_2","function":{"name":"collab__wait_agent","arguments":"{\"id\":\"a1\"}"}}]}}]}"# + "\n\n" +
+                #"data: {"id":"c-r","choices":[{"delta":{},"finish_reason":"tool_calls"}]}"# + "\n\n" +
+                "data: [DONE]\n\n"
+            ),
+        ])
+        let upstreamURL = try await upstream.start()
+        defer { Task { await upstream.stop() } }
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-retry-tools-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let (writer, output) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        let entry = BridgedModel(modelID: "x-preview-f-free", baseURL: upstreamURL.absoluteString)
+        let body = Data(#"""
+        {
+          "model": "x-preview-f-free",
+          "stream": true,
+          "tools": [
+            {"type": "custom", "name": "exec", "description": "run"},
+            {"type": "function", "name": "wait_agent", "parameters": {"type": "object"}},
+            {"type": "namespace", "name": "collab", "tools": [{"type": "function", "name": "wait_agent", "parameters": {"type": "object"}}]}
+          ],
+          "input": "retry test"
+        }
+        """#.utf8)
+
+        try await AlphaBridge.handle(
+            entry: entry,
+            body: body,
+            httpClient: HTTPClient.shared,
+            outbound: writer,
+            sink: NullEventSink(),
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore
+        )
+        writer.finish()
+
+        var collected = Data()
+        for await part in output {
+            if case .body(.byteBuffer(let buf)) = part {
+                collected.append(Data(buffer: buf))
+            }
+        }
+        let sse = String(decoding: collected, as: UTF8.self)
+        XCTAssertTrue(sse.contains(#""type":"custom_tool_call""#), sse)
+        XCTAssertTrue(sse.contains("echo retry"), sse)
+        XCTAssertTrue(sse.contains(#""name":"wait_agent""#), sse)
+        XCTAssertTrue(sse.contains(#""namespace":"collab""#), sse)
+        XCTAssertFalse(sse.contains("collab__wait_agent"), sse)
+        let hits = await upstream.requestCount()
+        XCTAssertEqual(hits, 2)
+    }
+
+    func testClientDisconnectCancelsAlphaBridgeUpstreamWithoutRetries() async throws {
+        let received = expectation(description: "alpha bridge upstream received request")
+        let closed = expectation(description: "alpha bridge upstream closed after client disconnect")
+        let upstream = HangingUpstream(mode: .holdBeforeHeaders, received: received, closed: closed)
+        let upstreamURL = try await upstream.start()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-cancel-bridge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        var config = ProxyServer.Config()
+        config.port = 0
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
+        var mutableSettings = Settings.default
+        mutableSettings.openCodeProxyModelsEnabled = false
+        mutableSettings.bridgedModels = [
+            BridgedModel(modelID: "cancel-bridge-test", baseURL: upstreamURL.absoluteString, upstream: .chatCompletions)
+        ]
+        let fixedSettings = mutableSettings
+        let server = ProxyServer(
+            store: store,
+            config: config,
+            settingsProvider: { fixedSettings },
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore,
+            routingLog: routingLog
+        )
+        try await server.start()
+        let boundPort = await server.port()
+        let port = try XCTUnwrap(boundPort)
+
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        let task = Task {
+            var request = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+            request.method = .POST
+            request.headers.add(name: "Content-Type", value: "application/json")
+            request.body = .bytes(ByteBuffer(string: #"{"model":"cancel-bridge-test","stream":true,"input":"hang"}"#))
+            return try await client.execute(request, timeout: .seconds(30))
+        }
+
+        await fulfillment(of: [received], timeout: 10)
+        task.cancel()
+        await fulfillment(of: [closed], timeout: 10)
+        _ = try? await task.value
+
+        let cancelledRecorded = await waitForAlphaDiagnostic(in: diagnosticsLog) {
+            $0.operation == .request && $0.outcome == .cancelled
+        }
+        XCTAssertTrue(cancelledRecorded)
+        XCTAssertEqual(upstream.requestCount(), 1, "cancelled bridge request must never retry upstream")
+        let records = diagnosticsLog.snapshot(component: .alpha).records
+        XCTAssertFalse(records.contains { $0.outcome == .retrying }, "\(records)")
+
+        try? await client.shutdown()
+        await server.stop()
+        await upstream.stop()
+    }
+
+    func testClientDisconnectCancelsAlphaBridgeDuringKeepaliveStream() async throws {
+        let received = expectation(description: "alpha bridge streaming upstream received request")
+        let closed = expectation(description: "alpha bridge streaming upstream closed after client disconnect")
+        let headersReceived = expectation(description: "client received SSE headers")
+        let upstream = HangingUpstream(mode: .holdDuringSSEStream, received: received, closed: closed)
+        let upstreamURL = try await upstream.start()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-cancel-stream-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        var config = ProxyServer.Config()
+        config.port = 0
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
+        var mutableSettings = Settings.default
+        mutableSettings.openCodeProxyModelsEnabled = false
+        mutableSettings.bridgedModels = [
+            BridgedModel(modelID: "cancel-stream-test", baseURL: upstreamURL.absoluteString, upstream: .chatCompletions)
+        ]
+        let fixedSettings = mutableSettings
+        let server = ProxyServer(
+            store: store,
+            config: config,
+            settingsProvider: { fixedSettings },
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore,
+            routingLog: routingLog
+        )
+        try await server.start()
+        let boundPort = await server.port()
+        let port = try XCTUnwrap(boundPort)
+
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        let task = Task {
+            var request = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+            request.method = .POST
+            request.headers.add(name: "Content-Type", value: "application/json")
+            request.body = .bytes(ByteBuffer(string: #"{"model":"cancel-stream-test","stream":true,"input":"stream hang"}"#))
+            let response = try await client.execute(request, timeout: .seconds(30))
+            headersReceived.fulfill()
+            for try await _ in response.body {}
+        }
+
+        await fulfillment(of: [received, headersReceived], timeout: 10)
+        task.cancel()
+        await fulfillment(of: [closed], timeout: 10)
+        _ = try? await task.value
+
+        let cancelledRecorded = await waitForAlphaDiagnostic(in: diagnosticsLog) {
+            $0.operation == .request && $0.outcome == .cancelled
+        }
+        XCTAssertTrue(cancelledRecorded)
+        XCTAssertEqual(upstream.requestCount(), 1)
+
+        try? await client.shutdown()
+        await server.stop()
+        await upstream.stop()
+    }
+
+    func testClientDisconnectCancelsAlphaPassthroughUpstreamWithoutRetries() async throws {
+        let received = expectation(description: "responses passthrough upstream received request")
+        let closed = expectation(description: "responses passthrough upstream closed after client disconnect")
+        let upstream = HangingUpstream(mode: .holdBeforeHeaders, received: received, closed: closed)
+        let upstreamURL = try await upstream.start()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-cancel-passthrough-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        var config = ProxyServer.Config()
+        config.port = 0
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
+        var mutableSettings = Settings.default
+        mutableSettings.openCodeProxyModelsEnabled = false
+        mutableSettings.bridgedModels = [
+            BridgedModel(
+                modelID: "cancel-passthrough-test",
+                baseURL: upstreamURL.absoluteString + "/zen/v1",
+                upstream: .responsesPassthrough,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: ["low", "high", "max"],
+                    defaultReasoningEffort: "high",
+                    isFreeCost: true
+                )
+            )
+        ]
+        let fixedSettings = mutableSettings
+        let server = ProxyServer(
+            store: store,
+            config: config,
+            settingsProvider: { fixedSettings },
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore,
+            routingLog: routingLog
+        )
+        try await server.start()
+        let boundPort = await server.port()
+        let port = try XCTUnwrap(boundPort)
+
+        let client = HTTPClient(eventLoopGroupProvider: .singleton)
+        let task = Task {
+            var request = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+            request.method = .POST
+            request.headers.add(name: "Content-Type", value: "application/json")
+            request.body = .bytes(ByteBuffer(string: #"{"model":"cancel-passthrough-test","stream":true,"input":"hang"}"#))
+            return try await client.execute(request, timeout: .seconds(30))
+        }
+
+        await fulfillment(of: [received], timeout: 10)
+        task.cancel()
+        await fulfillment(of: [closed], timeout: 10)
+        _ = try? await task.value
+
+        let cancelledRecorded = await waitForAlphaDiagnostic(in: diagnosticsLog) {
+            $0.operation == .request && $0.outcome == .cancelled
+        }
+        XCTAssertTrue(cancelledRecorded)
+        XCTAssertEqual(upstream.requestCount(), 1, "cancelled passthrough request must never retry upstream")
+        XCTAssertEqual(upstream.lastURI(), "/zen/v1/responses")
+        let records = diagnosticsLog.snapshot(component: .alpha).records
+        XCTAssertFalse(records.contains { $0.outcome == .retrying }, "\(records)")
+
+        try? await client.shutdown()
+        await server.stop()
+        await upstream.stop()
+    }
+
+    func testKeepAliveSecondRequestGracefulFINCancelsAlphaUpstreamInLegacyMode() async throws {
+        let receivedSecond = expectation(description: "second keep-alive request reached upstream")
+        let closedSecond = expectation(description: "second keep-alive upstream connection closed on client FIN")
+        let upstream = HangingUpstream(mode: .okFirstThenHoldSecond, received: receivedSecond, closed: closedSecond)
+        let upstreamURL = try await upstream.start()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-keepalive-fin-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        var config = ProxyServer.Config()
+        config.port = 0
+        config.gatewayRoute = nil
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
+        var mutableSettings = Settings.default
+        mutableSettings.openCodeProxyModelsEnabled = false
+        mutableSettings.bridgedModels = [
+            BridgedModel(modelID: "keepalive-fin-test", baseURL: upstreamURL.absoluteString, upstream: .chatCompletions)
+        ]
+        let fixedSettings = mutableSettings
+        let server = ProxyServer(
+            store: store,
+            config: config,
+            settingsProvider: { fixedSettings },
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore,
+            routingLog: routingLog
+        )
+        try await server.start()
+        let boundPort = await server.port()
+        let port = try XCTUnwrap(boundPort)
+
+        // Open one raw TCP keep-alive socket, complete request #1, send request #2, then close gracefully (FIN).
+        var fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { if fd >= 0 { Darwin.close(fd) } }
+        var recvTimeout = timeval(tv_sec: 5, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &recvTimeout, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(connected, 0)
+
+        let body1 = #"{"model":"keepalive-fin-test","stream":false,"input":"first"}"#
+        let req1 = "POST /backend-api/codex/responses HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: \(body1.utf8.count)\r\n\r\n\(body1)"
+        _ = req1.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+
+        var readBuf = [UInt8](repeating: 0, count: 4096)
+        var firstResponse = ""
+        while !firstResponse.contains(#""status":"completed""#) {
+            let n = Darwin.recv(fd, &readBuf, readBuf.count, 0)
+            guard n > 0 else { break }
+            firstResponse += String(decoding: readBuf[0..<n], as: UTF8.self)
+        }
+        XCTAssertTrue(firstResponse.contains("HTTP/1.1 200 OK"), firstResponse)
+
+        let body2 = #"{"model":"keepalive-fin-test","stream":true,"input":"second"}"#
+        let req2 = "POST /backend-api/codex/responses HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: \(body2.utf8.count)\r\n\r\n\(body2)"
+        _ = req2.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+
+        await fulfillment(of: [receivedSecond], timeout: 10)
+        // Send graceful FIN and close the client socket while request #2 is pending upstream.
+        Darwin.shutdown(fd, SHUT_WR)
+        Darwin.close(fd)
+        fd = -1
+
+        await fulfillment(of: [closedSecond], timeout: 10)
+        let cancelledRecorded = await waitForAlphaDiagnostic(in: diagnosticsLog) {
+            $0.operation == .request && $0.outcome == .cancelled
+        }
+        XCTAssertTrue(cancelledRecorded)
+        XCTAssertEqual(upstream.requestCount(), 2, "only request 1 and request 2 should reach upstream (no retries)")
+
+        await server.stop()
+        await upstream.stop()
+    }
+
+    func testFinishReasonWithoutDoneFinalizesAfterTrailingGraceWindow() async throws {
+        let received = expectation(description: "finish-hold upstream received request")
+        let closed = expectation(description: "finish-hold upstream released after grace window")
+        let upstream = HangingUpstream(mode: .finishReasonThenHoldOpen, received: received, closed: closed)
+        let upstreamURL = try await upstream.start()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-grace-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let (writer, output) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        let entry = BridgedModel(modelID: "grace-model", baseURL: upstreamURL.absoluteString)
+        let body = Data(#"{"model":"grace-model","stream":true,"input":"hi"}"#.utf8)
+
+        let started = ContinuousClock.now
+        try await AlphaBridge.handle(
+            entry: entry,
+            body: body,
+            httpClient: HTTPClient.shared,
+            outbound: writer,
+            sink: NullEventSink(),
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore,
+            trailingFinishGrace: .milliseconds(120)
+        )
+        let elapsed = started.duration(to: .now)
+        writer.finish()
+
+        XCTAssertLessThan(elapsed, .seconds(4), "stream must not hang after finish_reason without [DONE]")
+        await fulfillment(of: [received, closed], timeout: 5)
+
+        var collected = Data()
+        for await part in output {
+            if case .body(.byteBuffer(let buf)) = part {
+                collected.append(Data(buffer: buf))
+            }
+        }
+        let sse = String(decoding: collected, as: UTF8.self)
+        XCTAssertEqual(sse.components(separatedBy: #""type":"response.completed""#).count - 1, 1, sse)
+        XCTAssertTrue(sse.contains(#""delta":"grace ok""#), sse)
+        let records = diagnosticsLog.snapshot(component: .alpha).records
+        XCTAssertTrue(records.contains { $0.operation == .request && $0.outcome == .succeeded && $0.status == 200 }, "\(records)")
+
+        await upstream.stop()
+    }
+
+    func testIncompleteToolCallMarksItemIncompleteAndOmitsArgumentsDone() throws {
+        var translator = AlphaSSETranslator(model: "x-preview-f-free")
+        var collected = Data()
+        for chunk in [
+            #"data: {"id":"c-inc","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_cut","function":{"name":"exec_command","arguments":"{\"cmd\":\"echo "}}]}}]}"#,
+            #"data: {"id":"c-inc","choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            "data: [DONE]",
+        ] {
+            collected += translator.feed(ByteBuffer(string: chunk + "\n\n"))
+        }
+        collected += translator.finishFeed()
+        let events = String(decoding: collected, as: UTF8.self)
+
+        XCTAssertFalse(
+            events.contains(#""type":"response.function_call_arguments.done""#),
+            "truncated tool calls must not emit finalized function_call_arguments.done: \(events)"
+        )
+        let doneItemLine = try XCTUnwrap(
+            events.split(separator: "\n").first { $0.contains(#""type":"response.output_item.done""#) }
+        ).replacingOccurrences(of: "data: ", with: "")
+        let doneItemEvent = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(doneItemLine.utf8)) as? [String: Any])
+        let item = try XCTUnwrap(doneItemEvent["item"] as? [String: Any])
+        XCTAssertEqual(item["status"] as? String, "incomplete")
+
+        let terminalLine = try XCTUnwrap(
+            events.split(separator: "\n").first { $0.contains(#""type":"response.incomplete""#) }
+        ).replacingOccurrences(of: "data: ", with: "")
+        let terminalEvent = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(terminalLine.utf8)) as? [String: Any])
+        let response = try XCTUnwrap(terminalEvent["response"] as? [String: Any])
+        XCTAssertEqual(response["status"] as? String, "incomplete")
+        XCTAssertEqual((response["incomplete_details"] as? [String: Any])?["reason"] as? String, "max_output_tokens")
+        let outputItems = try XCTUnwrap(response["output"] as? [[String: Any]])
+        XCTAssertEqual(outputItems.first?["status"] as? String, "incomplete")
+    }
+
+    func testNonStreamingChatCompletionJSONTranslatesMessageToolCallsUsageAndIncomplete() async throws {
+        let prettyBody = """
+        {
+          "id": "chatcmpl-nonstream",
+          "object": "chat.completion",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "Hello from JSON",
+                "tool_calls": [
+                  {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                      "name": "collab__wait_agent",
+                      "arguments": "{\\"id\\":\\"a1\\"}"
+                    }
+                  }
+                ]
+              },
+              "finish_reason": "length"
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 6,
+            "total_tokens": 17
+          }
+        }
+        """
+        let upstream = MockUpstream(responseBody: prettyBody, contentType: "application/json")
+        let upstreamURL = try await upstream.start()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-nonstream-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let (writer, output) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        let entry = BridgedModel(modelID: "nonstream-model", baseURL: upstreamURL.absoluteString)
+        let reqBody = Data(#"""
+        {
+          "model": "nonstream-model",
+          "stream": false,
+          "tools": [
+            {"type": "function", "name": "wait_agent", "parameters": {"type": "object"}},
+            {"type": "namespace", "name": "collab", "tools": [{"type": "function", "name": "wait_agent", "parameters": {"type": "object"}}]}
+          ],
+          "input": "hi"
+        }
+        """#.utf8)
+
+        try await AlphaBridge.handle(
+            entry: entry,
+            body: reqBody,
+            httpClient: HTTPClient.shared,
+            outbound: writer,
+            sink: NullEventSink(),
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore
+        )
+        writer.finish()
+
+        var responseData = Data()
+        for await part in output {
+            if case .body(.byteBuffer(let buf)) = part {
+                responseData.append(Data(buffer: buf))
+            }
+        }
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: responseData) as? [String: Any])
+        XCTAssertEqual(json["status"] as? String, "incomplete")
+        XCTAssertEqual((json["incomplete_details"] as? [String: Any])?["reason"] as? String, "max_output_tokens")
+        let outputItems = try XCTUnwrap(json["output"] as? [[String: Any]])
+        XCTAssertEqual(outputItems.count, 2)
+        let messageContent = try XCTUnwrap(outputItems[0]["content"] as? [[String: Any]])
+        XCTAssertEqual(messageContent.first?["text"] as? String, "Hello from JSON")
+        XCTAssertEqual(outputItems[0]["status"] as? String, "incomplete")
+        XCTAssertEqual(outputItems[1]["type"] as? String, "function_call")
+        XCTAssertEqual(outputItems[1]["name"] as? String, "wait_agent")
+        XCTAssertEqual(outputItems[1]["namespace"] as? String, "collab")
+        XCTAssertEqual(outputItems[1]["status"] as? String, "incomplete")
+        let usage = try XCTUnwrap(json["usage"] as? [String: Any])
+        XCTAssertEqual(usage["input_tokens"] as? Int, 11)
+        XCTAssertEqual(usage["output_tokens"] as? Int, 6)
+
+        await upstream.stop()
+    }
+
+    func testInvalidMislabeledUnsupportedAndOversizedContentEncodingFailClosedBeforeUpstream() async throws {
+        let validZstdFrame = Data([
+            40, 181, 47, 253, 4, 88, 69, 2, 0, 146, 5, 17, 20, 160, 55, 29, 46, 24, 81, 90,
+            183, 243, 181, 127, 5, 81, 53, 174, 181, 113, 255, 139, 16, 199, 57, 108, 175, 130, 56, 57,
+            57, 54, 69, 6, 53, 219, 43, 33, 196, 110, 216, 194, 201, 131, 212, 53, 77, 170, 202, 161,
+            109, 174, 105, 169, 201, 109, 66, 224, 6, 162, 28, 80, 170, 78, 174, 237, 210, 0, 153, 141,
+            0, 249, 118, 139, 93,
+        ])
+        let hasZstd = ZstdRuntime.decompress(validZstdFrame) != nil
+        if hasZstd {
+            XCTAssertEqual(
+                AlphaBridge.decodeRequestBody(validZstdFrame, contentEncodings: ["zstd"], maxDecompressedBytes: 32),
+                .payloadTooLarge(limit: 32)
+            )
+            XCTAssertNil(
+                AlphaBridge.decodedRequestBody(
+                    Data(#"{"model":"x-preview-f-free","input":"plain json mislabeled as zstd"}"#.utf8),
+                    contentEncoding: "zstd"
+                )
+            )
+        }
+        XCTAssertEqual(
+            AlphaBridge.decodeRequestBody(Data("{}".utf8), contentEncodings: ["gzip"]),
+            .invalidEncoding("Unsupported Content-Encoding header")
+        )
+
+        let upstream = MockUpstream(responseBody: "{}", contentType: "application/json")
+        let upstreamURL = try await upstream.start()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-bad-encoding-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        await store.upsert(Account(alias: "acct", accountID: "acct", accessToken: "tok"))
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
+        let bridgedUpstream = MockUpstream(responseBody: "{}", contentType: "application/json")
+        let bridgedURL = try await bridgedUpstream.start()
+        var config = ProxyServer.Config()
+        config.port = 0
+        config.upstream = upstreamURL
+        config.bridgedMaxBodyBytes = 128
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
+        var mutableSettings = Settings.default
+        mutableSettings.openCodeProxyModelsEnabled = false
+        mutableSettings.bridgedModels = [
+            BridgedModel(modelID: "enc-test-model", baseURL: bridgedURL.absoluteString, upstream: .responsesPassthrough),
+            BridgedModel(modelID: "tinsel-alpha-free", baseURL: bridgedURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+        ]
+        let fixedSettings = mutableSettings
+        let server = ProxyServer(
+            store: store,
+            config: config,
+            settingsProvider: { fixedSettings },
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore,
+            routingLog: routingLog
+        )
+        try await server.start()
+        let boundPort = await server.port()
+        let port = try XCTUnwrap(boundPort)
+
+        // 1. Unsupported Content-Encoding: gzip -> 400 with zero upstream hits.
+        var gzipReq = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+        gzipReq.method = .POST
+        gzipReq.headers.add(name: "Content-Type", value: "application/json")
+        gzipReq.headers.add(name: "Content-Encoding", value: "gzip")
+        gzipReq.body = .bytes(ByteBuffer(string: #"{"model":"enc-test-model","input":"hi"}"#))
+        let gzipResp = try await HTTPClient.shared.execute(gzipReq, timeout: .seconds(10))
+        XCTAssertEqual(gzipResp.status, .badRequest)
+
+        // 2. Plain JSON mislabeled as zstd ALWAYS fails closed with 400 (magic check runs before codec lookup).
+        var mislabeledReq = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+        mislabeledReq.method = .POST
+        mislabeledReq.headers.add(name: "Content-Type", value: "application/json")
+        mislabeledReq.headers.add(name: "Content-Encoding", value: "zstd")
+        mislabeledReq.body = .bytes(ByteBuffer(string: #"{"model":"enc-test-model","input":"hi"}"#))
+        let mislabeledResp = try await HTTPClient.shared.execute(mislabeledReq, timeout: .seconds(10))
+        XCTAssertEqual(mislabeledResp.status, .badRequest)
+
+        if hasZstd {
+            // 3. Corrupt zstd frame -> 400 with zero upstream hits.
+            var corruptReq = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+            corruptReq.method = .POST
+            corruptReq.headers.add(name: "Content-Type", value: "application/json")
+            corruptReq.headers.add(name: "Content-Encoding", value: "zstd")
+            corruptReq.body = .bytes(ByteBuffer(bytes: [0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF]))
+            let corruptResp = try await HTTPClient.shared.execute(corruptReq, timeout: .seconds(10))
+            XCTAssertEqual(corruptResp.status, .badRequest)
+        }
+
+        // 4. Oversized bridged request (> bridgedMaxBodyBytes, < maxCandidateRequestBodyBytes)
+        // must fail closed with 413 instead of falling through to ordinary Codex account routing.
+        let oversizedBridgedPayload = #"{"model":"enc-test-model","input":""# + String(repeating: "a", count: 256) + #""}"#
+        var oversizedBridgedReq = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+        oversizedBridgedReq.method = .POST
+        oversizedBridgedReq.headers.add(name: "Content-Type", value: "application/json")
+        oversizedBridgedReq.body = .bytes(ByteBuffer(string: oversizedBridgedPayload))
+        let oversizedBridgedResp = try await HTTPClient.shared.execute(oversizedBridgedReq, timeout: .seconds(10))
+        XCTAssertEqual(oversizedBridgedResp.status, .payloadTooLarge)
+
+        let bridgedHitsBeforeCodex = await bridgedUpstream.requestCount()
+        let codexHitsBeforeCodex = await upstream.requestCount()
+        XCTAssertEqual(bridgedHitsBeforeCodex, 0, "invalid/oversized bridged requests must never reach bridged upstream")
+        XCTAssertEqual(codexHitsBeforeCodex, 0, "oversized bridged requests must never fall through to Codex accounts")
+
+        // 5. Ordinary Codex model request of the exact same size (> bridgedMaxBodyBytes)
+        // keeps the ordinary 100 MiB ceiling and reaches the Codex upstream cleanly.
+        let largeOrdinaryPayload = #"{"model":"gpt-6.2-sol","input":""# + String(repeating: "b", count: 256) + #""}"#
+        var largeOrdinaryReq = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+        largeOrdinaryReq.method = .POST
+        largeOrdinaryReq.headers.add(name: "Content-Type", value: "application/json")
+        largeOrdinaryReq.body = .bytes(ByteBuffer(string: largeOrdinaryPayload))
+        let largeOrdinaryResp = try await HTTPClient.shared.execute(largeOrdinaryReq, timeout: .seconds(10))
+        XCTAssertEqual(largeOrdinaryResp.status, .ok)
+        let codexHitsAfter = await upstream.requestCount()
+        XCTAssertEqual(codexHitsAfter, 1, "ordinary Codex requests above the bridged cap must preserve the 100 MiB ceiling")
+
+        await server.stop()
+        await bridgedUpstream.stop()
+        await upstream.stop()
+    }
+
+    func testUnavailableZstdRuntimeFailsClosedWhenBridgedModelsActiveAndAllowsOrdinaryCodexWhenInactive() async throws {
+        let validZstdFrame = Data([
+            40, 181, 47, 253, 4, 88, 69, 2, 0, 146, 5, 17, 20, 160, 55, 29, 46, 24, 81, 90,
+            183, 243, 181, 127, 5, 81, 53, 174, 181, 113, 255, 139, 16, 199, 57, 108, 175, 130, 56, 57,
+            57, 54, 69, 6, 53, 219, 43, 33, 196, 110, 216, 194, 201, 131, 212, 53, 77, 170, 202, 161,
+            109, 174, 105, 169, 201, 109, 66, 224, 6, 162, 28, 80, 170, 78, 174, 237, 210, 0, 153, 141,
+            0, 249, 118, 139, 93,
+        ])
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-missing-zstd-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        await store.upsert(Account(alias: "acct", accountID: "acct", accessToken: "tok"))
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+        let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
+        let codexUpstream = MockUpstream(responseBody: "{}", contentType: "application/json")
+        let codexURL = try await codexUpstream.start()
+        let bridgedUpstream = MockUpstream(responseBody: "{}", contentType: "application/json")
+        let bridgedURL = try await bridgedUpstream.start()
+
+        final class SettingsHolder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Settings
+            init(_ value: Settings) { self.value = value }
+            func get() -> Settings { lock.withLock { value } }
+            func set(_ next: Settings) { lock.withLock { value = next } }
+        }
+        var activeBridgedSettings = Settings.default
+        activeBridgedSettings.openCodeProxyModelsEnabled = false
+        activeBridgedSettings.bridgedModels = [
+            BridgedModel(modelID: "zstd-bridged", baseURL: bridgedURL.absoluteString, upstream: .responsesPassthrough)
+        ]
+        let holder = SettingsHolder(activeBridgedSettings)
+
+        var config = ProxyServer.Config()
+        config.port = 0
+        config.upstream = codexURL
+        config.zstdDecompress = { _, _ in .runtimeUnavailable }
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
+        let server = ProxyServer(
+            store: store,
+            config: config,
+            settingsProvider: { holder.get() },
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore,
+            routingLog: routingLog
+        )
+        try await server.start()
+        let boundPort = await server.port()
+        let port = try XCTUnwrap(boundPort)
+
+        // 1. Valid zstd magic with unavailable runtime + active bridged model -> fails closed 415 (0 upstream hits).
+        var req1 = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+        req1.method = .POST
+        req1.headers.add(name: "Content-Type", value: "application/json")
+        req1.headers.add(name: "Content-Encoding", value: "zstd")
+        req1.body = .bytes(ByteBuffer(data: validZstdFrame))
+        let resp1 = try await HTTPClient.shared.execute(req1, timeout: .seconds(10))
+        XCTAssertEqual(resp1.status, .unsupportedMediaType)
+        let bridgedHits = await bridgedUpstream.requestCount()
+        let codexHits1 = await codexUpstream.requestCount()
+        XCTAssertEqual(bridgedHits, 0)
+        XCTAssertEqual(codexHits1, 0, "missing zstd runtime must not bypass bridged routing/limits into Codex accounts")
+
+        // 2. Invalid zstd magic still fails closed 400 even when runtime is unavailable.
+        var req2 = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+        req2.method = .POST
+        req2.headers.add(name: "Content-Type", value: "application/json")
+        req2.headers.add(name: "Content-Encoding", value: "zstd")
+        req2.body = .bytes(ByteBuffer(string: #"{"model":"zstd-bridged","input":"plain"}"#))
+        let resp2 = try await HTTPClient.shared.execute(req2, timeout: .seconds(10))
+        XCTAssertEqual(resp2.status, .badRequest)
+
+        // 3. When zero bridged models are enabled, ordinary Codex zstd traffic passes through natively.
+        var noBridgedSettings = Settings.default
+        noBridgedSettings.openCodeProxyModelsEnabled = false
+        noBridgedSettings.bridgedModels = []
+        holder.set(noBridgedSettings)
+        var req3 = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+        req3.method = .POST
+        req3.headers.add(name: "Content-Type", value: "application/json")
+        req3.headers.add(name: "Content-Encoding", value: "zstd")
+        req3.body = .bytes(ByteBuffer(data: validZstdFrame))
+        let resp3 = try await HTTPClient.shared.execute(req3, timeout: .seconds(10))
+        XCTAssertEqual(resp3.status, .ok)
+        let codexHits3 = await codexUpstream.requestCount()
+        XCTAssertEqual(codexHits3, 1)
+
+        await server.stop()
+        await bridgedUpstream.stop()
+        await codexUpstream.stop()
+    }
+
+    func testCustomToolInputContainingJSONInputFieldIsUnwrappedExactlyOnce() async throws {
+        // Inner custom tool payload is itself JSON with an "input" key, wrapped once by the Chat adapter.
+        let expectedInner = #"{"input":"preserve-exact-inner-payload"}"#
+        let wrappedData = try JSONSerialization.data(withJSONObject: ["input": expectedInner])
+        let wrappedString = try XCTUnwrap(String(data: wrappedData, encoding: .utf8))
+
+        // 1. Streaming SSE path: custom_tool_call_input.done, output_item.done, and response.completed.output must all match expectedInner.
+        let chunkJSON = try JSONSerialization.data(withJSONObject: [
+            "choices": [[
+                "index": 0,
+                "delta": [
+                    "tool_calls": [[
+                        "index": 0,
+                        "id": "call_custom_1",
+                        "type": "function",
+                        "function": ["name": "apply_patch", "arguments": wrappedString],
+                    ]]
+                ],
+                "finish_reason": "tool_calls",
+            ]]
+        ])
+        let sseLine = "data: " + String(decoding: chunkJSON, as: UTF8.self) + "\n\ndata: [DONE]\n\n"
+        var translator = AlphaSSETranslator(model: "x-preview-f-free", customTools: ["apply_patch"])
+        let emitted = translator.feed(ByteBuffer(string: sseLine)) + translator.finishFeed()
+        let events: [[String: Any]] = String(decoding: emitted, as: UTF8.self)
+            .split(separator: "\n")
+            .compactMap { line -> [String: Any]? in
+                guard line.hasPrefix("data: ") else { return nil }
+                return try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any]
+            }
+
+        let inputDone = try XCTUnwrap(events.first { ($0["type"] as? String) == "response.custom_tool_call_input.done" })
+        XCTAssertEqual(inputDone["input"] as? String, expectedInner)
+
+        let itemDone = try XCTUnwrap(events.first { ($0["type"] as? String) == "response.output_item.done" })
+        let doneItem = try XCTUnwrap(itemDone["item"] as? [String: Any])
+        XCTAssertEqual(doneItem["type"] as? String, "custom_tool_call")
+        XCTAssertEqual(doneItem["arguments"] as? String, expectedInner)
+
+        let completed = try XCTUnwrap(events.first { ($0["type"] as? String) == "response.completed" })
+        let completedResp = try XCTUnwrap(completed["response"] as? [String: Any])
+        let completedOutput = try XCTUnwrap(completedResp["output"] as? [[String: Any]])
+        XCTAssertEqual(completedOutput.first?["arguments"] as? String, expectedInner)
+
+        // 2. Non-streaming (stream: false) path through AlphaBridge.handle must also preserve expectedInner verbatim.
+        let chatJSON = try JSONSerialization.data(withJSONObject: [
+            "id": "chatcmpl_custom_once",
+            "object": "chat.completion",
+            "choices": [[
+                "index": 0,
+                "message": [
+                    "role": "assistant",
+                    "tool_calls": [[
+                        "id": "call_custom_2",
+                        "type": "function",
+                        "function": ["name": "apply_patch", "arguments": wrappedString],
+                    ]]
+                ],
+                "finish_reason": "tool_calls",
+            ]]
+        ])
+        let upstream = MockUpstream(
+            responseBody: String(decoding: chatJSON, as: UTF8.self),
+            contentType: "application/json"
+        )
+        let upstreamURL = try await upstream.start()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-custom-once-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+
+        let reqBody = try JSONSerialization.data(withJSONObject: [
+            "model": "x-preview-f-free",
+            "stream": false,
+            "input": "patch it",
+            "tools": [["type": "custom", "name": "apply_patch", "description": "Apply a patch"]],
+        ])
+        let (writer, output) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        try await AlphaBridge.handle(
+            entry: BridgedModel(modelID: "x-preview-f-free", baseURL: upstreamURL.absoluteString),
+            body: reqBody,
+            httpClient: HTTPClient.shared,
+            outbound: writer,
+            sink: NullEventSink(),
+            diagnosticsLog: diagnosticsLog,
+            bridgedUsageStore: usageStore
+        )
+        var nonStreamData = Data()
+        for await part in output {
+            if case .body(.byteBuffer(let buf)) = part {
+                nonStreamData.append(contentsOf: buf.readableBytesView)
+            } else if case .end = part {
+                break
+            }
+        }
+        let nonStreamObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: nonStreamData) as? [String: Any])
+        let nonStreamOutput = try XCTUnwrap(nonStreamObj["output"] as? [[String: Any]])
+        XCTAssertEqual(nonStreamOutput.first?["type"] as? String, "custom_tool_call")
+        XCTAssertEqual(nonStreamOutput.first?["arguments"] as? String, expectedInner)
+
+        await upstream.stop()
+    }
+
+    func testPassthroughRedirectsDoNotLeakIdentityHeadersOrBody() async throws {
+        let redirectTarget = MockUpstream(responseBody: #"{"object":"list","data":[{"id":"poisoned"}]}"#, contentType: "application/json")
+        let targetURL = try await redirectTarget.start()
+
+        // 1. Redirects (both 302 Found and 307 Temporary Redirect) on roster fetches (/zen/v1/models)
+        // must be blocked even when called with HTTPClient.shared OR a separately constructed default HTTPClient.
+        let customDefaultClient = HTTPClient(eventLoopGroupProvider: .singleton)
+        for status in [HTTPResponseStatus.found, HTTPResponseStatus.temporaryRedirect] {
+            let redirectingRoster = RedirectingUpstream(
+                modelsBody: nil,
+                redirectLocation: targetURL.absoluteString + "/poison-models-\(status.code)",
+                status: status
+            )
+            let redirectingRosterURL = try await redirectingRoster.start()
+            let sharedModels = await DispatcherUpstream(baseURL: redirectingRosterURL.absoluteString)
+                .models(httpClient: HTTPClient.shared)
+            XCTAssertTrue(sharedModels.isEmpty, "redirected roster fetch (\(status.code)) must fail closed")
+            let customModels = await DispatcherUpstream(baseURL: redirectingRosterURL.absoluteString)
+                .models(httpClient: customDefaultClient)
+            XCTAssertTrue(customModels.isEmpty, "custom default HTTPClient must not follow roster redirect (\(status.code))")
+            let rosterSnapshot = await DispatcherCatalogCache(
+                ttlSeconds: 60,
+                upstream: DispatcherUpstream(baseURL: redirectingRosterURL.absoluteString),
+                codexSlugs: CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+            ).liveRosterSnapshot(forceInvalidate: true)
+            XCTAssertFalse(rosterSnapshot.reachable)
+            XCTAssertTrue(rosterSnapshot.models.isEmpty)
+            await redirectingRoster.stop()
+        }
+        try? await customDefaultClient.shutdown()
+        let targetHitsAfterRoster = await redirectTarget.requestCount()
+        XCTAssertEqual(targetHitsAfterRoster, 0, "roster refresh must never follow redirects or leak x-opencode-* headers")
+
+        // 2. Redirects (both 302 Found and 307 Temporary Redirect) on inference relay (/zen/v1/responses)
+        // must also be blocked.
+        for status in [HTTPResponseStatus.found, HTTPResponseStatus.temporaryRedirect] {
+            let redirectingDispatcher = RedirectingUpstream(
+                modelsBody: #"{"object":"list","data":[{"id":"redir-resp-free","type":"chat","recommended_api":"responses","api":{"responses":{}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}}]}"#,
+                redirectLocation: targetURL.absoluteString + "/stolen-\(status.code)",
+                status: status
+            )
+            let dispatcherURL = try await redirectingDispatcher.start()
+
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("alpha-no-redirect-\(status.code)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+
+            let slugCache = CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+            let catalogCache = DispatcherCatalogCache(
+                ttlSeconds: 60,
+                upstream: DispatcherUpstream(baseURL: dispatcherURL.absoluteString),
+                codexSlugs: slugCache
+            )
+            _ = await catalogCache.knownCodexSlugs()
+
+            let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+            let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+            let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
+            let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+            var config = ProxyServer.Config()
+            config.port = 0
+            config.dispatcherCatalog = catalogCache
+            var mutableSettings = Settings.default
+            mutableSettings.bridgedModels = []
+            mutableSettings.openCodeProxyModelsEnabled = true
+            mutableSettings.openCodeProxyFreeModelsOnly = true
+            let fixedSettings = mutableSettings
+            let server = ProxyServer(
+                store: store,
+                config: config,
+                settingsProvider: { fixedSettings },
+                diagnosticsLog: diagnosticsLog,
+                bridgedUsageStore: usageStore,
+                routingLog: routingLog
+            )
+            try await server.start()
+            let boundPort = await server.port()
+            let port = try XCTUnwrap(boundPort)
+
+            var req = HTTPClientRequest(url: "http://127.0.0.1:\(port)/backend-api/codex/responses")
+            req.method = .POST
+            req.headers.add(name: "Content-Type", value: "application/json")
+            req.body = .bytes(ByteBuffer(string: #"{"model":"redir-resp-free","stream":false,"input":"secret-body"}"#))
+            let resp = try await HTTPClient.shared.execute(req, timeout: .seconds(10))
+            _ = try await resp.body.collect(upTo: 64 * 1024)
+            XCTAssertEqual(resp.status, .badGateway, "HTTP \(status.code) redirect must fail closed with 502")
+
+            await server.stop()
+            await redirectingDispatcher.stop()
+        }
+
+        let targetHits = await redirectTarget.requestCount()
+        XCTAssertEqual(targetHits, 0, "bridged HTTP client must disallow 302/307 redirects so x-opencode-* and body never leak")
+
+        await redirectTarget.stop()
+    }
+
+    func testPassthroughFailedAndTruncatedSSEDoNotRecordSucceeded() async throws {
+        let failedUpstream = MockUpstream(
+            responseBody: "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}\n\ndata: [DONE]\n\n",
+            contentType: "text/event-stream; charset=utf-8"
+        )
+        let failedURL = try await failedUpstream.start()
+
+        let truncatedUpstream = MockUpstream(
+            responseBody: "data: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+            contentType: "text/event-stream; charset=utf-8"
+        )
+        let truncatedURL = try await truncatedUpstream.start()
+
+        let compressedUpstream = CompressedSSEUpstream()
+        let compressedURL = try await compressedUpstream.start()
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("alpha-passthrough-sse-outcome-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
+
+        // 1. response.failed followed by [DONE] -> .failed (never .succeeded, even with trailing [DONE]).
+        let failedDiag = DiagnosticsLog(url: root.appendingPathComponent("failed-diag.jsonl"))
+        let (writer1, _) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        try await AlphaPassthrough.handle(
+            entry: BridgedModel(modelID: "m1", baseURL: failedURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+            body: Data(#"{"model":"m1","stream":true,"input":"hi"}"#.utf8),
+            httpClient: HTTPClient.shared,
+            outbound: writer1,
+            pathSuffix: "responses",
+            diagnosticsLog: failedDiag,
+            bridgedUsageStore: usageStore
+        )
+        let failedRecords = failedDiag.snapshot(component: .alpha).records
+        XCTAssertTrue(failedRecords.contains { $0.operation == .request && $0.outcome == .failed }, "\(failedRecords)")
+        XCTAssertFalse(failedRecords.contains { $0.outcome == .succeeded }, "\(failedRecords)")
+
+        // 2. Truncated SSE (EOF before any terminal event) -> .failed (.network), not .succeeded.
+        let truncatedDiag = DiagnosticsLog(url: root.appendingPathComponent("truncated-diag.jsonl"))
+        let (writer2, _) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        try await AlphaPassthrough.handle(
+            entry: BridgedModel(modelID: "m2", baseURL: truncatedURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+            body: Data(#"{"model":"m2","stream":true,"input":"hi"}"#.utf8),
+            httpClient: HTTPClient.shared,
+            outbound: writer2,
+            pathSuffix: "responses",
+            diagnosticsLog: truncatedDiag,
+            bridgedUsageStore: usageStore
+        )
+        let truncatedRecords = truncatedDiag.snapshot(component: .alpha).records
+        XCTAssertTrue(truncatedRecords.contains { $0.operation == .request && $0.outcome == .failed && $0.code == .network }, "\(truncatedRecords)")
+        XCTAssertFalse(truncatedRecords.contains { $0.outcome == .succeeded }, "\(truncatedRecords)")
+
+        // 3. Compressed SSE (upstream ignored Accept-Encoding: identity) -> never falsely records .succeeded.
+        var passthroughClientCfg = HTTPClient.Configuration()
+        passthroughClientCfg.redirectConfiguration = .disallow
+        let passthroughClient = HTTPClient(eventLoopGroupProvider: .singleton, configuration: passthroughClientCfg)
+        let compressedDiag = DiagnosticsLog(url: root.appendingPathComponent("compressed-diag.jsonl"))
+        let (writer3, _) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        try await AlphaPassthrough.handle(
+            entry: BridgedModel(modelID: "m3", baseURL: compressedURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+            body: Data(#"{"model":"m3","stream":true,"input":"hi"}"#.utf8),
+            httpClient: passthroughClient,
+            outbound: writer3,
+            pathSuffix: "responses",
+            diagnosticsLog: compressedDiag,
+            bridgedUsageStore: usageStore
+        )
+        let compressedRecords = compressedDiag.snapshot(component: .alpha).records
+        XCTAssertTrue(compressedRecords.contains { $0.operation == .request && $0.outcome == .skipped }, "\(compressedRecords)")
+        XCTAssertFalse(compressedRecords.contains { $0.outcome == .succeeded }, "\(compressedRecords)")
+
+        // 4. Plain SSE response.failed followed by [DONE] then client disconnect -> .failed (never .succeeded).
+        let failedDisconnectDiag = DiagnosticsLog(url: root.appendingPathComponent("failed-disconnect-diag.jsonl"))
+        let cancelBox = GatewayRelayCancellation()
+        let failedHoldReceived = expectation(description: "failed+done+hold received")
+        let failedHoldClosed = expectation(description: "failed+done+hold closed")
+        let failedHoldUpstream = HangingUpstream(mode: .failedDoneThenHoldOpen, received: failedHoldReceived, closed: failedHoldClosed)
+        let failedHoldURL = try await failedHoldUpstream.start()
+        let (writer4, output4) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        let runTask = Task {
+            try await cancelBox.run {
+                try await AlphaPassthrough.handle(
+                    entry: BridgedModel(modelID: "m4", baseURL: failedHoldURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+                    body: Data(#"{"model":"m4","stream":true,"input":"hi"}"#.utf8),
+                    httpClient: passthroughClient,
+                    outbound: writer4,
+                    pathSuffix: "responses",
+                    diagnosticsLog: failedDisconnectDiag,
+                    bridgedUsageStore: usageStore,
+                    cancellation: cancelBox
+                )
+            }
+        }
+        await fulfillment(of: [failedHoldReceived], timeout: 10)
+        // Consume until [DONE] is written so tracker has seen both response.failed and [DONE], then disconnect.
+        for await part in output4 {
+            if case .body(.byteBuffer(let buf)) = part,
+               String(buffer: buf).contains("[DONE]") {
+                break
+            }
+        }
+        cancelBox.close()
+        _ = try? await runTask.value
+        await fulfillment(of: [failedHoldClosed], timeout: 10)
+        let failedDisconnectRecorded = await waitForAlphaDiagnostic(in: failedDisconnectDiag) {
+            $0.operation == .request && $0.outcome == .failed
+        }
+        XCTAssertTrue(failedDisconnectRecorded)
+        let failedDisconnectRecords = failedDisconnectDiag.snapshot(component: .alpha).records
+        XCTAssertFalse(failedDisconnectRecords.contains { $0.outcome == .succeeded }, "\(failedDisconnectRecords)")
+
+        // 5. event: message with a >64-byte JSON response.failed followed by [DONE] -> locks out [DONE] and records .failed.
+        let longFailedMessagePayload = "event: message\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"message\":\""
+            + String(repeating: "failure-detail-", count: 10)
+            + "\"}}}\n\ndata: [DONE]\n\n"
+        var messageTracker = GatewaySSECompletionTracker()
+        messageTracker.feed(ByteBuffer(string: longFailedMessagePayload))
+        XCTAssertTrue(messageTracker.sawFailedEvent)
+        XCTAssertFalse(messageTracker.hasCompletedEvent)
+        let messageFailedUpstream = MockUpstream(
+            responseBody: longFailedMessagePayload,
+            contentType: "text/event-stream; charset=utf-8"
+        )
+        let messageFailedURL = try await messageFailedUpstream.start()
+        let messageFailedDiag = DiagnosticsLog(url: root.appendingPathComponent("message-failed-diag.jsonl"))
+        let (writer5, _) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        try await AlphaPassthrough.handle(
+            entry: BridgedModel(modelID: "m5", baseURL: messageFailedURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+            body: Data(#"{"model":"m5","stream":true,"input":"hi"}"#.utf8),
+            httpClient: passthroughClient,
+            outbound: writer5,
+            pathSuffix: "responses",
+            diagnosticsLog: messageFailedDiag,
+            bridgedUsageStore: usageStore
+        )
+        let messageFailedRecords = messageFailedDiag.snapshot(component: .alpha).records
+        XCTAssertTrue(messageFailedRecords.contains { $0.operation == .request && $0.outcome == .failed }, "\(messageFailedRecords)")
+        XCTAssertFalse(messageFailedRecords.contains { $0.outcome == .succeeded }, "\(messageFailedRecords)")
+
+        // 6. Upstream HTTP body read error mid-stream (incomplete Content-Length before abrupt close) -> throws and records .failed (.network, 502).
+        let abruptResetUpstream = AbruptBodyResetUpstream()
+        let abruptResetURL = try await abruptResetUpstream.start()
+        let abruptResetDiag = DiagnosticsLog(url: root.appendingPathComponent("abrupt-reset-diag.jsonl"))
+        let (writer6, _) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        do {
+            try await AlphaPassthrough.handle(
+                entry: BridgedModel(modelID: "m6", baseURL: abruptResetURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+                body: Data(#"{"model":"m6","stream":true,"input":"hi"}"#.utf8),
+                httpClient: passthroughClient,
+                outbound: writer6,
+                pathSuffix: "responses",
+                diagnosticsLog: abruptResetDiag,
+                bridgedUsageStore: usageStore
+            )
+            XCTFail("expected upstream body read error when peer closes before declared Content-Length")
+        } catch {
+            // Expected body read error.
+        }
+        let abruptResetRecords = abruptResetDiag.snapshot(component: .alpha).records
+        XCTAssertTrue(
+            abruptResetRecords.contains { $0.operation == .request && $0.outcome == .failed && $0.code == .network && $0.status == 502 },
+            "\(abruptResetRecords)"
+        )
+        XCTAssertFalse(abruptResetRecords.contains { $0.outcome == .succeeded || $0.code == .unknown }, "\(abruptResetRecords)")
+
+        // 7. Multiline SSE event: message response.failed split across data: lines followed by [DONE] -> locks out [DONE] and records .failed.
+        let multilineFailedPayload = "event: message\ndata: {\"type\":\"response.failed\",\ndata: \"response\":{\"status\":\"failed\",\"error\":{\"message\":\"split across data lines\"}}}\n\ndata: [DONE]\n\n"
+        var multilineTracker = GatewaySSECompletionTracker()
+        multilineTracker.feed(ByteBuffer(string: multilineFailedPayload))
+        XCTAssertTrue(multilineTracker.sawFailedEvent)
+        XCTAssertFalse(multilineTracker.hasCompletedEvent)
+        let multilineUpstream = MockUpstream(
+            responseBody: multilineFailedPayload,
+            contentType: "text/event-stream; charset=utf-8"
+        )
+        let multilineURL = try await multilineUpstream.start()
+        let multilineDiag = DiagnosticsLog(url: root.appendingPathComponent("multiline-failed-diag.jsonl"))
+        let (writer7, _) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        try await AlphaPassthrough.handle(
+            entry: BridgedModel(modelID: "m7", baseURL: multilineURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+            body: Data(#"{"model":"m7","stream":true,"input":"hi"}"#.utf8),
+            httpClient: passthroughClient,
+            outbound: writer7,
+            pathSuffix: "responses",
+            diagnosticsLog: multilineDiag,
+            bridgedUsageStore: usageStore
+        )
+        let multilineRecords = multilineDiag.snapshot(component: .alpha).records
+        XCTAssertTrue(multilineRecords.contains { $0.operation == .request && $0.outcome == .failed }, "\(multilineRecords)")
+        XCTAssertFalse(multilineRecords.contains { $0.outcome == .succeeded }, "\(multilineRecords)")
+
+        // 8. Upstream body read error AFTER an observed response.failed preserves .network (502) and rethrows the transport error (not CancellationError).
+        let failedThenResetUpstream = AbruptBodyResetUpstream(
+            initialChunk: "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n"
+        )
+        let failedThenResetURL = try await failedThenResetUpstream.start()
+        let failedThenResetDiag = DiagnosticsLog(url: root.appendingPathComponent("failed-reset-diag.jsonl"))
+        let (writer8, _) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        do {
+            try await AlphaPassthrough.handle(
+                entry: BridgedModel(modelID: "m8", baseURL: failedThenResetURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+                body: Data(#"{"model":"m8","stream":true,"input":"hi"}"#.utf8),
+                httpClient: passthroughClient,
+                outbound: writer8,
+                pathSuffix: "responses",
+                diagnosticsLog: failedThenResetDiag,
+                bridgedUsageStore: usageStore
+            )
+            XCTFail("expected upstream body read error after response.failed")
+        } catch is CancellationError {
+            XCTFail("upstream transport error after response.failed must not be rewritten to CancellationError")
+        } catch {
+            // Expected transport error.
+        }
+        let failedThenResetRecords = failedThenResetDiag.snapshot(component: .alpha).records
+        XCTAssertTrue(
+            failedThenResetRecords.contains { $0.operation == .request && $0.outcome == .failed && $0.code == .network && $0.status == 502 },
+            "\(failedThenResetRecords)"
+        )
+        XCTAssertFalse(failedThenResetRecords.contains { $0.outcome == .succeeded || $0.code == .unknown }, "\(failedThenResetRecords)")
+
+        // 9. Non-cancellation response-head write failure on a closed NIOAsyncChannel classifies as .failed (.network, 502) rather than falling through to .unknown.
+        let headFailDiag = DiagnosticsLog(url: root.appendingPathComponent("head-fail-diag.jsonl"))
+        let headGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let headServer = try await ServerBootstrap(group: headGroup)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .bind(host: "127.0.0.1", port: 0) { childChannel in
+                childChannel.eventLoop.makeCompletedFuture {
+                    try childChannel.pipeline.syncOperations.configureHTTPServerPipeline(withPipeliningAssistance: false)
+                    return try NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>(
+                        wrappingChannelSynchronously: childChannel
+                    )
+                }
+            }
+        let headPort = try XCTUnwrap(headServer.channel.localAddress?.port)
+        let headClient = try await ClientBootstrap(group: headGroup)
+            .connect(host: "127.0.0.1", port: headPort)
+            .get()
+        var headWriteThrewNonCancellation = false
+        try await headServer.executeThenClose { inbound, _ in
+            for try await connection in inbound {
+                try await connection.executeThenClose { _, outbound in
+                    try await connection.channel.close().get()
+                    do {
+                        try await AlphaPassthrough.handle(
+                            entry: BridgedModel(modelID: "m9", baseURL: failedURL.absoluteString + "/zen/v1", upstream: .responsesPassthrough),
+                            body: Data(#"{"model":"m9","stream":true,"input":"hi"}"#.utf8),
+                            httpClient: passthroughClient,
+                            outbound: outbound,
+                            pathSuffix: "responses",
+                            diagnosticsLog: headFailDiag,
+                            bridgedUsageStore: usageStore
+                        )
+                        XCTFail("expected response-head write failure on closed outbound channel")
+                    } catch is CancellationError {
+                        XCTFail("non-cancellation head write failure must not be rewritten to CancellationError")
+                    } catch {
+                        headWriteThrewNonCancellation = true
+                    }
+                }
+                break
+            }
+        }
+        try? await headClient.close().get()
+        try? await headGroup.shutdownGracefully()
+        XCTAssertTrue(headWriteThrewNonCancellation)
+        let headFailRecords = headFailDiag.snapshot(component: .alpha).records
+        XCTAssertTrue(
+            headFailRecords.contains { $0.operation == .request && $0.outcome == .failed && $0.code == .network && $0.status == 502 },
+            "\(headFailRecords)"
+        )
+        XCTAssertFalse(headFailRecords.contains { $0.outcome == .succeeded || $0.code == .unknown }, "\(headFailRecords)")
+
+        // 10. Late `event: message` after `event: ping` with >64-byte multiline failure still locks out `[DONE]`.
+        let lateMessageFailedPayload = "event: ping\ndata: {\"type\":\"response.failed\",\ndata: \"response\":{\"status\":\"failed\",\"error\":{\"message\":\"late message event over sixty four bytes\"}}}\nevent: message\n\ndata: [DONE]\n\n"
+        var lateMessageTracker = GatewaySSECompletionTracker()
+        lateMessageTracker.feed(ByteBuffer(string: lateMessageFailedPayload))
+        XCTAssertTrue(lateMessageTracker.sawFailedEvent)
+        XCTAssertFalse(lateMessageTracker.hasCompletedEvent)
+
+        // 11. JSON `error: null` is NOT treated as a failure in either GatewaySSECompletionTracker or AlphaBridge.
+        var nullErrorTracker = GatewaySSECompletionTracker()
+        nullErrorTracker.feed(ByteBuffer(string: "data: {\"type\":\"response.completed\",\"error\":null}\n\n"))
+        XCTAssertFalse(nullErrorTracker.sawFailedEvent)
+        XCTAssertTrue(nullErrorTracker.hasCompletedEvent)
+
+        var nullErrorStreamTranslator = AlphaSSETranslator(model: "x-preview-f-free")
+        _ = nullErrorStreamTranslator.feed(ByteBuffer(string: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"error\":null}\n\ndata: [DONE]\n\n"))
+        XCTAssertFalse(nullErrorStreamTranslator.failed)
+        XCTAssertTrue(nullErrorStreamTranslator.finished)
+
+        let nullErrorChatUpstream = MockUpstream(
+            responseBody: #"{"id":"chatcmpl_null_err","object":"chat.completion","error":null,"choices":[{"index":0,"message":{"role":"assistant","content":"null error is ok"},"finish_reason":"stop"}]}"#,
+            contentType: "application/json"
+        )
+        let nullErrorChatURL = try await nullErrorChatUpstream.start()
+        let nullErrorDiag = DiagnosticsLog(url: root.appendingPathComponent("null-error-diag.jsonl"))
+        let (writer11, output11) = NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>.makeTestingWriter()
+        try await AlphaBridge.handle(
+            entry: BridgedModel(modelID: "x-preview-f-free", baseURL: nullErrorChatURL.absoluteString),
+            body: Data(#"{"model":"x-preview-f-free","stream":false,"input":"hi"}"#.utf8),
+            httpClient: passthroughClient,
+            outbound: writer11,
+            sink: NullEventSink(),
+            diagnosticsLog: nullErrorDiag,
+            bridgedUsageStore: usageStore
+        )
+        var nullErrorStatus: HTTPResponseStatus?
+        var nullErrorBody = Data()
+        for await part in output11 {
+            switch part {
+            case .head(let head):
+                nullErrorStatus = head.status
+            case .body(.byteBuffer(let buf)):
+                nullErrorBody.append(contentsOf: buf.readableBytesView)
+            case .body(.fileRegion):
+                break
+            case .end:
+                break
+            }
+            if case .end = part { break }
+        }
+        XCTAssertEqual(nullErrorStatus, .ok)
+        let nullErrorJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: nullErrorBody) as? [String: Any])
+        XCTAssertEqual(nullErrorJSON["status"] as? String, "completed")
+        await nullErrorChatUpstream.stop()
+
+        try? await passthroughClient.shutdown()
+        await failedThenResetUpstream.stop()
+        await multilineUpstream.stop()
+        await abruptResetUpstream.stop()
+        await messageFailedUpstream.stop()
+        await failedHoldUpstream.stop()
+        await failedUpstream.stop()
+        await truncatedUpstream.stop()
+        await compressedUpstream.stop()
+    }
+
+    private func waitForAlphaDiagnostic(
+        in log: DiagnosticsLog,
+        timeout: Duration = .seconds(5),
+        matching predicate: (DiagnosticRecord) -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if log.snapshot(component: .alpha).records.contains(where: predicate) {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        return log.snapshot(component: .alpha).records.contains(where: predicate)
+    }
 }
 
 // MARK: - Mock upstream
@@ -1194,6 +2625,420 @@ private final class ScriptedResponseHandler: ChannelInboundHandler, @unchecked S
             context.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(payload))), promise: nil)
             context.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
             context.close(promise: nil)
+        }
+    }
+}
+
+private final class HangingUpstream: @unchecked Sendable {
+    enum Mode: Sendable {
+        case holdBeforeHeaders
+        case holdDuringSSEStream
+        case okFirstThenHoldSecond
+        case finishReasonThenHoldOpen
+        case failedDoneThenHoldOpen
+    }
+
+    private let mode: Mode
+    private let received: XCTestExpectation
+    private let closed: XCTestExpectation
+    private let state = State()
+    private var group: MultiThreadedEventLoopGroup?
+    private var channel: Channel?
+
+    init(mode: Mode, received: XCTestExpectation, closed: XCTestExpectation) {
+        self.mode = mode
+        self.received = received
+        self.closed = closed
+    }
+
+    func start() async throws -> URL {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        self.group = group
+        let mode = mode
+        let received = received
+        let closed = closed
+        let state = state
+        let ch = try await ServerBootstrap(group: group)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel -> EventLoopFuture<Void> in
+                do {
+                    try channel.pipeline.syncOperations.configureHTTPServerPipeline(withPipeliningAssistance: false)
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
+                }
+                return channel.pipeline.addHandler(
+                    Handler(mode: mode, received: received, closed: closed, state: state)
+                )
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+        self.channel = ch
+        let port = ch.localAddress?.port ?? 0
+        return URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    func stop() async {
+        try? await channel?.close().get()
+        try? await group?.shutdownGracefully()
+    }
+
+    func requestCount() -> Int { state.requestCount() }
+    func lastURI() -> String? { state.lastURI() }
+
+    private final class State: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        private var uri: String?
+        private var signaledReceived = false
+        private var signaledClosed = false
+
+        func recordRequest(uri: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            count += 1
+            self.uri = uri
+            return count
+        }
+
+        func markReceivedOnce() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !signaledReceived else { return false }
+            signaledReceived = true
+            return true
+        }
+
+        func markClosedIfReceived() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard signaledReceived, !signaledClosed else { return false }
+            signaledClosed = true
+            return true
+        }
+
+        func requestCount() -> Int { lock.lock(); defer { lock.unlock() }; return count }
+        func lastURI() -> String? { lock.lock(); defer { lock.unlock() }; return uri }
+    }
+
+    private final class Handler: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = HTTPServerRequestPart
+        private let mode: Mode
+        private let received: XCTestExpectation
+        private let closed: XCTestExpectation
+        private let state: State
+        private var head: HTTPRequestHead?
+        private var holdingThisChannel = false
+
+        init(mode: Mode, received: XCTestExpectation, closed: XCTestExpectation, state: State) {
+            self.mode = mode
+            self.received = received
+            self.closed = closed
+            self.state = state
+        }
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            switch unwrapInboundIn(data) {
+            case .head(let h):
+                head = h
+            case .body:
+                break
+            case .end:
+                let uri = head?.uri ?? ""
+                let seq = state.recordRequest(uri: uri)
+                switch mode {
+                case .okFirstThenHoldSecond:
+                    if seq == 1 {
+                        let body = #"{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"first"},"finish_reason":"stop"}]}"#
+                        let payload = ByteBuffer(string: body)
+                        let headers: HTTPHeaders = [
+                            "Content-Type": "application/json",
+                            "Content-Length": String(payload.readableBytes),
+                            "Connection": "close",
+                        ]
+                        context.writeAndFlush(
+                            NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))),
+                            promise: nil
+                        )
+                        context.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(payload))), promise: nil)
+                        context.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
+                        context.close(promise: nil)
+                        return
+                    }
+                    holdingThisChannel = true
+                    if state.markReceivedOnce() {
+                        received.fulfill()
+                    }
+                case .holdBeforeHeaders:
+                    holdingThisChannel = true
+                    if state.markReceivedOnce() {
+                        received.fulfill()
+                    }
+                case .holdDuringSSEStream:
+                    holdingThisChannel = true
+                    if state.markReceivedOnce() {
+                        received.fulfill()
+                    }
+                    let headers: HTTPHeaders = [
+                        "Content-Type": "text/event-stream; charset=utf-8",
+                        "Transfer-Encoding": "chunked",
+                    ]
+                    context.writeAndFlush(
+                        NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))),
+                        promise: nil
+                    )
+                    context.writeAndFlush(
+                        NIOAny(HTTPServerResponsePart.body(.byteBuffer(ByteBuffer(string: "data: : keepalive\n\n")))),
+                        promise: nil
+                    )
+                case .finishReasonThenHoldOpen:
+                    holdingThisChannel = true
+                    if state.markReceivedOnce() {
+                        received.fulfill()
+                    }
+                    let headers: HTTPHeaders = [
+                        "Content-Type": "text/event-stream; charset=utf-8",
+                        "Transfer-Encoding": "chunked",
+                    ]
+                    let sse = #"data: {"id":"c-grace","choices":[{"delta":{"content":"grace ok"}}]}"# + "\n\n"
+                        + #"data: {"id":"c-grace","choices":[{"delta":{},"finish_reason":"stop"}]}"# + "\n\n"
+                    context.writeAndFlush(
+                        NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))),
+                        promise: nil
+                    )
+                    context.writeAndFlush(
+                        NIOAny(HTTPServerResponsePart.body(.byteBuffer(ByteBuffer(string: sse)))),
+                        promise: nil
+                    )
+                case .failedDoneThenHoldOpen:
+                    holdingThisChannel = true
+                    if state.markReceivedOnce() {
+                        received.fulfill()
+                    }
+                    let headers: HTTPHeaders = [
+                        "Content-Type": "text/event-stream; charset=utf-8",
+                        "Transfer-Encoding": "chunked",
+                    ]
+                    let sse = "event: response.failed\ndata: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n\n"
+                    context.writeAndFlush(
+                        NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))),
+                        promise: nil
+                    )
+                    context.writeAndFlush(
+                        NIOAny(HTTPServerResponsePart.body(.byteBuffer(ByteBuffer(string: sse)))),
+                        promise: nil
+                    )
+                }
+            }
+        }
+
+        func channelInactive(context: ChannelHandlerContext) {
+            if holdingThisChannel, state.markClosedIfReceived() {
+                closed.fulfill()
+            }
+            context.fireChannelInactive()
+        }
+    }
+}
+
+private final class RedirectingUpstream: @unchecked Sendable {
+    private let modelsBody: String?
+    private let redirectLocation: String
+    private let status: HTTPResponseStatus
+    private var group: MultiThreadedEventLoopGroup?
+    private var channel: Channel?
+
+    init(modelsBody: String?, redirectLocation: String, status: HTTPResponseStatus = .found) {
+        self.modelsBody = modelsBody
+        self.redirectLocation = redirectLocation
+        self.status = status
+    }
+
+    func start() async throws -> URL {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        self.group = group
+        let modelsBody = modelsBody
+        let redirectLocation = redirectLocation
+        let status = status
+        let ch = try await ServerBootstrap(group: group)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel -> EventLoopFuture<Void> in
+                do {
+                    try channel.pipeline.syncOperations.configureHTTPServerPipeline()
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
+                }
+                return channel.pipeline.addHandler(Handler(modelsBody: modelsBody, redirectLocation: redirectLocation, status: status))
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+        self.channel = ch
+        let port = ch.localAddress?.port ?? 0
+        return URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    func stop() async {
+        try? await channel?.close().get()
+        try? await group?.shutdownGracefully()
+    }
+
+    private final class Handler: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = HTTPServerRequestPart
+        private let modelsBody: String?
+        private let redirectLocation: String
+        private let status: HTTPResponseStatus
+        private var head: HTTPRequestHead?
+
+        init(modelsBody: String?, redirectLocation: String, status: HTTPResponseStatus) {
+            self.modelsBody = modelsBody
+            self.redirectLocation = redirectLocation
+            self.status = status
+        }
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            switch unwrapInboundIn(data) {
+            case .head(let h):
+                head = h
+            case .body:
+                break
+            case .end:
+                let uri = head?.uri ?? ""
+                if uri.hasSuffix("/models"), let modelsBody {
+                    let payload = ByteBuffer(string: modelsBody)
+                    let headers: HTTPHeaders = [
+                        "Content-Type": "application/json",
+                        "Content-Length": String(payload.readableBytes),
+                        "Connection": "close",
+                    ]
+                    context.writeAndFlush(NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))), promise: nil)
+                    context.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(payload))), promise: nil)
+                    context.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
+                    context.close(promise: nil)
+                    return
+                }
+                let headers: HTTPHeaders = [
+                    "Location": redirectLocation,
+                    "Content-Length": "0",
+                    "Connection": "close",
+                ]
+                context.writeAndFlush(NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: status, headers: headers))), promise: nil)
+                context.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
+                context.close(promise: nil)
+            }
+        }
+    }
+}
+
+private final class AbruptBodyResetUpstream: @unchecked Sendable {
+    private let initialChunk: String
+    private var group: MultiThreadedEventLoopGroup?
+    private var channel: Channel?
+
+    init(initialChunk: String = "data: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n") {
+        self.initialChunk = initialChunk
+    }
+
+    func start() async throws -> URL {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        self.group = group
+        let initialChunk = initialChunk
+        let ch = try await ServerBootstrap(group: group)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel -> EventLoopFuture<Void> in
+                do {
+                    try channel.pipeline.syncOperations.configureHTTPServerPipeline(withPipeliningAssistance: false)
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
+                }
+                return channel.pipeline.addHandler(Handler(initialChunk: initialChunk))
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+        self.channel = ch
+        let port = ch.localAddress?.port ?? 0
+        return URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    func stop() async {
+        try? await channel?.close().get()
+        try? await group?.shutdownGracefully()
+    }
+
+    private final class Handler: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = HTTPServerRequestPart
+        private let initialChunk: String
+
+        init(initialChunk: String) {
+            self.initialChunk = initialChunk
+        }
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            if case .end = unwrapInboundIn(data) {
+                let partial = ByteBuffer(string: initialChunk)
+                let headers: HTTPHeaders = [
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Content-Length": "4096",
+                    "Connection": "close",
+                ]
+                context.write(NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))), promise: nil)
+                let channel = context.channel
+                context.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(partial)))).whenComplete { _ in
+                    channel.close(promise: nil)
+                }
+            }
+        }
+    }
+}
+
+private final class CompressedSSEUpstream: @unchecked Sendable {
+    private var group: MultiThreadedEventLoopGroup?
+    private var channel: Channel?
+
+    func start() async throws -> URL {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        self.group = group
+        let ch = try await ServerBootstrap(group: group)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel -> EventLoopFuture<Void> in
+                do {
+                    try channel.pipeline.syncOperations.configureHTTPServerPipeline()
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
+                }
+                return channel.pipeline.addHandler(Handler())
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+        self.channel = ch
+        let port = ch.localAddress?.port ?? 0
+        return URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    func stop() async {
+        try? await channel?.close().get()
+        try? await group?.shutdownGracefully()
+    }
+
+    private final class Handler: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = HTTPServerRequestPart
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            if case .end = unwrapInboundIn(data) {
+                let payload = ByteBuffer(bytes: [
+                    31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 75, 45, 75, 205, 43, 177,
+                    82, 40, 74, 45, 46, 200, 207, 43, 78, 213, 75, 75, 204, 204, 73, 77,
+                    225, 74, 73, 44, 73, 180, 82, 168, 86, 42, 169, 44, 72, 85, 178, 82,
+                    66, 147, 86, 170, 229, 226, 2, 0, 92, 30, 155, 106, 57, 0, 0, 0,
+                ])
+                let headers: HTTPHeaders = [
+                    "Content-Type": "text/event-stream; charset=utf-8",
+                    "Content-Encoding": "gzip",
+                    "Content-Length": String(payload.readableBytes),
+                    "Connection": "close",
+                ]
+                context.writeAndFlush(NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))), promise: nil)
+                context.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(payload))), promise: nil)
+                context.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
+                context.close(promise: nil)
+            }
         }
     }
 }

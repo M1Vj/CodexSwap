@@ -1013,6 +1013,8 @@ public actor ProxyServer {
         public var apiUpstream: URL = URL(string: "https://api.openai.com")!
         var gatewayRoute: (@Sendable () async -> GatewayProxyRoute)?
         var dispatcherCatalog = DispatcherCatalogCache.shared
+        var bridgedMaxBodyBytes: Int = AlphaBridge.maxBodyBytes
+        var zstdDecompress: @Sendable (Data, Int) -> ZstdRuntime.DecompressResult = ZstdRuntime.decompressResult
         var servedEventCoalesceInterval: TimeInterval = 30
         public init() {}
     }
@@ -1032,10 +1034,12 @@ public actor ProxyServer {
     private let standaloneCredentialRenewal: @Sendable (Account, Bool) async -> StandaloneCredentialRenewalResult
     private let telemetry: UsageTelemetryStore?
     private let diagnosticsLog: DiagnosticsLog
+    private let bridgedUsageStore: BridgedUsageStore
     private let routingLog: RoutingDecisionLog
     private let config: Config
     private let group: MultiThreadedEventLoopGroup
     private let httpClient: HTTPClient
+    private let bridgedHTTPClient: HTTPClient
     private let gatewayHTTPClient: HTTPClient?
     private let gatewayRoute: (@Sendable () async -> GatewayProxyRoute)?
     private let gatewayWarmupAccount: (@Sendable (String) async -> Account?)?
@@ -1103,6 +1107,7 @@ public actor ProxyServer {
         verbose: Bool = false,
         telemetry: UsageTelemetryStore? = nil,
         diagnosticsLog: DiagnosticsLog = .shared,
+        bridgedUsageStore: BridgedUsageStore = .shared,
         routingLog: RoutingDecisionLog? = nil,
         standaloneCredentialRenewal: @escaping @Sendable (Account, Bool) async -> StandaloneCredentialRenewalResult = { _, _ in .notOwned },
         gatewaySupervisor: GatewaySupervisor? = nil,
@@ -1122,7 +1127,8 @@ public actor ProxyServer {
         self.sink = sink
         self.telemetry = telemetry
         self.diagnosticsLog = diagnosticsLog
-        self.routingLog = routingLog ?? RoutingDecisionLog()
+        self.bridgedUsageStore = bridgedUsageStore
+        self.routingLog = routingLog ?? RoutingDecisionLog(diagnosticsLog: diagnosticsLog)
         self.verbose = verbose
         let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         self.group = group
@@ -1133,6 +1139,7 @@ public actor ProxyServer {
         cfg.connectionPool.concurrentHTTP1ConnectionsPerHostSoftLimit = 32
         self.httpClient = HTTPClient(eventLoopGroupProvider: .shared(group), configuration: cfg)
         cfg.redirectConfiguration = .disallow
+        self.bridgedHTTPClient = HTTPClient(eventLoopGroupProvider: .shared(group), configuration: cfg)
         cfg.connectionPool.retryConnectionEstablishment = false
         let supervisedRoute: (@Sendable () async -> GatewayProxyRoute)?
         if gatewaySelected {
@@ -1304,9 +1311,9 @@ public actor ProxyServer {
     private func performStart() async throws {
         let channel: NIOAsyncChannel<NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>, Never>
         // The pipelining handler pauses reads until the response ends. Keep reads enabled
-        // so a client disconnect can cancel a pending gateway response on older macOS.
-        // The async channel provides inbound backpressure and requests are handled serially.
-        let withPipeliningAssistance = gatewayRoute == nil
+        // on all connections so a client FIN cancels pending gateway and Alpha upstream
+        // requests promptly on older macOS. NIOAsyncChannel provides inbound backpressure
+        // and handleConnection reads and serves requests serially.
         do {
             channel = try await ServerBootstrap(group: group)
                 .serverChannelOption(.backlog, value: 256)
@@ -1314,7 +1321,7 @@ public actor ProxyServer {
                 .bind(host: config.host, port: config.port) { childChannel in
                     childChannel.eventLoop.makeCompletedFuture {
                         try childChannel.pipeline.syncOperations.configureHTTPServerPipeline(
-                            withPipeliningAssistance: withPipeliningAssistance
+                            withPipeliningAssistance: false
                         )
                         return try NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>(
                             wrappingChannelSynchronously: childChannel
@@ -1371,6 +1378,7 @@ public actor ProxyServer {
         if !httpClientShutdown {
             httpClientShutdown = true
             try? await gatewayHTTPClient?.shutdown()
+            try? await bridgedHTTPClient.shutdown()
             try? await httpClient.shutdown()
         }
         for task in tasks { await task.value }
@@ -1440,13 +1448,11 @@ public actor ProxyServer {
     // MARK: - Connection handling
 
     private func handleConnection(_ connection: NIOAsyncChannel<HTTPServerRequestPart, HTTPServerResponsePart>) async throws {
-        let gatewayCancellation = gatewayRoute.map { _ in GatewayRelayCancellation() }
-        if let gatewayCancellation {
-            let onClose = gatewayCancellationClosedTestHook
-            connection.channel.closeFuture.whenComplete { _ in
-                gatewayCancellation.close()
-                onClose?()
-            }
+        let connectionCancellation = GatewayRelayCancellation()
+        let onClose = gatewayCancellationClosedTestHook
+        connection.channel.closeFuture.whenComplete { _ in
+            connectionCancellation.close()
+            onClose?()
         }
         try await connection.executeThenClose { inbound, outbound in
             var iterator = inbound.makeAsyncIterator()
@@ -1496,7 +1502,7 @@ public actor ProxyServer {
                 }
                 let bodyData = body.bytes
                 try await self.serveRequest(head: head, body: bodyData, outbound: outbound,
-                                            gatewayCancellation: gatewayCancellation)
+                                            connectionCancellation: connectionCancellation)
                 if isManagement && !head.isKeepAlive {
                     return
                 }
@@ -1548,7 +1554,7 @@ public actor ProxyServer {
         head: HTTPRequestHead,
         body: Data,
         outbound: NIOAsyncChannelOutboundWriter<HTTPServerResponsePart>,
-        gatewayCancellation: GatewayRelayCancellation?
+        connectionCancellation: GatewayRelayCancellation
     ) async throws {
         let (rawPath, query) = splitPathQuery(head.uri)
         if QuotaHubBridge.isManagementPath(rawPath) {
@@ -1585,14 +1591,81 @@ public actor ProxyServer {
         }
 
         let settings = await settingsProvider()
+        let isBridgedCandidatePath = head.method == .POST
+            && (rawPath.hasSuffix("/chat/completions") || rawPath.hasSuffix("/responses"))
+        var decodedCandidateRequestBody: Data?
+        var bridgedCatalogSnapshot: DispatcherCatalogCache.BridgedCatalogSnapshot?
         let alphaResolution: AlphaBridge.BridgedModelResolution
-        if head.method == .POST,
-           (rawPath.hasSuffix("/chat/completions") || rawPath.hasSuffix("/responses")) {
-            alphaResolution = AlphaBridge.resolveEntry(
-                in: body,
-                contentEncoding: head.headers.first(name: "Content-Encoding"),
-                catalog: await config.dispatcherCatalog.mergedBridgedModels(settings: settings, httpClient: self.httpClient)
-            )
+        if isBridgedCandidatePath {
+            let maxDecompressedBytes = proxyRequestBodyAggregationLimit(method: head.method, path: head.uri)
+                ?? AlphaBridge.maxBodyBytes
+            switch AlphaBridge.decodeRequestBody(
+                body,
+                contentEncodings: head.headers["Content-Encoding"],
+                maxDecompressedBytes: maxDecompressedBytes,
+                decompressZstd: config.zstdDecompress
+            ) {
+            case .decoded(let decoded):
+                decodedCandidateRequestBody = decoded
+                let snapshot = await config.dispatcherCatalog.mergedBridgedCatalog(
+                    settings: settings,
+                    httpClient: self.bridgedHTTPClient
+                )
+                bridgedCatalogSnapshot = snapshot
+                alphaResolution = AlphaBridge.resolveEntry(
+                    inDecodedBody: decoded,
+                    catalog: snapshot.models,
+                    maxBridgedBodyBytes: config.bridgedMaxBodyBytes
+                )
+            case .invalidEncoding(let message):
+                diagnosticsLog.record(
+                    component: .alpha,
+                    operation: .request,
+                    outcome: .failed,
+                    level: .warning,
+                    code: .invalidInput,
+                    status: 400
+                )
+                try await AlphaBridge.writeHTTPError(
+                    outbound,
+                    status: .badRequest,
+                    code: "invalid_request",
+                    message: message
+                )
+                return
+            case .payloadTooLarge(let limit):
+                try await writeBodyLimitError(
+                    outbound,
+                    limit: limit,
+                    isManagement: false,
+                    includeBody: true,
+                    detail: "decompressed request body exceeds \(limit) bytes"
+                )
+                return
+            case .skippedUnavailableCodec:
+                let snapshot = await config.dispatcherCatalog.mergedBridgedCatalog(
+                    settings: settings,
+                    httpClient: self.bridgedHTTPClient
+                )
+                if snapshot.models.contains(where: \.enabled) {
+                    diagnosticsLog.record(
+                        component: .alpha,
+                        operation: .request,
+                        outcome: .failed,
+                        level: .warning,
+                        code: .invalidInput,
+                        status: 415
+                    )
+                    try await AlphaBridge.writeHTTPError(
+                        outbound,
+                        status: .unsupportedMediaType,
+                        code: "unsupported_content_encoding",
+                        message: "Unable to decode zstd request body while bridged models are active"
+                    )
+                    return
+                }
+                alphaResolution = .none
+            }
         } else {
             alphaResolution = .none
         }
@@ -1605,73 +1678,153 @@ public actor ProxyServer {
             )
             return
         }
+        if case let .payloadTooLarge(_, limit) = alphaResolution {
+            try await writeBodyLimitError(
+                outbound,
+                limit: limit,
+                isManagement: false,
+                includeBody: true,
+                detail: "bridged request body exceeds \(limit) bytes"
+            )
+            return
+        }
 
         let loopbackOnly = config.host == "127.0.0.1" || config.host == "::1" || config.host == "localhost"
         let mode = proxyRequestMode(headers: head.headers, method: head.method, path: rawPath, loopbackOnly: loopbackOnly)
 
         // Explicit upstream routing: bridged entries declared with the responses
-        // passthrough wire relay the caller's body verbatim, preserving the
-        // caller's model id. Dispatcher roster entries use the chat-completions
-        // wire (zen/v1) so they skip this branch and reach the translation lane
-        // below. Codex models never match this branch
+        // passthrough wire relay decoded Responses requests directly to their
+        // native Responses endpoint (`/responses` on `/v1` bases or legacy
+        // `codex/responses` on bare root bases) after clamping/validating
+        // per-model reasoning effort. Codex models never match this branch
         // (they are ordinary catalog entries, not bridged entries).
         if head.method == .POST,
-           (rawPath.hasSuffix("/responses") || rawPath.hasSuffix("/chat/completions")),
+           rawPath.hasSuffix("/responses"),
            case let .matched(dispatcherEntry) = alphaResolution,
            dispatcherEntry.upstream == .responsesPassthrough {
             log("POST \(rawPath) -> dispatcher relay model=\(dispatcherEntry.modelID)")
-            try await AlphaPassthrough.handle(
-                entry: dispatcherEntry,
-                body: body,
-                httpClient: self.httpClient,
-                outbound: outbound,
-                pathSuffix: "codex/responses",
-                extraHeaders: DispatcherUpstream.identityHeaders()
-            )
+            let decodedBody = decodedCandidateRequestBody ?? body
+            guard case let .ready(preparedBody) = AlphaPassthrough.preparedResponsesBody(
+                from: decodedBody,
+                capabilities: dispatcherEntry.capabilities
+            ) else {
+                diagnosticsLog.record(
+                    component: .alpha,
+                    operation: .request,
+                    outcome: .failed,
+                    level: .warning,
+                    code: .invalidInput,
+                    status: 400
+                )
+                try await AlphaBridge.writeHTTPError(
+                    outbound,
+                    status: .badRequest,
+                    code: "invalid_request",
+                    message: "Uninterpretable Responses request"
+                )
+                return
+            }
+            let pathSuffix = BridgedModel.validatedBaseURL(dispatcherEntry.baseURL)
+                .map(AlphaPassthrough.responsesPathSuffix(for:)) ?? "responses"
+            let extraHeaders = (bridgedCatalogSnapshot?.isDispatcherOrigin(dispatcherEntry) == true)
+                ? DispatcherUpstream.identityHeaders() : [:]
+            let client = self.bridgedHTTPClient
+            let eventSink = self.sink
+            let diagnostics = self.diagnosticsLog
+            let usageStore = self.bridgedUsageStore
+            try await connectionCancellation.run {
+                try await AlphaPassthrough.handle(
+                    entry: dispatcherEntry,
+                    body: preparedBody,
+                    httpClient: client,
+                    outbound: outbound,
+                    pathSuffix: pathSuffix,
+                    extraHeaders: extraHeaders,
+                    sink: eventSink,
+                    diagnosticsLog: diagnostics,
+                    bridgedUsageStore: usageStore,
+                    cancellation: connectionCancellation
+                )
+            }
             return
         }
 
         // Hardened Chat Completions passthrough for bridged models (opencode & friends):
         // retries pre-stream gateway failures, then streams verbatim. No account state.
-        // Dispatcher-origin entries (live roster, zen/v1 chat base) carry the
-        // dispatcher's session identity headers; other bridged entries relay as-is.
+        // Responses-only entries fail closed on /chat/completions instead of sending
+        // Chat payloads to a Responses endpoint; dual-API entries advertising
+        // `chat-completions` remain reachable on /chat/completions.
         if head.method == .POST, rawPath.hasSuffix("/chat/completions"),
            case let .matched(passthroughEntry) = alphaResolution {
+            if passthroughEntry.upstream == .responsesPassthrough,
+               passthroughEntry.capabilities?.supportsChatCompletions != true {
+                diagnosticsLog.record(
+                    component: .alpha,
+                    operation: .request,
+                    outcome: .failed,
+                    level: .warning,
+                    code: .invalidInput,
+                    status: 400
+                )
+                try await AlphaBridge.writeHTTPError(
+                    outbound,
+                    status: .badRequest,
+                    code: "unsupported_endpoint",
+                    message: "Model \(passthroughEntry.modelID) uses the Responses API; send requests to /responses instead of /chat/completions"
+                )
+                return
+            }
             log("POST \(rawPath) -> alpha passthrough model=\(passthroughEntry.modelID)")
-            try await AlphaPassthrough.handle(
-                entry: passthroughEntry,
-                body: body,
-                httpClient: self.httpClient,
-                outbound: outbound,
-                extraHeaders: DispatcherUpstream.isDispatcherEntry(passthroughEntry)
-                    ? DispatcherUpstream.identityHeaders() : [:]
-            )
+            let decodedBody = decodedCandidateRequestBody ?? body
+            let extraHeaders = (bridgedCatalogSnapshot?.isDispatcherOrigin(passthroughEntry) == true)
+                ? DispatcherUpstream.identityHeaders() : [:]
+            let client = self.bridgedHTTPClient
+            let eventSink = self.sink
+            let diagnostics = self.diagnosticsLog
+            let usageStore = self.bridgedUsageStore
+            try await connectionCancellation.run {
+                try await AlphaPassthrough.handle(
+                    entry: passthroughEntry,
+                    body: decodedBody,
+                    httpClient: client,
+                    outbound: outbound,
+                    extraHeaders: extraHeaders,
+                    sink: eventSink,
+                    diagnosticsLog: diagnostics,
+                    bridgedUsageStore: usageStore,
+                    cancellation: connectionCancellation
+                )
+            }
             return
         }
 
         // Free-model bridge: routed models translate Responses<->Chat against their own
         // gateway and never touch account selection, tokens, or rotation.
-        // Dispatcher-origin entries translate the caller's Responses request into
-        // the zen chat-completions wire (which every dispatcher model speaks) using
-        // only the caller's tools and instructions, so chat-only models stream back
-        // as Responses without ever seeing opencode's tools or prompts.
+        // Dispatcher-origin chat-completions entries translate the caller's Responses
+        // request into the zen chat-completions wire using only the caller's tools and
+        // instructions, streaming back as Responses.
         if head.method == .POST, rawPath.hasSuffix("/responses"),
            case let .matched(bridgedEntry) = alphaResolution {
             log("POST \(rawPath) -> alpha bridge model=\(bridgedEntry.modelID)")
             let eventSink = self.sink
-            let decodedBody = AlphaBridge.decodedRequestBody(
-                body,
-                contentEncoding: head.headers.first(name: "Content-Encoding")
-            ) ?? body
-            try await AlphaBridge.handle(
-                entry: bridgedEntry,
-                body: decodedBody,
-                httpClient: self.httpClient,
-                outbound: outbound,
-                sink: eventSink,
-                extraHeaders: DispatcherUpstream.isDispatcherEntry(bridgedEntry)
-                    ? DispatcherUpstream.identityHeaders() : [:]
-            )
+            let client = self.bridgedHTTPClient
+            let diagnostics = self.diagnosticsLog
+            let usageStore = self.bridgedUsageStore
+            let decodedBody = decodedCandidateRequestBody ?? body
+            let extraHeaders = (bridgedCatalogSnapshot?.isDispatcherOrigin(bridgedEntry) == true)
+                ? DispatcherUpstream.identityHeaders() : [:]
+            try await connectionCancellation.run {
+                try await AlphaBridge.handle(
+                    entry: bridgedEntry,
+                    body: decodedBody,
+                    httpClient: client,
+                    outbound: outbound,
+                    sink: eventSink,
+                    diagnosticsLog: diagnostics,
+                    bridgedUsageStore: usageStore,
+                    extraHeaders: extraHeaders
+                )
+            }
             return
         }
 
@@ -1699,7 +1852,7 @@ public actor ProxyServer {
                 attempt: 0,
                 reason: .requestStart
             ))
-            guard case .gateway(let target) = gateway, let gatewayHTTPClient, let gatewayCancellation else {
+            guard case .gateway(let target) = gateway, let gatewayHTTPClient else {
                 await recordRoutingTerminal(
                     rootRequestID: rootRequestID,
                     attemptCount: 0,
@@ -1713,7 +1866,7 @@ public actor ProxyServer {
             pendingGatewayTerminals.insert(rootRequestID)
             defer { pendingGatewayTerminals.remove(rootRequestID) }
             do {
-                try await gatewayCancellation.run {
+                try await connectionCancellation.run {
                     let request: HTTPClientRequest
                     if case .warmup(let alias) = mode {
                         guard rawPath == "/backend-api/codex/responses",
@@ -1771,7 +1924,7 @@ public actor ProxyServer {
                             let originalData = Data(buffer: catalog)
                             let models = await self.config.dispatcherCatalog.routableDispatcherModels(
                                 settings: settings,
-                                httpClient: self.httpClient
+                                httpClient: self.bridgedHTTPClient
                             )
                             let knownDispatcherSlugs = await self.config.dispatcherCatalog.cachedKnownDispatcherSlugs()
                             let cleanCatalog = DispatcherUpstream.strippingClonedDispatcherEntries(
@@ -1810,7 +1963,7 @@ public actor ProxyServer {
                                 await self.publishServedActivity(Self.gatewayActivityAlias, mode: mode)
                             }
                             let writeResult = try await GatewayProxyRelay.write(
-                                response, to: outbound, cancellation: gatewayCancellation
+                                response, to: outbound, cancellation: connectionCancellation
                             )
                             if writeResult == .completedBeforeClientDisconnect {
                                 await self.recordGatewayRoutingTerminalIfNeeded(
@@ -1850,11 +2003,13 @@ public actor ProxyServer {
             return
         }
 
-        let decodedCandidateBody = AlphaBridge.decodedRequestBody(
-            body,
-            contentEncoding: head.headers.first(name: "Content-Encoding"),
-            maxDecompressedBytes: ProxyServer.maxCandidateRequestBodyBytes
-        ) ?? body
+        let decodedCandidateBody = decodedCandidateRequestBody
+            ?? AlphaBridge.decodedRequestBody(
+                body,
+                contentEncoding: head.headers.first(name: "Content-Encoding"),
+                maxDecompressedBytes: ProxyServer.maxCandidateRequestBodyBytes
+            )
+            ?? body
         let requestModel = telemetryModel(from: decodedCandidateBody)
         let rootRequestID = UUID()
         let requestCategory = telemetryCategory(for: mode)
@@ -3161,7 +3316,7 @@ public actor ProxyServer {
         let settings = await settingsProvider()
         let dispatcherModels = await config.dispatcherCatalog.routableDispatcherModels(
             settings: settings,
-            httpClient: self.httpClient
+            httpClient: self.bridgedHTTPClient
         )
         let knownDispatcherSlugs = await config.dispatcherCatalog.cachedKnownDispatcherSlugs()
         let cleanCatalog = DispatcherUpstream.strippingClonedDispatcherEntries(

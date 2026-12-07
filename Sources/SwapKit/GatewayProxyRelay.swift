@@ -85,7 +85,7 @@ struct GatewaySSECompletionTracker: Sendable {
     static let maxEventLineBytes = 128
     static let maxDataLineBytes = 65_536
 
-    private static let maxDoneCheckBytes = 64
+    private static let maxEventDataBytes = maxDataLineBytes - dataPrefix.count
     private static let eventPrefix: [UInt8] = Array("event:".utf8)
     private static let dataPrefix: [UInt8] = Array("data:".utf8)
     private static let doneMarker: [UInt8] = Array("[DONE]".utf8)
@@ -93,11 +93,12 @@ struct GatewaySSECompletionTracker: Sendable {
     private enum LineMode {
         case prefix
         case event
-        case data(captureLimit: Int)
+        case data
         case ignore
     }
 
     private(set) var hasCompletedEvent = false
+    private(set) var sawFailedEvent = false
 
     private var lineMode: LineMode = .prefix
     private var lineBuffer: [UInt8] = []
@@ -105,8 +106,8 @@ struct GatewaySSECompletionTracker: Sendable {
 
     private var currentEventName: String?
     private var hasDataLine = false
-    private var sawDoneMarker = false
-    private var sawCompletedJSON = false
+    private var eventDataBuffer: [UInt8] = []
+    private var eventDataOverflowed = false
 
     mutating func feed(_ buffer: ByteBuffer) {
         guard !hasCompletedEvent else { return }
@@ -139,10 +140,7 @@ struct GatewaySSECompletionTracker: Sendable {
             lineBuffer.append(byte)
             if lineBuffer.count == Self.dataPrefix.count, lineBuffer == Self.dataPrefix {
                 hasDataLine = true
-                let limit = currentEventName == nil
-                    ? (Self.maxDataLineBytes - Self.dataPrefix.count)
-                    : Self.maxDoneCheckBytes
-                lineMode = .data(captureLimit: limit)
+                lineMode = .data
                 lineBuffer.removeAll(keepingCapacity: true)
             } else if lineBuffer.count == Self.eventPrefix.count {
                 if lineBuffer == Self.eventPrefix {
@@ -166,12 +164,14 @@ struct GatewaySSECompletionTracker: Sendable {
                 lineBuffer.removeAll(keepingCapacity: false)
             }
 
-        case .data(let captureLimit):
+        case .data:
             // Reserve 1 extra byte for a possible trailing '\r' before '\n'.
-            if lineBuffer.count < captureLimit + 1 {
+            if lineBuffer.count < Self.maxEventDataBytes + 1 {
                 lineBuffer.append(byte)
             } else {
                 lineOverflowed = true
+                eventDataOverflowed = true
+                eventDataBuffer.removeAll(keepingCapacity: false)
                 lineMode = .ignore
                 lineBuffer.removeAll(keepingCapacity: false)
             }
@@ -217,21 +217,31 @@ struct GatewaySSECompletionTracker: Sendable {
             }
             currentEventName = name.isEmpty ? nil : name
 
-        case .data(let captureLimit):
+        case .data:
             if lineBuffer.last == 0x0D {
                 lineBuffer.removeLast()
             }
-            guard !lineOverflowed, lineBuffer.count <= captureLimit else { return }
-            let trimmed = trimASCIIWhitespace(lineBuffer[...])
-            if trimmed.elementsEqual(Self.doneMarker) {
-                sawDoneMarker = true
-            } else if currentEventName == nil, trimmed.first == 0x7B, trimmed.last == 0x7D {
-                if let object = try? JSONSerialization.jsonObject(with: Data(trimmed)) as? [String: Any],
-                   let type = object["type"] as? String,
-                   Self.isTerminalResponseType(type) {
-                    sawCompletedJSON = true
-                }
+            guard !lineOverflowed, lineBuffer.count <= Self.maxEventDataBytes else {
+                eventDataOverflowed = true
+                eventDataBuffer.removeAll(keepingCapacity: false)
+                return
             }
+            guard !eventDataOverflowed else { return }
+            var slice = lineBuffer[...]
+            // WHATWG SSE strips a single optional leading U+0020 space after the colon.
+            if slice.first == 0x20 {
+                slice = slice.dropFirst()
+            }
+            let separatorBytes = eventDataBuffer.isEmpty ? 0 : 1
+            guard eventDataBuffer.count + separatorBytes + slice.count <= Self.maxEventDataBytes else {
+                eventDataOverflowed = true
+                eventDataBuffer.removeAll(keepingCapacity: false)
+                return
+            }
+            if separatorBytes == 1 {
+                eventDataBuffer.append(0x0A)
+            }
+            eventDataBuffer.append(contentsOf: slice)
 
         case .ignore:
             break
@@ -242,16 +252,36 @@ struct GatewaySSECompletionTracker: Sendable {
         defer {
             currentEventName = nil
             hasDataLine = false
-            sawDoneMarker = false
-            sawCompletedJSON = false
-        }
-        guard currentEventName != "response.failed", currentEventName != "error" else {
-            return
+            eventDataBuffer.removeAll(keepingCapacity: false)
+            eventDataOverflowed = false
         }
         let isDefaultEvent = currentEventName == nil || currentEventName == "message"
+        var sawDoneMarker = false
+        var sawCompletedJSON = false
+        var sawFailedJSON = false
+        if !eventDataOverflowed, !eventDataBuffer.isEmpty {
+            let trimmed = trimASCIIWhitespace(eventDataBuffer[...])
+            if trimmed.elementsEqual(Self.doneMarker) {
+                sawDoneMarker = true
+            } else if trimmed.first == 0x7B, trimmed.last == 0x7D,
+                      let object = try? JSONSerialization.jsonObject(with: Data(trimmed)) as? [String: Any] {
+                let type = object["type"] as? String
+                let hasErrorValue = object["error"].map { !($0 is NSNull) } ?? false
+                if type == "response.failed" || type == "error" || hasErrorValue {
+                    sawFailedJSON = true
+                } else if isDefaultEvent, let type, Self.isTerminalResponseType(type) {
+                    sawCompletedJSON = true
+                }
+            }
+        }
+        if currentEventName == "response.failed" || currentEventName == "error" || sawFailedJSON {
+            sawFailedEvent = true
+            return
+        }
+        guard !sawFailedEvent else { return }
         let completedNamedEvent = currentEventName.map(Self.isTerminalResponseType) == true
             && hasDataLine
-        if completedNamedEvent || (isDefaultEvent && sawDoneMarker) || (currentEventName == nil && sawCompletedJSON) {
+        if completedNamedEvent || (isDefaultEvent && (sawDoneMarker || sawCompletedJSON)) {
             hasCompletedEvent = true
         }
     }
@@ -262,10 +292,10 @@ struct GatewaySSECompletionTracker: Sendable {
 
     private func trimASCIIWhitespace(_ slice: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
         var result = slice
-        while let first = result.first, first == 0x20 || first == 0x09 {
+        while let first = result.first, first == 0x20 || first == 0x09 || first == 0x0A || first == 0x0D {
             result = result.dropFirst()
         }
-        while let last = result.last, last == 0x20 || last == 0x09 {
+        while let last = result.last, last == 0x20 || last == 0x09 || last == 0x0A || last == 0x0D {
             result = result.dropLast()
         }
         return result

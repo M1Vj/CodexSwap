@@ -8,6 +8,16 @@ import AsyncHTTPClient
 public struct DispatcherUpstream: Sendable {
     public static let defaultBaseURL = "http://127.0.0.1:58444"
 
+    /// Redirect-disabled HTTP client for dispatcher roster fetches so `x-opencode-*`
+    /// identity headers and roster payloads never follow cross-origin redirects.
+    public static let noRedirectHTTPClient: HTTPClient = {
+        var cfg = HTTPClient.Configuration()
+        cfg.timeout = .init(connect: .seconds(15))
+        cfg.httpVersion = .http1Only
+        cfg.redirectConfiguration = .disallow
+        return HTTPClient(eventLoopGroupProvider: .singleton, configuration: cfg)
+    }()
+
     public let baseURL: String
 
     public init(baseURL: String = DispatcherUpstream.defaultBaseURL) {
@@ -77,15 +87,19 @@ public struct DispatcherUpstream: Sendable {
         case cancelled
     }
 
-    private func fetchModelList(from url: URL, httpClient: HTTPClient) async -> EndpointFetchResult {
+    private func fetchModelList(from url: URL, httpClient _: HTTPClient) async -> EndpointFetchResult {
         var request = HTTPClientRequest(url: url.absoluteString)
         request.method = .GET
         for (name, value) in Self.identityHeaders() {
             request.headers.add(name: name, value: value)
         }
+        // Always enforce the redirect-disabled roster client at the fetch boundary because
+        // AsyncHTTPClient does not expose a client's redirectConfiguration to inspect, so an
+        // arbitrary caller-supplied default HTTPClient could otherwise follow 3xx redirects
+        // with x-opencode-* identity headers attached.
         do {
             try Task.checkCancellation()
-            let response = try await httpClient.execute(request, timeout: .seconds(15))
+            let response = try await Self.noRedirectHTTPClient.execute(request, timeout: .seconds(15))
             switch response.status.code {
             case 200:
                 let body = try await response.body.collect(upTo: 8 * 1024 * 1024)
@@ -223,11 +237,12 @@ public struct DispatcherUpstream: Sendable {
             let rawName = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let displayName = (rawName?.isEmpty == false) ? rawName! : id
             let capabilities = parseCapabilities(from: entry)
+            let upstream = parseUpstreamWire(from: entry)
             return BridgedModel(
                 modelID: id,
                 displayName: displayName,
                 baseURL: chatBase,
-                upstream: .chatCompletions,
+                upstream: upstream,
                 capabilities: capabilities
             )
         }
@@ -324,12 +339,33 @@ public struct DispatcherUpstream: Sendable {
         return nil
     }
 
+    static func parseUpstreamWire(from entry: [String: Any]) -> BridgedModel.UpstreamWire {
+        let recommended = (entry["recommended_api"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if recommended == "responses" {
+            return .responsesPassthrough
+        }
+        if (recommended == nil || recommended?.isEmpty == true),
+           let apiMap = entry["api"] as? [String: Any] {
+            let normalizedKeys = Set(
+                apiMap.keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            )
+            if normalizedKeys.contains("responses") && !normalizedKeys.contains("chat-completions") {
+                return .responsesPassthrough
+            }
+        }
+        return .chatCompletions
+    }
+
     private static func parseCapabilities(from entry: [String: Any]) -> BridgedModelCapabilities? {
         let hasMetadata = entry["capabilities"] != nil
             || entry["type"] != nil
             || entry["cost"] != nil
             || entry["limit"] != nil
             || entry["modalities"] != nil
+            || entry["api"] != nil
+            || entry["recommended_api"] != nil
         guard hasMetadata else { return nil }
 
         let modelType: String? = (entry["type"] as? String)
@@ -382,6 +418,7 @@ public struct DispatcherUpstream: Sendable {
             .flatMap { normalizeCodexInputModalities($0) }
 
         let isFreeCost: Bool? = parseIsFreeTextCost(from: entry["cost"])
+        let supportedAPIs: [String]? = parseSupportedAPIs(from: entry)
 
         return BridgedModelCapabilities(
             modelType: modelType,
@@ -391,8 +428,29 @@ public struct DispatcherUpstream: Sendable {
             supportsReasoningEffortUpdates: supportsReasoningEffortUpdates,
             contextWindow: contextWindow,
             inputModalities: inputModalities,
-            isFreeCost: isFreeCost
+            isFreeCost: isFreeCost,
+            supportedAPIs: supportedAPIs
         )
+    }
+
+    private static func parseSupportedAPIs(from entry: [String: Any]) -> [String]? {
+        if let apiMap = entry["api"] as? [String: Any] {
+            let keys = Set(
+                apiMap.keys
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
+            )
+            if !keys.isEmpty {
+                return keys.sorted()
+            }
+        }
+        if let recommended = (entry["recommended_api"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !recommended.isEmpty {
+            return [recommended]
+        }
+        return nil
     }
 
     private static func strictPositiveInt(_ value: Any?) -> Int? {
@@ -701,30 +759,26 @@ public struct DispatcherUpstream: Sendable {
                 clone["supports_reasoning_effort_updates"] = false
             }
 
-            if entry.upstream != .responsesPassthrough || entry.capabilities?.reasoningSupported == false {
-                if clone["supports_reasoning_summaries"] != nil {
-                    clone["supports_reasoning_summaries"] = false
-                }
-                if clone["default_reasoning_summary"] != nil {
-                    clone["default_reasoning_summary"] = "none"
-                }
-                clone.removeValue(forKey: "reasoning_summary_format")
+            // Never inherit Codex-account-only reasoning summary flags/formats from the template;
+            // OpenCode Zen models do not declare Codex reasoning-summary support.
+            if clone["supports_reasoning_summaries"] != nil {
+                clone["supports_reasoning_summaries"] = false
             }
+            if clone["default_reasoning_summary"] != nil {
+                clone["default_reasoning_summary"] = "none"
+            }
+            clone.removeValue(forKey: "reasoning_summary_format")
             if let contextWindow = entry.capabilities?.contextWindow, contextWindow > 0 {
                 clone["context_window"] = contextWindow
                 clone.removeValue(forKey: "max_context_window")
             }
-            if entry.upstream == .responsesPassthrough {
-                if let inputModalities = entry.capabilities?.inputModalities, !inputModalities.isEmpty {
-                    clone["input_modalities"] = inputModalities
-                    if !inputModalities.contains("image") {
-                        clone["supports_image_detail_original"] = false
-                    }
-                }
+            if entry.upstream == .responsesPassthrough,
+               let inputModalities = entry.capabilities?.inputModalities, !inputModalities.isEmpty {
+                clone["input_modalities"] = inputModalities
             } else {
                 clone["input_modalities"] = ["text"]
-                clone["supports_image_detail_original"] = false
             }
+            clone["supports_image_detail_original"] = false
 
             models.append(clone)
         }
@@ -955,7 +1009,9 @@ public actor DispatcherCatalogCache {
     /// Fetches trusted dispatcher slugs from the local OpenCode Proxy (fast-failing when the
     /// loopback listener is closed) excluding genuine Codex slugs, for one-time legacy catalog
     /// sanitization on gateway startup. Fails closed (`[]`) if genuine Codex slugs are unavailable.
-    public func probeKnownDispatcherSlugs(httpClient: HTTPClient = .shared) async -> Set<String> {
+    public func probeKnownDispatcherSlugs(
+        httpClient: HTTPClient = DispatcherUpstream.noRedirectHTTPClient
+    ) async -> Set<String> {
         let genuine = await codexSlugs.slugs()
         guard !genuine.isEmpty else { return [] }
         let snapshot = await liveRosterSnapshot(httpClient: httpClient, forceInvalidate: false)
@@ -974,7 +1030,7 @@ public actor DispatcherCatalogCache {
     }
 
     public func liveRosterSnapshot(
-        httpClient: HTTPClient = .shared,
+        httpClient: HTTPClient = DispatcherUpstream.noRedirectHTTPClient,
         forceInvalidate: Bool = false
     ) async -> (reachable: Bool, models: [BridgedModel]) {
         guard !Task.isCancelled else { return (false, []) }
@@ -1068,25 +1124,55 @@ public actor DispatcherCatalogCache {
         }
     }
 
+    /// Snapshot combining merged bridged models with exact dispatcher roster provenance
+    /// tied directly to each admitted dispatcher entry so disabled same-ID manual entries
+    /// never suppress identity headers and alternate-port dispatchers stay covered.
+    struct BridgedCatalogSnapshot: Sendable {
+        let models: [BridgedModel]
+        let admittedDispatcherModels: [BridgedModel]
+
+        func isDispatcherOrigin(_ entry: BridgedModel) -> Bool {
+            admittedDispatcherModels.contains(entry)
+        }
+    }
+
+    func mergedBridgedCatalog(
+        settings: Settings,
+        httpClient: HTTPClient
+    ) async -> BridgedCatalogSnapshot {
+        guard settings.openCodeProxyModelsEnabled else {
+            return BridgedCatalogSnapshot(
+                models: settings.bridgedModels,
+                admittedDispatcherModels: []
+            )
+        }
+        let dispatcher = DispatcherUpstream.filterDispatcherModels(
+            await models(httpClient: httpClient),
+            settings: settings
+        )
+        guard !dispatcher.isEmpty else {
+            return BridgedCatalogSnapshot(
+                models: settings.bridgedModels,
+                admittedDispatcherModels: []
+            )
+        }
+        let codexSlugSet = await codexSlugs.slugs()
+        let admittedDispatcher = codexSlugSet.isEmpty
+            ? []
+            : dispatcher.filter { !codexSlugSet.contains($0.modelID) }
+        return BridgedCatalogSnapshot(
+            models: settings.bridgedModels + admittedDispatcher,
+            admittedDispatcherModels: admittedDispatcher
+        )
+    }
+
     /// Merged bridged catalog: user-declared bridged models plus the routable
     /// dispatcher roster (see `routableBridgedModels`).
     public func mergedBridgedModels(
         settings: Settings,
         httpClient: HTTPClient
     ) async -> [BridgedModel] {
-        guard settings.openCodeProxyModelsEnabled else {
-            return settings.bridgedModels
-        }
-        let dispatcher = DispatcherUpstream.filterDispatcherModels(
-            await models(httpClient: httpClient),
-            settings: settings
-        )
-        guard !dispatcher.isEmpty else { return settings.bridgedModels }
-        return Self.routableBridgedModels(
-            declared: settings.bridgedModels,
-            dispatcher: dispatcher,
-            codexSlugs: await codexSlugs.slugs()
-        )
+        await mergedBridgedCatalog(settings: settings, httpClient: httpClient).models
     }
 
     /// Dispatcher entries safe to advertise in `/models`, kept identical to the
