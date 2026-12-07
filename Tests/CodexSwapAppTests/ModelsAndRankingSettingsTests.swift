@@ -1057,4 +1057,125 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertTrue(persisted.openCodeProxyFreeModelsOnly)
         XCTAssertEqual(persisted.openCodeProxyExcludedModels, ["paid-model", "embed-v1"])
     }
+
+    func testOpenCodeProxySettingsPresentationUsesStructuredCapabilitiesAndFormatsSummaries() {
+        let base = "http://127.0.0.1:18080/zen/v1"
+        let discovered = [
+            BridgedModel(
+                modelID: "deepseek-v4.1-flash-free",
+                displayName: "DeepSeek V4.1 Flash Free",
+                baseURL: base,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: ["low", "high", "max"],
+                    defaultReasoningEffort: "high",
+                    contextWindow: 200_000,
+                    isFreeCost: true
+                )
+            ),
+            BridgedModel(
+                modelID: "tinsel-alpha-free",
+                displayName: "Tinsel Alpha Free",
+                baseURL: base,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: ["max"],
+                    defaultReasoningEffort: "max",
+                    contextWindow: 1_048_576,
+                    isFreeCost: true
+                )
+            ),
+            BridgedModel(
+                modelID: "big-pickle",
+                displayName: "Big Pickle",
+                baseURL: base,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: [],
+                    defaultReasoningEffort: nil,
+                    contextWindow: 200_000,
+                    isFreeCost: true
+                )
+            ),
+            BridgedModel(
+                modelID: "jev-1.13-free",
+                displayName: "Jev 1.13 Free",
+                baseURL: base,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "decision",
+                    reasoningSupported: false,
+                    supportedReasoningEfforts: [],
+                    defaultReasoningEffort: nil,
+                    contextWindow: 64_000,
+                    isFreeCost: true
+                )
+            ),
+            BridgedModel(
+                modelID: "zero-cost-unnamed",
+                displayName: "Zero Cost Unnamed",
+                baseURL: base,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: ["none", "high"],
+                    defaultReasoningEffort: "high",
+                    contextWindow: 4_194_304,
+                    isFreeCost: true
+                )
+            ),
+        ]
+
+        // Free chat models only excludes decision model jev-1.13-free and includes zero-cost chat model.
+        let exposed = OpenCodeProxySettingsPresentation.exposedModels(
+            discovered: discovered,
+            enabled: true,
+            freeModelsOnly: true,
+            excludedModels: []
+        )
+        XCTAssertEqual(
+            exposed.map(\.modelID),
+            ["deepseek-v4.1-flash-free", "tinsel-alpha-free", "big-pickle", "zero-cost-unnamed"]
+        )
+
+        let rows = OpenCodeProxySettingsPresentation.visibleRows(
+            discovered: discovered,
+            enabled: true,
+            freeModelsOnly: true,
+            excludedModels: [],
+            search: ""
+        )
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.modelID, $0) })
+
+        XCTAssertEqual(
+            byID["deepseek-v4.1-flash-free"]?.capabilitySummary,
+            "Reasoning: low, high, max (default high) · 200K ctx"
+        )
+        XCTAssertEqual(
+            byID["tinsel-alpha-free"]?.capabilitySummary,
+            "Reasoning: max · 1M ctx"
+        )
+        XCTAssertEqual(
+            byID["big-pickle"]?.capabilitySummary,
+            "Reasoning: built-in · 200K ctx"
+        )
+        XCTAssertEqual(byID["jev-1.13-free"]?.isNonChat, true)
+        XCTAssertEqual(byID["jev-1.13-free"]?.isFreeChat, false)
+        XCTAssertEqual(byID["jev-1.13-free"]?.isExposed, false)
+        XCTAssertEqual(
+            byID["jev-1.13-free"]?.capabilitySummary,
+            "Decision · No reasoning · 64K ctx"
+        )
+        XCTAssertEqual(
+            byID["zero-cost-unnamed"]?.capabilitySummary,
+            "Reasoning: none, high (default high) · 4M ctx"
+        )
+
+        var draft = OpenCodeProxySettingsDraft()
+        _ = draft.applyHydration(.default, token: draft.reloadToken)
+        let hidden = draft.hideNonChat(in: discovered)
+        XCTAssertEqual(hidden?.snapshot.excludedModels, ["jev-1.13-free"])
+    }
 }

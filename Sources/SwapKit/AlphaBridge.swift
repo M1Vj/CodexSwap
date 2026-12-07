@@ -94,7 +94,23 @@ enum AlphaBridge {
 
     // MARK: Request translation
 
-    /// Maps a Responses reasoning effort onto the effort vocabulary the free
+    enum ResolvedReasoningEffort: Equatable {
+        case send(String)
+        case omit
+        case invalid
+    }
+
+    private static let reasoningEffortRank: [String: Int] = [
+        "none": 0,
+        "minimal": 1,
+        "low": 2,
+        "medium": 3,
+        "high": 4,
+        "xhigh": 5,
+        "max": 6,
+    ]
+
+    /// Maps a Responses reasoning effort onto the effort vocabulary the legacy free
     /// gateway advertises (`low`, `high`, `max`).
     static func validatedEffort(_ raw: String?) -> String? {
         switch (raw ?? "").lowercased() {
@@ -104,6 +120,88 @@ enum AlphaBridge {
         case "": return "high"
         default: return nil
         }
+    }
+
+    /// Resolves a Responses reasoning effort against per-model upstream capabilities when
+    /// available: preserves exact supported values (`none`, `minimal`, `low`, `medium`,
+    /// `high`, `xhigh`, `max`), omits `reasoning_effort` for models with no selectable effort
+    /// tiers, clamps stale/cross-model effort requests to the nearest supported tier, and
+    /// fails closed on unrecognized effort strings.
+    static func resolveReasoningEffort(
+        _ raw: String?,
+        capabilities: BridgedModelCapabilities?
+    ) -> ResolvedReasoningEffort {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isOmitted = (trimmed == nil || trimmed!.isEmpty)
+
+        let normalizedInput: String?
+        if isOmitted {
+            normalizedInput = nil
+        } else {
+            switch trimmed! {
+            case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+                normalizedInput = trimmed!
+            case "maximal", "ultra":
+                normalizedInput = "max"
+            default:
+                return .invalid
+            }
+        }
+
+        guard let rawSupported = capabilities?.supportedReasoningEfforts else {
+            if normalizedInput == "none" {
+                return .omit
+            }
+            guard let legacy = validatedEffort(raw) else { return .invalid }
+            return .send(legacy)
+        }
+
+        let supported = DispatcherUpstream.canonicalizeReasoningEfforts(rawSupported)
+        guard !supported.isEmpty else {
+            return .omit
+        }
+
+        guard let requested = normalizedInput else {
+            if let defaultEffort = DispatcherUpstream.preferredDefaultReasoningEffort(
+                from: supported,
+                explicitDefault: capabilities?.defaultReasoningEffort
+            ) {
+                return .send(defaultEffort)
+            }
+            return .omit
+        }
+
+        if supported.contains(requested) {
+            return .send(requested)
+        }
+
+        guard let requestedRank = reasoningEffortRank[requested] else {
+            return .invalid
+        }
+        // When the caller requested active reasoning (anything above "none"), avoid clamping
+        // down to "none" if the model has any active reasoning effort tier available.
+        let candidates: [String]
+        if requested != "none" {
+            let nonNone = supported.filter { $0 != "none" }
+            candidates = nonNone.isEmpty ? supported : nonNone
+        } else {
+            candidates = supported
+        }
+
+        var best = candidates[0]
+        var bestDistance = abs((reasoningEffortRank[best] ?? 0) - requestedRank)
+        var bestRank = reasoningEffortRank[best] ?? 0
+        for candidate in candidates.dropFirst() {
+            let rank = reasoningEffortRank[candidate] ?? 0
+            let distance = abs(rank - requestedRank)
+            // Tie-break upward so e.g. `medium` between `low` and `high` selects `high`.
+            if distance < bestDistance || (distance == bestDistance && rank > bestRank) {
+                best = candidate
+                bestDistance = distance
+                bestRank = rank
+            }
+        }
+        return .send(best)
     }
 
     static func chatRole(forResponsesRole role: String) -> String {
@@ -126,7 +224,11 @@ enum AlphaBridge {
 
     /// Builds the Chat Completions JSON payload for a Responses request body.
     /// Returns nil when the body cannot be interpreted as a Responses request.
-    static func chatPayload(fromResponsesData data: Data, model: String) -> [String: Any]? {
+    static func chatPayload(
+        fromResponsesData data: Data,
+        model: String,
+        capabilities: BridgedModelCapabilities? = nil
+    ) -> [String: Any]? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var messages: [[String: Any]] = []
         // Consecutive Responses `function_call` items merge into ONE assistant
@@ -230,10 +332,14 @@ enum AlphaBridge {
         } else {
             rawEffort = nil
         }
-        guard let effort = validatedEffort(rawEffort) else {
+        switch resolveReasoningEffort(rawEffort, capabilities: capabilities) {
+        case .send(let effort):
+            payload["reasoning_effort"] = effort
+        case .omit:
+            break
+        case .invalid:
             return nil
         }
-        payload["reasoning_effort"] = effort
 
         if let responseTools = root["tools"] as? [[String: Any]] {
             var customToolNames: [String] = []
@@ -975,7 +1081,11 @@ extension AlphaBridge {
                 )
             }
         }
-        guard var payload = chatPayload(fromResponsesData: body, model: entry.modelID) else {
+        guard var payload = chatPayload(
+            fromResponsesData: body,
+            model: entry.modelID,
+            capabilities: entry.capabilities
+        ) else {
             recordFinal(outcome: .failed, level: .warning, code: .invalidInput, status: 400)
             try await writeHTTPError(outbound, status: .badRequest, code: "invalid_request", message: "Uninterpretable Responses request")
             return

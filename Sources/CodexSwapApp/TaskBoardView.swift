@@ -1173,6 +1173,8 @@ private struct TaskEditorView: View {
 
     private func effortLabel(for raw: String) -> String {
         switch raw {
+        case "none": "None"
+        case "minimal": "Minimal"
         case "low": "Low"
         case "medium": "Medium"
         case "high": "High"

@@ -42,7 +42,43 @@ public struct DispatcherUpstream: Sendable {
         // AsyncHTTPClient retries TCP connect refusal for up to the request timeout by default.
         // Fast-fail when a loopback dispatcher port is not listening so Codex traffic never stalls.
         if !Self.loopbackListenerAcceptsConnections(base) { return .unreachable }
-        var request = HTTPClientRequest(url: base.appendingPathComponent("codex/models").absoluteString)
+
+        // Prefer `/zen/v1/models`, which exposes per-model reasoning effort tiers, model type,
+        // context window, modalities, and pricing. Fall back to `/codex/models` only when the
+        // rich endpoint is unimplemented (404/405/501) or returns an unparseable payload.
+        if let zenURL = Self.zenModelsURL(from: base) {
+            switch await fetchModelList(from: zenURL, httpClient: httpClient) {
+            case .parsed(let models):
+                return .reachable(models)
+            case .fallbackEligible:
+                break
+            case .unreachable:
+                return .unreachable
+            case .cancelled:
+                return .cancelled
+            }
+        }
+
+        guard let codexURL = Self.codexModelsURL(from: base) else { return .unreachable }
+        switch await fetchModelList(from: codexURL, httpClient: httpClient) {
+        case .parsed(let models):
+            return .reachable(models)
+        case .fallbackEligible, .unreachable:
+            return .unreachable
+        case .cancelled:
+            return .cancelled
+        }
+    }
+
+    private enum EndpointFetchResult: Sendable {
+        case parsed([BridgedModel])
+        case fallbackEligible
+        case unreachable
+        case cancelled
+    }
+
+    private func fetchModelList(from url: URL, httpClient: HTTPClient) async -> EndpointFetchResult {
+        var request = HTTPClientRequest(url: url.absoluteString)
         request.method = .GET
         for (name, value) in Self.identityHeaders() {
             request.headers.add(name: name, value: value)
@@ -50,15 +86,44 @@ public struct DispatcherUpstream: Sendable {
         do {
             try Task.checkCancellation()
             let response = try await httpClient.execute(request, timeout: .seconds(15))
-            guard response.status == .ok else { return .unreachable }
-            let body = try await response.body.collect(upTo: 8 * 1024 * 1024)
-            return .reachable(Self.parseModels(body: Data(buffer: body), baseURL: baseURL))
+            switch response.status.code {
+            case 200:
+                let body = try await response.body.collect(upTo: 8 * 1024 * 1024)
+                guard let parsed = Self.parseModelsIfValid(body: Data(buffer: body), baseURL: baseURL) else {
+                    return .fallbackEligible
+                }
+                return .parsed(parsed)
+            case 404, 405, 501:
+                return .fallbackEligible
+            default:
+                return .unreachable
+            }
         } catch is CancellationError {
             return .cancelled
         } catch {
             if Task.isCancelled { return .cancelled }
             return .unreachable
         }
+    }
+
+    static func zenModelsURL(from base: URL) -> URL? {
+        let trimmed = base.absoluteString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if trimmed.hasSuffix("/zen/v1") {
+            return URL(string: trimmed + "/models")
+        }
+        return URL(string: trimmed + "/zen/v1/models")
+    }
+
+    static func codexModelsURL(from base: URL) -> URL? {
+        var trimmed = base.absoluteString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if trimmed.hasSuffix("/zen/v1") {
+            trimmed = String(trimmed.dropLast("/zen/v1".count))
+        }
+        return URL(string: trimmed + "/codex/models")
     }
 
     /// Fetches the dispatcher's truthful model roster and maps it to bridged,
@@ -142,20 +207,247 @@ public struct DispatcherUpstream: Sendable {
     }
 
     public static func parseModels(body: Data, baseURL: String) -> [BridgedModel] {
+        parseModelsIfValid(body: body, baseURL: baseURL) ?? []
+    }
+
+    static func parseModelsIfValid(body: Data, baseURL: String) -> [BridgedModel]? {
         guard
-            let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+            let object = extractModelListObject(from: body),
             let data = object["data"] as? [[String: Any]]
-        else { return [] }
+        else { return nil }
         let chatBase = chatCompletionsBaseURL(from: baseURL)
-        return data.compactMap { entry in
-            guard let id = entry["id"] as? String, !id.isEmpty else { return nil }
+        let parsed: [BridgedModel] = data.compactMap { entry in
+            guard let rawID = entry["id"] as? String else { return nil }
+            let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { return nil }
+            let rawName = (entry["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = (rawName?.isEmpty == false) ? rawName! : id
+            let capabilities = parseCapabilities(from: entry)
             return BridgedModel(
                 modelID: id,
-                displayName: id,
+                displayName: displayName,
                 baseURL: chatBase,
-                upstream: .chatCompletions
+                upstream: .chatCompletions,
+                capabilities: capabilities
             )
         }
+        // Preserve a genuinely empty `data: []` roster, but treat a non-empty `data`
+        // array with zero usable model IDs as malformed so callers can fall back.
+        if !data.isEmpty, parsed.isEmpty {
+            return nil
+        }
+        return parsed
+    }
+
+    /// Parses an OpenAI-style `{"object":"list","data":[...]}` payload. If the local dispatcher
+    /// replayed an interrupted upstream stream into the same HTTP response body (truncated JSON
+    /// prefix immediately followed by a complete trailing JSON envelope), recovers the trailing
+    /// valid list object regardless of key order or JSON formatting.
+    static func extractModelListObject(from body: Data) -> [String: Any]? {
+        if let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           object["data"] is [[String: Any]] {
+            return object
+        }
+
+        guard let range = trailingRootJSONObjectRange(in: body),
+              range.lowerBound > body.startIndex else {
+            return nil
+        }
+        let slice = body[range]
+        if let object = try? JSONSerialization.jsonObject(with: slice) as? [String: Any],
+           object["data"] is [[String: Any]] {
+            return object
+        }
+        return nil
+    }
+
+    /// Scans backwards from the trailing `}` of `body` to find the matching root `{` of a
+    /// complete JSON object, tracking JSON string literals and backslash escapes in O(N) time.
+    static func trailingRootJSONObjectRange(in body: Data) -> Range<Data.Index>? {
+        var end = body.endIndex
+        while end > body.startIndex {
+            let prev = body.index(before: end)
+            let byte = body[prev]
+            if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D {
+                end = prev
+            } else {
+                break
+            }
+        }
+        guard end > body.startIndex else { return nil }
+        let lastIndex = body.index(before: end)
+        guard body[lastIndex] == 0x7D else { return nil } // '}'
+
+        var depth = 0
+        var inString = false
+        var idx = end
+        while idx > body.startIndex {
+            idx = body.index(before: idx)
+            let byte = body[idx]
+            if inString {
+                if byte == 0x22 { // '"'
+                    // Count consecutive backslashes immediately before this quote.
+                    var slashCount = 0
+                    var scan = idx
+                    while scan > body.startIndex {
+                        let before = body.index(before: scan)
+                        if body[before] == 0x5C { // '\'
+                            slashCount += 1
+                            scan = before
+                        } else {
+                            break
+                        }
+                    }
+                    if slashCount.isMultiple(of: 2) {
+                        inString = false
+                    }
+                }
+            } else {
+                switch byte {
+                case 0x22: // '"'
+                    inString = true
+                case 0x7D: // '}'
+                    depth += 1
+                case 0x7B: // '{'
+                    depth -= 1
+                    if depth == 0 {
+                        return idx..<end
+                    }
+                    if depth < 0 {
+                        return nil
+                    }
+                default:
+                    break
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseCapabilities(from entry: [String: Any]) -> BridgedModelCapabilities? {
+        let hasMetadata = entry["capabilities"] != nil
+            || entry["type"] != nil
+            || entry["cost"] != nil
+            || entry["limit"] != nil
+            || entry["modalities"] != nil
+        guard hasMetadata else { return nil }
+
+        let modelType: String? = (entry["type"] as? String)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .flatMap { $0.isEmpty ? nil : $0 }
+
+        var reasoningSupported: Bool?
+        var supportedReasoningEfforts: [String]?
+        var defaultReasoningEffort: String?
+        var supportsReasoningEffortUpdates: Bool?
+
+        if let caps = entry["capabilities"] as? [String: Any] {
+            if let effortUpdates = caps["effort_updates"] as? Bool {
+                supportsReasoningEffortUpdates = effortUpdates
+            }
+            if let reasoning = caps["reasoning"] as? [String: Any] {
+                let supportedFlag = reasoning["supported"] as? Bool
+                reasoningSupported = supportedFlag
+                if supportedFlag == false {
+                    supportedReasoningEfforts = []
+                    defaultReasoningEffort = nil
+                } else {
+                    let rawEfforts = (reasoning["effort"] as? [String]) ?? []
+                    let canonical = canonicalizeReasoningEfforts(rawEfforts)
+                    supportedReasoningEfforts = canonical
+                    let explicitDefault: String?
+                    if let defaultObj = reasoning["default"] as? [String: Any],
+                       (defaultObj["type"] as? String)?.lowercased() == "effort",
+                       let value = defaultObj["value"] as? String {
+                        explicitDefault = value
+                    } else {
+                        explicitDefault = nil
+                    }
+                    defaultReasoningEffort = preferredDefaultReasoningEffort(
+                        from: canonical,
+                        explicitDefault: explicitDefault
+                    )
+                }
+            } else {
+                reasoningSupported = false
+                supportedReasoningEfforts = []
+                defaultReasoningEffort = nil
+            }
+        }
+
+        let contextWindow: Int? = (entry["limit"] as? [String: Any])
+            .flatMap { strictPositiveInt($0["context"]) }
+
+        let inputModalities: [String]? = ((entry["modalities"] as? [String: Any])?["input"] as? [String])
+            .flatMap { normalizeCodexInputModalities($0) }
+
+        let isFreeCost: Bool? = parseIsFreeTextCost(from: entry["cost"])
+
+        return BridgedModelCapabilities(
+            modelType: modelType,
+            reasoningSupported: reasoningSupported,
+            supportedReasoningEfforts: supportedReasoningEfforts,
+            defaultReasoningEffort: defaultReasoningEffort,
+            supportsReasoningEffortUpdates: supportsReasoningEffortUpdates,
+            contextWindow: contextWindow,
+            inputModalities: inputModalities,
+            isFreeCost: isFreeCost
+        )
+    }
+
+    private static func strictPositiveInt(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let parsed = UsageSafety.nonNegativeInteger(number),
+              parsed > 0
+        else { return nil }
+        return parsed
+    }
+
+    private static func strictNonNegativeDouble(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        let doubleVal = number.doubleValue
+        guard doubleVal.isFinite, doubleVal >= 0 else { return nil }
+        return doubleVal
+    }
+
+    private static func parseIsFreeTextCost(from rawCost: Any?) -> Bool? {
+        guard let cost = rawCost as? [String: Any],
+              let text = cost["text"] as? [String: Any]
+        else { return nil }
+        let input = text["input"] as? [String: Any]
+        let output = text["output"] as? [String: Any]
+        let cache = input?["cache"] as? [String: Any]
+        let inputPrice = strictNonNegativeDouble(input?["price"])
+        let outputPrice = strictNonNegativeDouble(output?["price"])
+        let cacheReadPrice = strictNonNegativeDouble(cache?["read"])
+        let cacheWritePrice = strictNonNegativeDouble(cache?["write"])
+
+        // Fail closed: any known positive price excludes the model from free-only routing
+        // even when another pricing field is omitted or invalid.
+        for price in [inputPrice, outputPrice, cacheReadPrice, cacheWritePrice].compactMap({ $0 }) {
+            if price > 0 { return false }
+        }
+        guard let inputPrice, let outputPrice else { return nil }
+        return inputPrice == 0 && outputPrice == 0
+    }
+
+    static func normalizeCodexInputModalities(_ raw: [String]) -> [String]? {
+        var hasText = false
+        var hasImage = false
+        for item in raw {
+            let lower = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if lower == "text" || lower.hasPrefix("text/") {
+                hasText = true
+            } else if lower == "image" || lower.hasPrefix("image/") {
+                hasImage = true
+            }
+        }
+        var result: [String] = []
+        if hasText { result.append("text") }
+        if hasImage { result.append("image") }
+        return result.isEmpty ? nil : result
     }
 
     /// Chat-Completions base for dispatcher entries. The dispatcher serves chat
@@ -214,6 +506,7 @@ public struct DispatcherUpstream: Sendable {
         "nano-banana",
         "-live-",
         "-omni-",
+        "-decision-",
     ]
 
     private static let nonChatModelSuffixes: [String] = [
@@ -222,7 +515,75 @@ public struct DispatcherUpstream: Sendable {
         "-audio",
         "-live",
         "-omni",
+        "-decision",
     ]
+
+    /// Canonical Codex-accepted reasoning effort tokens in ascending order of reasoning depth.
+    public static let canonicalCodexReasoningEfforts: [String] = [
+        "none", "minimal", "low", "medium", "high", "xhigh", "max",
+    ]
+
+    private static let reasoningEffortOrderMap: [String: Int] = Dictionary(
+        uniqueKeysWithValues: canonicalCodexReasoningEfforts.enumerated().map { ($1, $0) }
+    )
+
+    private static let preferredDefaultEffortOrder: [String] = [
+        "high", "medium", "low", "xhigh", "max", "minimal", "none",
+    ]
+
+    public static func canonicalizeReasoningEfforts(_ raw: [String]) -> [String] {
+        var seen: Set<String> = []
+        var filtered: [String] = []
+        for item in raw {
+            let normalized = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard reasoningEffortOrderMap[normalized] != nil, seen.insert(normalized).inserted else {
+                continue
+            }
+            filtered.append(normalized)
+        }
+        return filtered.sorted {
+            (reasoningEffortOrderMap[$0] ?? Int.max) < (reasoningEffortOrderMap[$1] ?? Int.max)
+        }
+    }
+
+    public static func preferredDefaultReasoningEffort(
+        from supported: [String],
+        explicitDefault: String? = nil
+    ) -> String? {
+        let canonical = canonicalizeReasoningEfforts(supported)
+        guard !canonical.isEmpty else { return nil }
+        if let rawDefault = explicitDefault?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           canonical.contains(rawDefault) {
+            return rawDefault
+        }
+        for preferred in preferredDefaultEffortOrder where canonical.contains(preferred) {
+            return preferred
+        }
+        return canonical.first
+    }
+
+    static func defaultReasoningDescription(for effort: String) -> String {
+        switch effort {
+        case "none":
+            return "Disable reasoning for fastest responses"
+        case "minimal":
+            return "Fastest responses with minimal reasoning"
+        case "low":
+            return "Fast responses with lighter reasoning"
+        case "medium":
+            return "Balances speed and reasoning depth for everyday tasks"
+        case "high":
+            return "Greater reasoning depth for complex problems"
+        case "xhigh":
+            return "Extra high reasoning depth for complex problems"
+        case "max":
+            return "Maximum reasoning depth for the hardest problems"
+        default:
+            return "Provider-native \(effort) reasoning"
+        }
+    }
 
     public static func isNonChatModelID(_ modelID: String) -> Bool {
         let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -233,10 +594,25 @@ public struct DispatcherUpstream: Sendable {
         return nonChatModelSuffixes.contains(where: { lower.hasSuffix($0) })
     }
 
+    public static func isNonChatModel(_ model: BridgedModel) -> Bool {
+        if let type = model.capabilities?.modelType, !type.isEmpty, type != "chat" {
+            return true
+        }
+        return isNonChatModelID(model.modelID)
+    }
+
     public static func isFreeChatModelID(_ modelID: String) -> Bool {
         let lower = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty, !isNonChatModelID(lower) else { return false }
         return lower.hasSuffix("-free") || lower == "big-pickle"
+    }
+
+    public static func isFreeChatModel(_ model: BridgedModel) -> Bool {
+        guard !isNonChatModel(model) else { return false }
+        if let isFree = model.capabilities?.isFreeCost {
+            return isFree
+        }
+        return isFreeChatModelID(model.modelID)
     }
 
     public static func filterDispatcherModels(
@@ -252,11 +628,21 @@ public struct DispatcherUpstream: Sendable {
             let normalizedID = model.modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !normalizedID.isEmpty, !excluded.contains(normalizedID) else { return false }
             if settings.openCodeProxyFreeModelsOnly {
-                return isFreeChatModelID(model.modelID)
+                return isFreeChatModel(model)
             }
             return true
         }
     }
+
+    private static let codexAccountOnlyTemplateKeys: [String] = [
+        "service_tiers",
+        "additional_speed_tiers",
+        "available_access_programs",
+        "upgrade",
+        "availability_nux",
+        "multi_agent_reasoning_effort",
+        "default_reasoning_level",
+    ]
 
     public static func mergingDispatcherSlugs(
         upstreamCatalogBody: Data,
@@ -269,15 +655,77 @@ public struct DispatcherUpstream: Sendable {
         else { return nil }
         var existing = Set(models.compactMap { $0["slug"] as? String })
         let template = models.first(where: isListedCatalogEntry) ?? models[0]
+        var templateEffortDescriptions: [String: String] = [:]
+        if let rawLevels = template["supported_reasoning_levels"] as? [[String: Any]] {
+            for level in rawLevels {
+                if let effort = level["effort"] as? String,
+                   let description = level["description"] as? String,
+                   !effort.isEmpty, !description.isEmpty {
+                    templateEffortDescriptions[effort.lowercased()] = description
+                }
+            }
+        }
         for entry in dispatcherModels where entry.enabled {
             guard existing.insert(entry.modelID).inserted else { continue }
             var clone = template
+            for key in codexAccountOnlyTemplateKeys {
+                clone.removeValue(forKey: key)
+            }
             clone["slug"] = entry.modelID
             clone["display_name"] = entry.displayName.isEmpty ? entry.modelID : entry.displayName
             clone["description"] = Self.dispatcherCloneDescription
             clone[Self.dispatcherCloneMarkerKey] = true
             clone["visibility"] = "list"
             clone["list"] = true
+
+            let canonicalEfforts = entry.capabilities?.supportedReasoningEfforts
+                .map(Self.canonicalizeReasoningEfforts) ?? []
+            clone["supported_reasoning_levels"] = canonicalEfforts.map { effort -> [String: Any] in
+                [
+                    "effort": effort,
+                    "description": templateEffortDescriptions[effort] ?? Self.defaultReasoningDescription(for: effort),
+                ]
+            }
+            if let defaultEffort = Self.preferredDefaultReasoningEffort(
+                from: canonicalEfforts,
+                explicitDefault: entry.capabilities?.defaultReasoningEffort
+            ) {
+                clone["default_reasoning_level"] = defaultEffort
+            }
+            // The Chat Completions bridge (`AlphaBridge`) translates Responses requests without
+            // in-band `configuration_update` items or `input_image` parts, so chat-bridge clones
+            // must never advertise capabilities that the translator cannot forward.
+            if entry.upstream == .responsesPassthrough {
+                clone["supports_reasoning_effort_updates"] = entry.capabilities?.supportsReasoningEffortUpdates ?? false
+            } else {
+                clone["supports_reasoning_effort_updates"] = false
+            }
+
+            if entry.upstream != .responsesPassthrough || entry.capabilities?.reasoningSupported == false {
+                if clone["supports_reasoning_summaries"] != nil {
+                    clone["supports_reasoning_summaries"] = false
+                }
+                if clone["default_reasoning_summary"] != nil {
+                    clone["default_reasoning_summary"] = "none"
+                }
+                clone.removeValue(forKey: "reasoning_summary_format")
+            }
+            if let contextWindow = entry.capabilities?.contextWindow, contextWindow > 0 {
+                clone["context_window"] = contextWindow
+                clone.removeValue(forKey: "max_context_window")
+            }
+            if entry.upstream == .responsesPassthrough {
+                if let inputModalities = entry.capabilities?.inputModalities, !inputModalities.isEmpty {
+                    clone["input_modalities"] = inputModalities
+                    if !inputModalities.contains("image") {
+                        clone["supports_image_detail_original"] = false
+                    }
+                }
+            } else {
+                clone["input_modalities"] = ["text"]
+                clone["supports_image_detail_original"] = false
+            }
+
             models.append(clone)
         }
         root["models"] = models

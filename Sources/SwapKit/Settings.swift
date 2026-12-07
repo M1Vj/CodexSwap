@@ -6,6 +6,48 @@ public enum QuotaExhaustionPolicy: String, Codable, Sendable, CaseIterable {
     case stopAndNotify
 }
 
+/// Structured upstream metadata reported for a bridged or local OpenCode Proxy model.
+/// All fields are optional so legacy/manual bridged models stay backward-compatible.
+public struct BridgedModelCapabilities: Codable, Sendable, Equatable {
+    /// Upstream model category when reported (e.g. "chat", "decision", "embedding", "image").
+    public var modelType: String?
+    /// Whether the upstream model supports reasoning at all (`capabilities.reasoning.supported`).
+    public var reasoningSupported: Bool?
+    /// Authoritative ordered reasoning effort values accepted by the model.
+    /// `nil` means unknown (legacy fallback); `[]` means the model exposes no selectable effort tiers.
+    public var supportedReasoningEfforts: [String]?
+    /// Default reasoning effort within `supportedReasoningEfforts`, if any.
+    public var defaultReasoningEffort: String?
+    /// Whether the upstream model supports mid-session reasoning effort updates.
+    public var supportsReasoningEffortUpdates: Bool?
+    /// Context window in tokens when reported by upstream (`limit.context`).
+    public var contextWindow: Int?
+    /// Input modalities normalized to Codex vocabulary (`["text"]` or `["text", "image"]`).
+    public var inputModalities: [String]?
+    /// Whether upstream reports zero input and output text token cost.
+    public var isFreeCost: Bool?
+
+    public init(
+        modelType: String? = nil,
+        reasoningSupported: Bool? = nil,
+        supportedReasoningEfforts: [String]? = nil,
+        defaultReasoningEffort: String? = nil,
+        supportsReasoningEffortUpdates: Bool? = nil,
+        contextWindow: Int? = nil,
+        inputModalities: [String]? = nil,
+        isFreeCost: Bool? = nil
+    ) {
+        self.modelType = modelType
+        self.reasoningSupported = reasoningSupported
+        self.supportedReasoningEfforts = supportedReasoningEfforts
+        self.defaultReasoningEffort = defaultReasoningEffort
+        self.supportsReasoningEffortUpdates = supportsReasoningEffortUpdates
+        self.contextWindow = contextWindow
+        self.inputModalities = inputModalities
+        self.isFreeCost = isFreeCost
+    }
+}
+
 /// A non-Codex model served through the proxy's translation lane
 /// (Responses API on the client side, Chat Completions upstream).
 public struct BridgedModel: Codable, Sendable, Equatable, Identifiable {
@@ -31,6 +73,8 @@ public struct BridgedModel: Codable, Sendable, Equatable, Identifiable {
     public var cachedInputPricePerMillion: Double?
     /// Optional cache-write pricing; nil falls back to input pricing for estimates.
     public var cacheWriteInputPricePerMillion: Double?
+    /// Optional rich capabilities discovered from the upstream model catalog.
+    public var capabilities: BridgedModelCapabilities?
 
     public init(
         modelID: String,
@@ -42,7 +86,8 @@ public struct BridgedModel: Codable, Sendable, Equatable, Identifiable {
         inputPricePerMillion: Double? = nil,
         outputPricePerMillion: Double? = nil,
         cachedInputPricePerMillion: Double? = nil,
-        cacheWriteInputPricePerMillion: Double? = nil
+        cacheWriteInputPricePerMillion: Double? = nil,
+        capabilities: BridgedModelCapabilities? = nil
     ) {
         self.modelID = modelID
         self.displayName = displayName.isEmpty ? modelID : displayName
@@ -54,6 +99,7 @@ public struct BridgedModel: Codable, Sendable, Equatable, Identifiable {
         self.outputPricePerMillion = outputPricePerMillion
         self.cachedInputPricePerMillion = cachedInputPricePerMillion
         self.cacheWriteInputPricePerMillion = cacheWriteInputPricePerMillion
+        self.capabilities = capabilities
     }
 
     public var id: String { modelID }
@@ -70,6 +116,7 @@ public struct BridgedModel: Codable, Sendable, Equatable, Identifiable {
         outputPricePerMillion = try c.decodeIfPresent(Double.self, forKey: .outputPricePerMillion)
         cachedInputPricePerMillion = try c.decodeIfPresent(Double.self, forKey: .cachedInputPricePerMillion)
         cacheWriteInputPricePerMillion = try c.decodeIfPresent(Double.self, forKey: .cacheWriteInputPricePerMillion)
+        capabilities = try c.decodeIfPresent(BridgedModelCapabilities.self, forKey: .capabilities)
     }
 
     /// Returns a bridged endpoint URL only when its transport is safe for use by

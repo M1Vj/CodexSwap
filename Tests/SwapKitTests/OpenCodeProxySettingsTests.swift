@@ -1044,6 +1044,654 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         // Process-wide bridge instance is exposed.
         _ = await SettingsStoreBridge.openCodeProxyPersistence.current()
     }
+
+    // MARK: - Rich /zen/v1/models capabilities, replay recovery, catalog fidelity & fallback
+
+    func testParseModelsExtractsPerModelReasoningCapabilitiesAndRecoversReplayPrefix() throws {
+        let richJSON = #"""
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "tinsel-alpha-free",
+              "name": "Tinsel Alpha Free",
+              "type": "chat",
+              "modalities": {"input": ["text"], "output": ["text"]},
+              "capabilities": {"reasoning": {"supported": true, "effort": ["max"]}, "effort_updates": false},
+              "limit": {"context": 1048576, "output": 524288},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "hy4-flash-free",
+              "name": "Hy4 flash Free",
+              "type": "chat",
+              "modalities": {"input": ["text"], "output": ["text"]},
+              "capabilities": {"reasoning": {"supported": true, "effort": ["high", "none"]}, "effort_updates": false},
+              "limit": {"context": 1048576},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "subq-savant-1.4-free",
+              "name": "SubQ Savant 1.4 Free",
+              "type": "chat",
+              "modalities": {"input": ["text", "image/jpeg", "audio/wav"], "output": ["text"]},
+              "capabilities": {
+                "reasoning": {"supported": true, "default": {"type": "effort", "value": "max"}, "effort": ["low", "high", "max"]},
+                "effort_updates": true
+              },
+              "limit": {"context": 4194304},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "big-pickle",
+              "name": "Big Pickle",
+              "type": "chat",
+              "modalities": {"input": ["text"], "output": ["text"]},
+              "capabilities": {"reasoning": {"supported": true}, "effort_updates": false},
+              "limit": {"context": 200000},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "jev-1.13-free",
+              "name": "Jev 1.13 Free",
+              "type": "decision",
+              "modalities": {"input": ["text"], "output": ["text"]},
+              "capabilities": {"reasoning": {"supported": false}, "effort_updates": false},
+              "limit": {"context": 64000},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "tools-only-paid",
+              "name": "Tools Only Paid",
+              "type": "chat",
+              "capabilities": {"tools": {"supported": true}},
+              "limit": {"context": true},
+              "cost": {"text": {"input": {"price": 2.5}, "output": {"price": 10}}}
+            }
+          ]
+        }
+        """#
+
+        // Simulate intent-replay truncated JSON prefix concatenated ahead of the complete JSON payload.
+        let truncatedPrefix = #"{"object":"list","data":[{"id":"partial","capabilities":{"reasoning":{"suppor"#
+        let replayBody = Data((truncatedPrefix + richJSON).utf8)
+        let parsed = try XCTUnwrap(
+            DispatcherUpstream.parseModelsIfValid(body: replayBody, baseURL: DispatcherUpstream.defaultBaseURL)
+        )
+        let byID = Dictionary(uniqueKeysWithValues: parsed.map { ($0.modelID, $0) })
+
+        let tinsel = try XCTUnwrap(byID["tinsel-alpha-free"])
+        XCTAssertEqual(tinsel.displayName, "Tinsel Alpha Free")
+        XCTAssertEqual(tinsel.capabilities?.supportedReasoningEfforts, ["max"])
+        XCTAssertEqual(tinsel.capabilities?.defaultReasoningEffort, "max")
+        XCTAssertEqual(tinsel.capabilities?.contextWindow, 1_048_576)
+        XCTAssertEqual(tinsel.capabilities?.inputModalities, ["text"])
+        XCTAssertEqual(tinsel.capabilities?.isFreeCost, true)
+
+        let hy4 = try XCTUnwrap(byID["hy4-flash-free"])
+        XCTAssertEqual(hy4.capabilities?.supportedReasoningEfforts, ["none", "high"])
+        XCTAssertEqual(hy4.capabilities?.defaultReasoningEffort, "high")
+
+        let subq = try XCTUnwrap(byID["subq-savant-1.4-free"])
+        XCTAssertEqual(subq.capabilities?.supportedReasoningEfforts, ["low", "high", "max"])
+        XCTAssertEqual(subq.capabilities?.defaultReasoningEffort, "max")
+        XCTAssertEqual(subq.capabilities?.supportsReasoningEffortUpdates, true)
+        XCTAssertEqual(subq.capabilities?.inputModalities, ["text", "image"])
+
+        let bigPickle = try XCTUnwrap(byID["big-pickle"])
+        XCTAssertEqual(bigPickle.capabilities?.reasoningSupported, true)
+        XCTAssertEqual(bigPickle.capabilities?.supportedReasoningEfforts, [])
+        XCTAssertNil(bigPickle.capabilities?.defaultReasoningEffort)
+
+        let jev = try XCTUnwrap(byID["jev-1.13-free"])
+        XCTAssertEqual(jev.capabilities?.modelType, "decision")
+        XCTAssertEqual(jev.capabilities?.reasoningSupported, false)
+        XCTAssertEqual(jev.capabilities?.supportedReasoningEfforts, [])
+        XCTAssertTrue(DispatcherUpstream.isNonChatModel(jev))
+        XCTAssertFalse(DispatcherUpstream.isFreeChatModel(jev))
+
+        let toolsOnly = try XCTUnwrap(byID["tools-only-paid"])
+        XCTAssertEqual(toolsOnly.capabilities?.reasoningSupported, false)
+        XCTAssertEqual(toolsOnly.capabilities?.supportedReasoningEfforts, [])
+        XCTAssertNil(toolsOnly.capabilities?.contextWindow, "boolean JSON value must never decode as context window")
+        XCTAssertEqual(toolsOnly.capabilities?.isFreeCost, false)
+        XCTAssertFalse(DispatcherUpstream.isFreeChatModel(toolsOnly))
+
+        // Corrupted payload without trailing valid list fails cleanly.
+        XCTAssertNil(DispatcherUpstream.parseModelsIfValid(body: Data("not-json".utf8), baseURL: DispatcherUpstream.defaultBaseURL))
+
+        // Formatting-independent replay recovery: metadata key first, spaced `"data" : [...]`,
+        // escaped quotes and braces inside strings, plus boundary/overflow context values and
+        // partial positive pricing fail-closed guard.
+        let formattedReplay = #"{"object":"list","data":[{"id":"partial""#
+            + #"{"meta":"ok \"escaped {brace}\"","data" : [{"id":"safe-max","name":"Safe Max","type":"chat","capabilities":{"reasoning":{"supported":true,"effort":["low","high"]}},"limit":{"context":9223372036854775807}},{"id":"overflow-2pow63","type":"chat","limit":{"context":9223372036854775808}},{"id":"huge-float","type":"chat","limit":{"context":1e30}},{"id":"fractional","type":"chat","limit":{"context":12.5}},{"id":"partial-paid-free","type":"chat","cost":{"text":{"input":{"price":1.25}}}},{"id":"cache-paid-free","type":"chat","cost":{"text":{"input":{"price":0,"cache":{"read":0.5}},"output":{"price":0}}}}]}"#
+        let recovered = try XCTUnwrap(
+            DispatcherUpstream.parseModelsIfValid(
+                body: Data(formattedReplay.utf8),
+                baseURL: DispatcherUpstream.defaultBaseURL
+            )
+        )
+        let recByID = Dictionary(uniqueKeysWithValues: recovered.map { ($0.modelID, $0) })
+        XCTAssertEqual(recByID["safe-max"]?.capabilities?.contextWindow, Int.max)
+        XCTAssertEqual(recByID["safe-max"]?.capabilities?.supportedReasoningEfforts, ["low", "high"])
+        XCTAssertNil(recByID["overflow-2pow63"]?.capabilities?.contextWindow, "2^63 must return nil instead of trapping Int(Double)")
+        XCTAssertNil(recByID["huge-float"]?.capabilities?.contextWindow)
+        XCTAssertNil(recByID["fractional"]?.capabilities?.contextWindow)
+        let partialPaid = try XCTUnwrap(recByID["partial-paid-free"])
+        XCTAssertEqual(partialPaid.capabilities?.isFreeCost, false)
+        XCTAssertFalse(DispatcherUpstream.isFreeChatModel(partialPaid), "any positive text price must exclude a -free named model")
+        let cachePaid = try XCTUnwrap(recByID["cache-paid-free"])
+        XCTAssertEqual(cachePaid.capabilities?.isFreeCost, false)
+        XCTAssertFalse(DispatcherUpstream.isFreeChatModel(cachePaid), "positive cache price must exclude a -free named model")
+
+        // Non-empty data with zero usable IDs returns nil (eligible for fallback), while empty data: [] stays valid.
+        XCTAssertNil(
+            DispatcherUpstream.parseModelsIfValid(
+                body: Data(#"{"object":"list","data":[{"name":"missing-id"},{"id":"   "}]}"#.utf8),
+                baseURL: DispatcherUpstream.defaultBaseURL
+            )
+        )
+        XCTAssertEqual(
+            DispatcherUpstream.parseModelsIfValid(
+                body: Data(#"{"object":"list","data":[]}"#.utf8),
+                baseURL: DispatcherUpstream.defaultBaseURL
+            ),
+            []
+        )
+    }
+
+    func testMergingDispatcherSlugsWritesPerModelReasoningLevelsAndStripsCodexAccountFields() throws {
+        let genuineCatalog: [String: Any] = [
+            "models": [
+                [
+                    "slug": "gpt-6.2-sol",
+                    "display_name": "GPT-6.2-Sol",
+                    "description": "Fast, go-to model for coding.",
+                    "visibility": "list",
+                    "list": NSNull(),
+                    "context_window": 500_000,
+                    "max_context_window": 872_000,
+                    "input_modalities": ["text", "image"],
+                    "supports_image_detail_original": true,
+                    "default_reasoning_level": "low",
+                    "supports_reasoning_effort_updates": true,
+                    "supports_reasoning_summaries": true,
+                    "default_reasoning_summary": "auto",
+                    "reasoning_summary_format": "experimental",
+                    "multi_agent_reasoning_effort": "xhigh",
+                    "service_tiers": [["id": "priority", "name": "Fast"]],
+                    "additional_speed_tiers": ["fast"],
+                    "available_access_programs": ["cyber": ["standard"]],
+                    "upgrade": "gpt-7-sol",
+                    "availability_nux": "banner",
+                    "supported_reasoning_levels": [
+                        ["effort": "low", "description": "Fast responses with lighter reasoning"],
+                        ["effort": "medium", "description": "Balanced"],
+                        ["effort": "high", "description": "Greater reasoning depth"],
+                        ["effort": "xhigh", "description": "Extra high"],
+                        ["effort": "max", "description": "Maximum reasoning"],
+                        ["effort": "ultra", "description": "Ultra delegation"],
+                    ],
+                ],
+            ],
+        ]
+        let genuineData = try JSONSerialization.data(withJSONObject: genuineCatalog)
+        let base = DispatcherUpstream.chatCompletionsBaseURL(from: DispatcherUpstream.defaultBaseURL)
+        let dispatcherModels = [
+            BridgedModel(
+                modelID: "tinsel-alpha-free",
+                displayName: "Tinsel Alpha Free",
+                baseURL: base,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: ["max"],
+                    defaultReasoningEffort: "max",
+                    supportsReasoningEffortUpdates: false,
+                    contextWindow: 1_048_576,
+                    inputModalities: ["text"],
+                    isFreeCost: true
+                )
+            ),
+            BridgedModel(
+                modelID: "hy4-flash-free",
+                displayName: "Hy4 flash Free",
+                baseURL: base,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: ["none", "high"],
+                    defaultReasoningEffort: "high",
+                    supportsReasoningEffortUpdates: false,
+                    contextWindow: 1_048_576,
+                    inputModalities: ["text"],
+                    isFreeCost: true
+                )
+            ),
+            BridgedModel(
+                modelID: "big-pickle",
+                displayName: "Big Pickle",
+                baseURL: base,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: [],
+                    defaultReasoningEffort: nil,
+                    supportsReasoningEffortUpdates: false,
+                    contextWindow: 200_000,
+                    inputModalities: ["text"],
+                    isFreeCost: true
+                )
+            ),
+            BridgedModel(
+                modelID: "multimodal-updates-chat",
+                displayName: "Multimodal Updates Chat",
+                baseURL: base,
+                upstream: .chatCompletions,
+                capabilities: BridgedModelCapabilities(
+                    modelType: "chat",
+                    reasoningSupported: true,
+                    supportedReasoningEfforts: ["low", "high", "max"],
+                    defaultReasoningEffort: "high",
+                    supportsReasoningEffortUpdates: true,
+                    contextWindow: 4_194_304,
+                    inputModalities: ["text", "image"],
+                    isFreeCost: true
+                )
+            ),
+            BridgedModel(
+                modelID: "legacy-fallback-model",
+                displayName: "legacy-fallback-model",
+                baseURL: base,
+                capabilities: nil
+            ),
+        ]
+
+        let merged = try XCTUnwrap(
+            DispatcherUpstream.mergingDispatcherSlugs(
+                upstreamCatalogBody: genuineData,
+                dispatcherModels: dispatcherModels
+            )
+        )
+        let root = try XCTUnwrap(try JSONSerialization.jsonObject(with: merged) as? [String: Any])
+        let models = try XCTUnwrap(root["models"] as? [[String: Any]])
+        let bySlug = Dictionary(uniqueKeysWithValues: models.compactMap { entry -> (String, [String: Any])? in
+            guard let slug = entry["slug"] as? String else { return nil }
+            return (slug, entry)
+        })
+
+        // Genuine Codex entry stays untouched.
+        let codex = try XCTUnwrap(bySlug["gpt-6.2-sol"])
+        XCTAssertEqual(codex["default_reasoning_level"] as? String, "low")
+        XCTAssertNotNil(codex["service_tiers"])
+        XCTAssertNotNil(codex["available_access_programs"])
+
+        // Tinsel: only ["max"], default "max", 1M ctx, text-only, Codex-only fields stripped.
+        let tinsel = try XCTUnwrap(bySlug["tinsel-alpha-free"])
+        let tinselLevels = try XCTUnwrap(tinsel["supported_reasoning_levels"] as? [[String: Any]])
+        XCTAssertEqual(tinselLevels.compactMap { $0["effort"] as? String }, ["max"])
+        XCTAssertEqual(tinselLevels.first?["description"] as? String, "Maximum reasoning")
+        XCTAssertEqual(tinsel["default_reasoning_level"] as? String, "max")
+        XCTAssertEqual(tinsel["context_window"] as? Int, 1_048_576)
+        XCTAssertNil(tinsel["max_context_window"])
+        XCTAssertEqual(tinsel["input_modalities"] as? [String], ["text"])
+        XCTAssertEqual(tinsel["supports_image_detail_original"] as? Bool, false)
+        XCTAssertEqual(tinsel["supports_reasoning_effort_updates"] as? Bool, false)
+        XCTAssertNil(tinsel["service_tiers"])
+        XCTAssertNil(tinsel["additional_speed_tiers"])
+        XCTAssertNil(tinsel["available_access_programs"])
+        XCTAssertNil(tinsel["upgrade"])
+        XCTAssertNil(tinsel["availability_nux"])
+        XCTAssertNil(tinsel["multi_agent_reasoning_effort"])
+
+        // Hy4: ["none", "high"], default "high", clean description for "none".
+        let hy4 = try XCTUnwrap(bySlug["hy4-flash-free"])
+        let hy4Levels = try XCTUnwrap(hy4["supported_reasoning_levels"] as? [[String: Any]])
+        XCTAssertEqual(hy4Levels.compactMap { $0["effort"] as? String }, ["none", "high"])
+        XCTAssertEqual(hy4["default_reasoning_level"] as? String, "high")
+
+        // Big Pickle: empty supported_reasoning_levels and omitted default_reasoning_level.
+        let bigPickle = try XCTUnwrap(bySlug["big-pickle"])
+        let bigPickleLevels = try XCTUnwrap(bigPickle["supported_reasoning_levels"] as? [[String: Any]])
+        XCTAssertTrue(bigPickleLevels.isEmpty)
+        XCTAssertNil(bigPickle["default_reasoning_level"])
+        XCTAssertEqual(bigPickle["context_window"] as? Int, 200_000)
+
+        // Chat-bridge clones must NOT advertise image input, reasoning summaries, or in-band
+        // effort updates that AlphaBridge cannot translate, even when upstream metadata lists them.
+        let multimodalChat = try XCTUnwrap(bySlug["multimodal-updates-chat"])
+        XCTAssertEqual(multimodalChat["supports_reasoning_effort_updates"] as? Bool, false)
+        XCTAssertEqual(multimodalChat["supports_reasoning_summaries"] as? Bool, false)
+        XCTAssertEqual(multimodalChat["default_reasoning_summary"] as? String, "none")
+        XCTAssertNil(multimodalChat["reasoning_summary_format"])
+        XCTAssertEqual(multimodalChat["input_modalities"] as? [String], ["text"])
+        XCTAssertEqual(multimodalChat["supports_image_detail_original"] as? Bool, false)
+        XCTAssertEqual(multimodalChat["context_window"] as? Int, 4_194_304)
+
+        // Legacy fallback without capabilities never inherits gpt-6.2-sol's ultra/service_tiers.
+        let legacy = try XCTUnwrap(bySlug["legacy-fallback-model"])
+        let legacyLevels = try XCTUnwrap(legacy["supported_reasoning_levels"] as? [[String: Any]])
+        XCTAssertTrue(legacyLevels.isEmpty)
+        XCTAssertNil(legacy["default_reasoning_level"])
+        XCTAssertNil(legacy["service_tiers"])
+        XCTAssertEqual(legacy["input_modalities"] as? [String], ["text"])
+        XCTAssertEqual(legacy["supports_image_detail_original"] as? Bool, false)
+    }
+
+    func testFetchRosterPrefersZenModelsAndFallsBackToCodexModelsOnlyOnNotFoundOrMalformed() async throws {
+        // 1. /zen/v1/models returns 404 -> falls back cleanly to /codex/models.
+        let fallbackServer = PathRoutingTestHTTPServer(routes: [
+            "/zen/v1/models": (.notFound, #"{"error":"not_found"}"#),
+            "/codex/models": (.ok, #"{"object":"list","data":[{"id":"big-pickle"}]}"#),
+        ])
+        let fallbackURL = try await fallbackServer.start()
+        defer { Task { await fallbackServer.stop() } }
+
+        let fallbackModels = await DispatcherUpstream(baseURL: fallbackURL.absoluteString)
+            .models(httpClient: HTTPClient.shared)
+        XCTAssertEqual(fallbackModels.map(\.modelID), ["big-pickle"])
+        XCTAssertNil(fallbackModels.first?.capabilities)
+        XCTAssertEqual(fallbackServer.recordedPaths(), ["/zen/v1/models", "/codex/models"])
+
+        // 2. /zen/v1/models returns HTTP 200 with malformed body -> falls back cleanly to /codex/models.
+        let malformedServer = PathRoutingTestHTTPServer(routes: [
+            "/zen/v1/models": (.ok, "not-valid-json-at-all"),
+            "/codex/models": (.ok, #"{"object":"list","data":[{"id":"fallback-after-malformed"}]}"#),
+        ])
+        let malformedURL = try await malformedServer.start()
+        defer { Task { await malformedServer.stop() } }
+
+        let malformedFallbackModels = await DispatcherUpstream(baseURL: malformedURL.absoluteString)
+            .models(httpClient: HTTPClient.shared)
+        XCTAssertEqual(malformedFallbackModels.map(\.modelID), ["fallback-after-malformed"])
+        XCTAssertEqual(malformedServer.recordedPaths(), ["/zen/v1/models", "/codex/models"])
+
+        // 2b. /zen/v1/models returns HTTP 200 with non-empty data containing zero usable IDs -> falls back to /codex/models.
+        let unusableRowsServer = PathRoutingTestHTTPServer(routes: [
+            "/zen/v1/models": (.ok, #"{"object":"list","data":[{"name":"no-id"},{"id":""}]}"#),
+            "/codex/models": (.ok, #"{"object":"list","data":[{"id":"fallback-after-unusable-rows"}]}"#),
+        ])
+        let unusableRowsURL = try await unusableRowsServer.start()
+        defer { Task { await unusableRowsServer.stop() } }
+
+        let unusableRowsModels = await DispatcherUpstream(baseURL: unusableRowsURL.absoluteString)
+            .models(httpClient: HTTPClient.shared)
+        XCTAssertEqual(unusableRowsModels.map(\.modelID), ["fallback-after-unusable-rows"])
+        XCTAssertEqual(unusableRowsServer.recordedPaths(), ["/zen/v1/models", "/codex/models"])
+
+        // 3. /zen/v1/models returns 503 -> fails fast in 1 request without hitting /codex/models.
+        let unavailableServer = PathRoutingTestHTTPServer(routes: [
+            "/zen/v1/models": (.serviceUnavailable, #"{"error":"unavailable"}"#),
+            "/codex/models": (.ok, #"{"object":"list","data":[{"id":"should-not-be-fetched"}]}"#),
+        ])
+        let unavailableURL = try await unavailableServer.start()
+        defer { Task { await unavailableServer.stop() } }
+
+        let unavailableModels = await DispatcherUpstream(baseURL: unavailableURL.absoluteString)
+            .models(httpClient: HTTPClient.shared)
+        XCTAssertTrue(unavailableModels.isEmpty)
+        XCTAssertEqual(unavailableServer.recordedPaths(), ["/zen/v1/models"])
+
+        // 4. /zen/v1/models returns 200 with rich metadata -> stops after 1 request (never calls /codex/models).
+        let zenServer = PathRoutingTestHTTPServer(routes: [
+            "/zen/v1/models": (
+                .ok,
+                #"{"object":"list","data":[{"id":"deepseek-v4.1-flash-free","name":"DeepSeek V4.1 Flash Free","type":"chat","capabilities":{"reasoning":{"supported":true,"effort":["low","high","max"]}},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}}]}"#
+            ),
+            "/codex/models": (.ok, #"{"object":"list","data":[{"id":"should-not-be-fetched"}]}"#),
+        ])
+        let zenURL = try await zenServer.start()
+        defer { Task { await zenServer.stop() } }
+
+        let zenModels = await DispatcherUpstream(baseURL: zenURL.absoluteString)
+            .models(httpClient: HTTPClient.shared)
+        XCTAssertEqual(zenModels.map(\.modelID), ["deepseek-v4.1-flash-free"])
+        XCTAssertEqual(zenModels.first?.capabilities?.supportedReasoningEfforts, ["low", "high", "max"])
+        XCTAssertEqual(zenServer.recordedPaths(), ["/zen/v1/models"])
+    }
+
+    func testProxyServerEndToEndCatalogAndResponsesApplyPerModelReasoningCapabilities() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("proxy-e2e-reasoning-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let gatewayCatalog = #"""
+        {
+          "models": [
+            {
+              "slug": "gpt-6.2-sol",
+              "display_name": "GPT-6.2-Sol",
+              "description": "Flagship",
+              "visibility": "list",
+              "list": null,
+              "default_reasoning_level": "low",
+              "service_tiers": [{"id": "priority", "name": "Fast"}],
+              "supported_reasoning_levels": [
+                {"effort": "low", "description": "Low"},
+                {"effort": "high", "description": "High"},
+                {"effort": "max", "description": "Max"},
+                {"effort": "ultra", "description": "Ultra"}
+              ]
+            }
+          ]
+        }
+        """#
+        let gatewayServer = LocalTestHTTPServer(responseBody: gatewayCatalog)
+        let gatewayURL = try await gatewayServer.start()
+        defer { Task { await gatewayServer.stop() } }
+        let gatewayPort = try XCTUnwrap(gatewayURL.port)
+
+        let zenPayload = #"""
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "hy4-flash-free",
+              "name": "Hy4 flash Free",
+              "type": "chat",
+              "capabilities": {"reasoning": {"supported": true, "effort": ["none", "high"]}},
+              "limit": {"context": 1048576},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "big-pickle",
+              "name": "Big Pickle",
+              "type": "chat",
+              "capabilities": {"reasoning": {"supported": true}},
+              "limit": {"context": 200000},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            },
+            {
+              "id": "jev-1.13-free",
+              "name": "Jev 1.13 Free",
+              "type": "decision",
+              "capabilities": {"reasoning": {"supported": false}},
+              "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}
+            }
+          ]
+        }
+        """#
+        let chatCompletionBody = #"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"ok","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}"#
+        let dispatcherServer = PathRoutingTestHTTPServer(routes: [
+            "/zen/v1/models": (.ok, zenPayload),
+            "/zen/v1/chat/completions": (.ok, chatCompletionBody),
+        ])
+        let dispatcherURL = try await dispatcherServer.start()
+        defer { Task { await dispatcherServer.stop() } }
+
+        let slugCache = CodexCatalogSlugCache(loader: { ["gpt-6.2-sol"] })
+        let catalogCache = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: dispatcherURL.absoluteString),
+            codexSlugs: slugCache
+        )
+        _ = await catalogCache.knownCodexSlugs()
+
+        var mutableSettings = Settings.default
+        mutableSettings.bridgedModels = []
+        mutableSettings.openCodeProxyModelsEnabled = true
+        mutableSettings.openCodeProxyFreeModelsOnly = true
+        let settings = mutableSettings
+
+        var config = ProxyServer.Config()
+        config.dispatcherCatalog = catalogCache
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "synthetic-key")) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let server = ProxyServer(store: store, config: config, settingsProvider: { settings })
+        try await server.start()
+        defer { Task { await server.stop() } }
+        let boundProxyPort = await server.port()
+        let proxyPort = try XCTUnwrap(boundProxyPort)
+
+        // 1. /backend-api/codex/models excludes decision model jev-1.13-free and carries exact per-model levels.
+        var catReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/models")
+        catReq.method = .GET
+        let catResp = try await HTTPClient.shared.execute(catReq, timeout: .seconds(10))
+        let catData = Data(buffer: try await catResp.body.collect(upTo: 1024 * 1024))
+        XCTAssertEqual(catResp.status, .ok)
+        let catRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: catData) as? [String: Any])
+        let catModels = try XCTUnwrap(catRoot["models"] as? [[String: Any]])
+        XCTAssertEqual(catModels.compactMap { $0["slug"] as? String }, ["gpt-6.2-sol", "hy4-flash-free", "big-pickle"])
+
+        let hy4Entry = try XCTUnwrap(catModels.first { ($0["slug"] as? String) == "hy4-flash-free" })
+        let hy4Levels = try XCTUnwrap(hy4Entry["supported_reasoning_levels"] as? [[String: Any]])
+        XCTAssertEqual(hy4Levels.compactMap { $0["effort"] as? String }, ["none", "high"])
+        XCTAssertEqual(hy4Entry["default_reasoning_level"] as? String, "high")
+        XCTAssertNil(hy4Entry["service_tiers"])
+
+        let bigPickleEntry = try XCTUnwrap(catModels.first { ($0["slug"] as? String) == "big-pickle" })
+        let bpLevels = try XCTUnwrap(bigPickleEntry["supported_reasoning_levels"] as? [[String: Any]])
+        XCTAssertTrue(bpLevels.isEmpty)
+        XCTAssertNil(bigPickleEntry["default_reasoning_level"])
+
+        // 2. POST /responses for hy4-flash-free with reasoning.effort = "none" sends reasoning_effort: "none".
+        var hy4Req = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+        hy4Req.method = .POST
+        hy4Req.headers.add(name: "Content-Type", value: "application/json")
+        hy4Req.body = .bytes(ByteBuffer(string: #"{"model":"hy4-flash-free","stream":false,"reasoning":{"effort":"none"},"input":"hi"}"#))
+        let hy4Resp = try await HTTPClient.shared.execute(hy4Req, timeout: .seconds(10))
+        XCTAssertEqual(hy4Resp.status, .ok)
+
+        // 3. POST /responses for big-pickle with global reasoning.effort = "high" omits reasoning_effort.
+        var bpReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+        bpReq.method = .POST
+        bpReq.headers.add(name: "Content-Type", value: "application/json")
+        bpReq.body = .bytes(ByteBuffer(string: #"{"model":"big-pickle","stream":false,"reasoning":{"effort":"high"},"input":"hi"}"#))
+        let bpResp = try await HTTPClient.shared.execute(bpReq, timeout: .seconds(10))
+        XCTAssertEqual(bpResp.status, .ok)
+
+        let postBodies = dispatcherServer.recordedPostBodies()
+        XCTAssertEqual(postBodies.count, 2)
+        let firstJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: postBodies[0]) as? [String: Any])
+        XCTAssertEqual(firstJSON["model"] as? String, "hy4-flash-free")
+        XCTAssertEqual(firstJSON["reasoning_effort"] as? String, "none")
+
+        let secondJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: postBodies[1]) as? [String: Any])
+        XCTAssertEqual(secondJSON["model"] as? String, "big-pickle")
+        XCTAssertNil(secondJSON["reasoning_effort"])
+    }
+}
+
+private final class PathRoutingTestHTTPServer: @unchecked Sendable {
+    private var group: MultiThreadedEventLoopGroup?
+    private var channel: Channel?
+    private let routes: [String: (HTTPResponseStatus, String)]
+    private let recorder = Recorder()
+
+    init(routes: [String: (HTTPResponseStatus, String)]) {
+        self.routes = routes
+    }
+
+    func start() async throws -> URL {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        self.group = group
+        let routes = routes
+        let recorder = recorder
+        let ch = try await ServerBootstrap(group: group)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer { channel in
+                do {
+                    try channel.pipeline.syncOperations.configureHTTPServerPipeline()
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
+                }
+                return channel.pipeline.addHandler(Handler(routes: routes, recorder: recorder))
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+        self.channel = ch
+        let port = ch.localAddress?.port ?? 0
+        return URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    func stop() async {
+        let activeChannel = channel
+        channel = nil
+        let activeGroup = group
+        group = nil
+        try? await activeChannel?.close()
+        try? await activeGroup?.shutdownGracefully()
+    }
+
+    func recordedPaths() -> [String] { recorder.paths() }
+    func recordedPostBodies() -> [Data] { recorder.postBodies() }
+
+    private final class Recorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedPaths: [String] = []
+        private var storedPostBodies: [Data] = []
+        func add(path: String, method: HTTPMethod, body: Data) {
+            lock.lock()
+            storedPaths.append(path)
+            if method == .POST {
+                storedPostBodies.append(body)
+            }
+            lock.unlock()
+        }
+        func paths() -> [String] { lock.lock(); defer { lock.unlock() }; return storedPaths }
+        func postBodies() -> [Data] { lock.lock(); defer { lock.unlock() }; return storedPostBodies }
+    }
+
+    private final class Handler: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = HTTPServerRequestPart
+        private let routes: [String: (HTTPResponseStatus, String)]
+        private let recorder: Recorder
+        private var head: HTTPRequestHead?
+        private var body = ByteBuffer()
+
+        init(routes: [String: (HTTPResponseStatus, String)], recorder: Recorder) {
+            self.routes = routes
+            self.recorder = recorder
+        }
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            switch unwrapInboundIn(data) {
+            case .head(let h):
+                head = h
+                body.clear()
+            case .body(var chunk):
+                body.writeBuffer(&chunk)
+            case .end:
+                guard let head else { return }
+                let path = head.uri.split(separator: "?", maxSplits: 1).first.map(String.init) ?? head.uri
+                recorder.add(path: path, method: head.method, body: Data(buffer: body))
+                let (status, respBody) = routes[path] ?? (.notFound, #"{"error":"not_found"}"#)
+                let payload = ByteBuffer(string: respBody)
+                var headers = HTTPHeaders()
+                headers.add(name: "Content-Type", value: "application/json")
+                headers.add(name: "Content-Length", value: String(payload.readableBytes))
+                headers.add(name: "Connection", value: "close")
+                context.writeAndFlush(
+                    NIOAny(HTTPServerResponsePart.head(HTTPResponseHead(version: .http1_1, status: status, headers: headers))),
+                    promise: nil
+                )
+                context.writeAndFlush(NIOAny(HTTPServerResponsePart.body(.byteBuffer(payload))), promise: nil)
+                context.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
+                context.close(promise: nil)
+            }
+        }
+    }
 }
 
 // MARK: - Minimal local HTTP server helper
