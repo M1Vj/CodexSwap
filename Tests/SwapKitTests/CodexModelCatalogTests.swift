@@ -542,6 +542,34 @@ final class CodexModelCatalogTests: XCTestCase {
         XCTAssertEqual(byID["gpt-6-luna"]?.isHidden, false)
     }
 
+    func testParsesNoneAndMinimalEffortsBeforeLowWhilePreservingUnknownAndUltraOrder() async throws {
+        let raw = #"""
+        {
+          "models": [
+            {
+              "slug": "nemotron-3.5-super-vl-free",
+              "display_name": "Nemotron 3.5 Super VL Free",
+              "supported_reasoning_levels": [
+                {"effort": "xhigh"},
+                {"effort": "low"},
+                {"effort": "none"},
+                {"effort": "high"},
+                {"effort": "minimal"},
+                {"effort": "medium"}
+              ]
+            }
+          ]
+        }
+        """#
+        let models = try await CodexModelCatalogService(
+            runner: StubRunner(result: .success(.init(stdout: Data(raw.utf8), exitCode: 0)))
+        ).load()
+        XCTAssertEqual(
+            models.first?.supportedReasoningEfforts.map(\.rawValue),
+            ["none", "minimal", "low", "medium", "high", "xhigh"]
+        )
+    }
+
     private func assertCatalogError(
         _ expected: CodexModelCatalogError,
         from service: CodexModelCatalogService,

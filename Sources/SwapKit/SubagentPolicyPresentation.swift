@@ -995,6 +995,8 @@ public struct SubagentPolicyPresentationState: Sendable, Equatable {
 
     private static func effortRank(_ effort: CodexReasoningEffort) -> Int {
         switch effort.rawValue {
+        case "none": return -2
+        case "minimal": return -1
         case "low": return 0
         case "medium": return 1
         case "high": return 2

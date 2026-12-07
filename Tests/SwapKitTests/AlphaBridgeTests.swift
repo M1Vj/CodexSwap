@@ -490,6 +490,122 @@ final class AlphaBridgeTests: XCTestCase {
         )
     }
 
+    func testResolveReasoningEffortHonorsExactPerModelCapabilitiesAndClampsCrossModelRequests() throws {
+        // 1. Exact pass-through for models supporting none/minimal/medium/xhigh.
+        let nemotronCaps = BridgedModelCapabilities(
+            modelType: "chat",
+            reasoningSupported: true,
+            supportedReasoningEfforts: ["none", "minimal", "low", "medium", "high", "xhigh"],
+            defaultReasoningEffort: "high"
+        )
+        for effort in ["none", "minimal", "low", "medium", "high", "xhigh"] {
+            XCTAssertEqual(
+                AlphaBridge.resolveReasoningEffort(effort, capabilities: nemotronCaps),
+                .send(effort),
+                "supported effort \(effort) must pass through verbatim"
+            )
+        }
+        // Stale config requesting max/ultra clamps to highest supported (xhigh).
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("max", capabilities: nemotronCaps), .send("xhigh"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("ultra", capabilities: nemotronCaps), .send("xhigh"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort(nil, capabilities: nemotronCaps), .send("high"))
+
+        // 2. DeepSeek-style ["low", "high", "max"]: medium ties between low/high and breaks upward to high.
+        let deepseekCaps = BridgedModelCapabilities(
+            modelType: "chat",
+            reasoningSupported: true,
+            supportedReasoningEfforts: ["low", "high", "max"],
+            defaultReasoningEffort: "high"
+        )
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("low", capabilities: deepseekCaps), .send("low"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("medium", capabilities: deepseekCaps), .send("high"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("high", capabilities: deepseekCaps), .send("high"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("xhigh", capabilities: deepseekCaps), .send("max"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("minimal", capabilities: deepseekCaps), .send("low"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("none", capabilities: deepseekCaps), .send("low"))
+
+        // 3. Hy4-style ["none", "high"]: explicit "none" stays "none", active reasoning requests stay "high".
+        let hy4Caps = BridgedModelCapabilities(
+            modelType: "chat",
+            reasoningSupported: true,
+            supportedReasoningEfforts: ["none", "high"],
+            defaultReasoningEffort: "high"
+        )
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("none", capabilities: hy4Caps), .send("none"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("minimal", capabilities: hy4Caps), .send("high"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("low", capabilities: hy4Caps), .send("high"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("high", capabilities: hy4Caps), .send("high"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("max", capabilities: hy4Caps), .send("high"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort(nil, capabilities: hy4Caps), .send("high"))
+
+        // 4. Single-tier ["max"] (tinsel-alpha-free).
+        let tinselCaps = BridgedModelCapabilities(
+            modelType: "chat",
+            reasoningSupported: true,
+            supportedReasoningEfforts: ["max"],
+            defaultReasoningEffort: "max"
+        )
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("low", capabilities: tinselCaps), .send("max"))
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort(nil, capabilities: tinselCaps), .send("max"))
+
+        // 5. Explicit default "medium" is honored when caller omits reasoning.
+        let qwenCaps = BridgedModelCapabilities(
+            modelType: "chat",
+            reasoningSupported: true,
+            supportedReasoningEfforts: ["low", "medium", "xhigh"],
+            defaultReasoningEffort: "medium"
+        )
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort(nil, capabilities: qwenCaps), .send("medium"))
+
+        // 6. Models with no selectable effort tiers (big-pickle / decision models) omit reasoning_effort
+        //    even when the caller carries a global Codex effort, while still failing closed on unknown tokens.
+        let fixedReasoningCaps = BridgedModelCapabilities(
+            modelType: "chat",
+            reasoningSupported: true,
+            supportedReasoningEfforts: [],
+            defaultReasoningEffort: nil
+        )
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort(nil, capabilities: fixedReasoningCaps), .omit)
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("high", capabilities: fixedReasoningCaps), .omit)
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("none", capabilities: fixedReasoningCaps), .omit)
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("future-v9", capabilities: fixedReasoningCaps), .invalid)
+
+        // 7. Legacy nil capabilities omits "none" safely without breaking existing low/high/max mapping.
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("none", capabilities: nil), .omit)
+        XCTAssertEqual(AlphaBridge.resolveReasoningEffort("future-v9", capabilities: nil), .invalid)
+
+        // 8. End-to-end chatPayload emits or omits reasoning_effort according to model capabilities.
+        let fixedPayload = try XCTUnwrap(AlphaBridge.chatPayload(
+            fromResponsesData: Data(#"{"model":"big-pickle","reasoning":{"effort":"high"},"input":"hi"}"#.utf8),
+            model: "big-pickle",
+            capabilities: fixedReasoningCaps
+        ))
+        XCTAssertNil(fixedPayload["reasoning_effort"], "models with no effort tiers must omit reasoning_effort")
+
+        let hy4NonePayload = try XCTUnwrap(AlphaBridge.chatPayload(
+            fromResponsesData: Data(#"{"model":"hy4-flash-free","reasoning":{"effort":"none"},"input":"hi"}"#.utf8),
+            model: "hy4-flash-free",
+            capabilities: hy4Caps
+        ))
+        XCTAssertEqual(hy4NonePayload["reasoning_effort"] as? String, "none")
+
+        let mediumPayload = try XCTUnwrap(AlphaBridge.chatPayload(
+            fromResponsesData: Data(#"{"model":"nemotron-3.5-super-vl-free","reasoning":{"effort":"medium"},"input":"hi"}"#.utf8),
+            model: "nemotron-3.5-super-vl-free",
+            capabilities: nemotronCaps
+        ))
+        XCTAssertEqual(mediumPayload["reasoning_effort"] as? String, "medium")
+
+        XCTAssertNil(
+            AlphaBridge.chatPayload(
+                fromResponsesData: Data(#"{"model":"big-pickle","reasoning":{"effort":"future-v9"},"input":"hi"}"#.utf8),
+                model: "big-pickle",
+                capabilities: fixedReasoningCaps
+            ),
+            "unknown reasoning effort must still fail closed on fixed-reasoning models"
+        )
+    }
+
     private func translatedEvents(_ chunks: [String]) -> String {
         var translator = AlphaSSETranslator(model: "x-preview-f-free")
         var collected = Data()

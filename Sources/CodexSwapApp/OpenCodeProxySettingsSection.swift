@@ -11,6 +11,7 @@ enum OpenCodeProxySettingsPresentation {
         let isBlockedByFreeOnly: Bool
         let isReservedForCodex: Bool
         let isExposed: Bool
+        let capabilitySummary: String?
 
         var id: String { modelID }
     }
@@ -69,8 +70,8 @@ enum OpenCodeProxySettingsPresentation {
             if !query.isEmpty, !normalizedID.contains(query) {
                 return nil
             }
-            let isNonChat = DispatcherUpstream.isNonChatModelID(id)
-            let isFreeChat = DispatcherUpstream.isFreeChatModelID(id)
+            let isNonChat = DispatcherUpstream.isNonChatModel(model)
+            let isFreeChat = DispatcherUpstream.isFreeChatModel(model)
             let isExcluded = excluded.contains(normalizedID)
             let isBlockedByFreeOnly = freeModelsOnly && !isFreeChat
             let isReservedForCodex = reserved.contains(normalizedID)
@@ -82,9 +83,55 @@ enum OpenCodeProxySettingsPresentation {
                 isExcluded: isExcluded,
                 isBlockedByFreeOnly: isBlockedByFreeOnly,
                 isReservedForCodex: isReservedForCodex,
-                isExposed: isExposed
+                isExposed: isExposed,
+                capabilitySummary: capabilitySummary(for: model.capabilities)
             )
         }
+    }
+
+    static func capabilitySummary(for capabilities: BridgedModelCapabilities?) -> String? {
+        guard let capabilities else { return nil }
+        var parts: [String] = []
+        if let modelType = capabilities.modelType, !modelType.isEmpty, modelType != "chat" {
+            parts.append(modelType.capitalized)
+        }
+        if let rawEfforts = capabilities.supportedReasoningEfforts {
+            let efforts = DispatcherUpstream.canonicalizeReasoningEfforts(rawEfforts)
+            if !efforts.isEmpty {
+                let list = efforts.joined(separator: ", ")
+                if efforts.count > 1,
+                   let defaultEffort = DispatcherUpstream.preferredDefaultReasoningEffort(
+                       from: efforts,
+                       explicitDefault: capabilities.defaultReasoningEffort
+                   ) {
+                    parts.append("Reasoning: \(list) (default \(defaultEffort))")
+                } else {
+                    parts.append("Reasoning: \(list)")
+                }
+            } else if capabilities.reasoningSupported == true {
+                parts.append("Reasoning: built-in")
+            } else if capabilities.reasoningSupported == false {
+                parts.append("No reasoning")
+            }
+        } else if capabilities.reasoningSupported == false {
+            parts.append("No reasoning")
+        }
+        if let ctx = capabilities.contextWindow, ctx > 0 {
+            parts.append(formattedContextWindow(ctx))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private static func formattedContextWindow(_ tokens: Int) -> String {
+        if tokens >= 1_000_000 {
+            let millions = Int((Double(tokens) / 1_000_000.0).rounded())
+            return "\(millions)M ctx"
+        }
+        if tokens >= 1_000 {
+            let thousands = Int((Double(tokens) / 1_000.0).rounded())
+            return "\(thousands)K ctx"
+        }
+        return "\(tokens) ctx"
     }
 
     private static func normalizedSlugSet(_ raw: Set<String>) -> Set<String> {
@@ -152,8 +199,8 @@ struct OpenCodeProxySettingsDraft: Equatable, Sendable {
     mutating func hideNonChat(in discovered: [BridgedModel]) -> (token: UInt, snapshot: OpenCodeProxyModelSettings)? {
         guard hasHydrated else { return nil }
         let nonChatIDs = discovered
+            .filter { DispatcherUpstream.isNonChatModel($0) }
             .map(\.modelID)
-            .filter { DispatcherUpstream.isNonChatModelID($0) }
         excludedModels = SwapKit.Settings.normalizeOpenCodeProxyExcludedModels(excludedModels + nonChatIDs)
         return nextPersistPayload()
     }
@@ -226,7 +273,7 @@ struct OpenCodeProxySettingsSection: View {
                 .map { $0.lowercased() }
         )
         return discoveredModels.contains { model in
-            DispatcherUpstream.isNonChatModelID(model.modelID)
+            DispatcherUpstream.isNonChatModel(model)
                 && !excluded.contains(model.modelID.lowercased())
         }
     }
@@ -350,6 +397,7 @@ struct OpenCodeProxySettingsSection: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                     } else {
+                        let rowHeight: CGFloat = visibleRows.contains(where: { $0.capabilitySummary != nil }) ? 44 : 32
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 6) {
                                 ForEach(visibleRows) { row in
@@ -358,7 +406,7 @@ struct OpenCodeProxySettingsSection: View {
                             }
                             .padding(.vertical, 2)
                         }
-                        .frame(height: min(280, max(44, CGFloat(visibleRows.count) * 32 + 12)))
+                        .frame(height: min(320, max(48, CGFloat(visibleRows.count) * rowHeight + 12)))
                     }
                 }
             }
@@ -390,21 +438,32 @@ struct OpenCodeProxySettingsSection: View {
     @ViewBuilder
     private func modelRow(_ row: OpenCodeProxySettingsPresentation.Row) -> some View {
         HStack(spacing: 8) {
-            Text(row.modelID)
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(row.isExposed ? Color.primary : Color.secondary)
-                .textSelection(.enabled)
-                .lineLimit(1)
-                .truncationMode(.middle)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(row.modelID)
+                        .font(.system(.callout, design: .monospaced))
+                        .foregroundStyle(row.isExposed ? Color.primary : Color.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
 
-            if row.isFreeChat {
-                badge("Free", tint: .green)
-            }
-            if row.isNonChat {
-                badge("Non-chat", tint: .orange)
-            }
-            if row.isReservedForCodex {
-                badge("Reserved for Codex", tint: .secondary)
+                    if row.isFreeChat {
+                        badge("Free", tint: .green)
+                    }
+                    if row.isNonChat {
+                        badge("Non-chat", tint: .orange)
+                    }
+                    if row.isReservedForCodex {
+                        badge("Reserved for Codex", tint: .secondary)
+                    }
+                }
+                if let summary = row.capabilitySummary {
+                    Text(summary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
 
             Spacer()
