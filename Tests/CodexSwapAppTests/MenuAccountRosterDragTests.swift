@@ -234,13 +234,18 @@ final class MenuAccountRosterDragTests: XCTestCase {
     func testSingleClickBelowThresholdSelectsLegacyRowWithoutReordering() async throws {
         var reorderedCalls: [[String]] = []
         var selectCalls: [String] = []
+        let selectionSettled = XCTestExpectation(description: "Single click selects a roster row")
+        selectionSettled.assertForOverFulfill = true
         let roster = MenuAccountRosterView(
             items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
             width: 360,
             isEnabled: true,
             allowsReorder: true,
             doubleClickGraceInterval: 0.03,
-            onSelect: { selectCalls.append($0) },
+            onSelect: {
+                selectCalls.append($0)
+                selectionSettled.fulfill()
+            },
             onDoubleClick: { _ in },
             onReorder: { reorderedCalls.append($0) }
         )
@@ -255,7 +260,8 @@ final class MenuAccountRosterDragTests: XCTestCase {
         XCTAssertTrue(roster.isTrackingPointer, "Background menu rebuilds stay deferred until the pending single click settles")
         XCTAssertTrue(selectCalls.isEmpty, "Single click should wait for double-click grace interval")
 
-        try await Task.sleep(nanoseconds: 70_000_000)
+        let selectionResult = await XCTWaiter.fulfillment(of: [selectionSettled], timeout: 2)
+        XCTAssertEqual(selectionResult, .completed, "The delayed selection callback must fire")
 
         XCTAssertFalse(roster.isTrackingPointer)
         XCTAssertEqual(selectCalls, ["beta"])
