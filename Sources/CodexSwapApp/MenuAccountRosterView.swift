@@ -123,6 +123,20 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
         let rowIndex: Int
     }
 
+    /// Standard responsive single-click / double-click disambiguation window.
+    /// macOS `NSEvent.doubleClickInterval` can be 0.5–1.1s+, which makes single-click
+    /// collapse/expand feel sluggish; cap the default timer at 220 ms while still
+    /// respecting a faster system setting.
+    static let maxDefaultDoubleClickGraceInterval: TimeInterval = 0.22
+
+    static func clampedDoubleClickGraceInterval(systemInterval: TimeInterval) -> TimeInterval {
+        min(max(0, systemInterval), maxDefaultDoubleClickGraceInterval)
+    }
+
+    static var defaultDoubleClickGraceInterval: TimeInterval {
+        clampedDoubleClickGraceInterval(systemInterval: NSEvent.doubleClickInterval)
+    }
+
     private let dropIndicatorLayer = CALayer()
     private var dragSession: MenuRosterDragSession?
     private var pendingPinPress: PendingPinPress?
@@ -135,6 +149,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
     private nonisolated(unsafe) var pendingSingleClickTimer: Timer?
     private var pendingSingleClick: PendingSingleClick?
     private var lastClickAlias: String?
+    private var lastClickTimestamp: TimeInterval?
     private var consecutiveClicksOnAlias = 0
     private var singleClickGeneration: UInt64 = 0
 
@@ -150,7 +165,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
         width: CGFloat,
         isEnabled: Bool,
         allowsReorder: Bool,
-        doubleClickGraceInterval: TimeInterval = NSEvent.doubleClickInterval,
+        doubleClickGraceInterval: TimeInterval = MenuAccountRosterView.defaultDoubleClickGraceInterval,
         onSelect: @escaping (String) -> Void,
         onDoubleClick: ((String) -> Void)?,
         onToggleCollapse: ((String, Bool) -> Void)? = nil,
@@ -352,11 +367,21 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
         let targetAlias = items[initialIndex].alias
         let originalRowFrame = rowContainers[initialIndex].frame
 
-        let isSameRowMultiClick = event.clickCount >= 2 && lastClickAlias == targetAlias
+        let now = ProcessInfo.processInfo.systemUptime
+        let withinDoubleClickWindow: Bool
+        if doubleClickGraceInterval > 0, let lastTimestamp = lastClickTimestamp {
+            withinDoubleClickWindow = (now - lastTimestamp) <= doubleClickGraceInterval
+        } else {
+            withinDoubleClickWindow = true
+        }
+        let isSameRowMultiClick = event.clickCount >= 2
+            && lastClickAlias == targetAlias
+            && withinDoubleClickWindow
         if isSameRowMultiClick {
             focusedIndex = initialIndex
             let nextCount = consecutiveClicksOnAlias + 1
             lastClickAlias = targetAlias
+            lastClickTimestamp = now
             consecutiveClicksOnAlias = nextCount
             cancelPendingSingleClick()
             cancelActiveDrag(preserveClickSequence: true)
@@ -403,7 +428,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             return
         }
 
-        if let pending = pendingSingleClick, pending.alias != targetAlias {
+        if let pending = pendingSingleClick, pending.alias != targetAlias || !withinDoubleClickWindow {
             flushPendingSingleClick()
         } else {
             cancelPendingSingleClick()
@@ -415,6 +440,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
         // Arm the double-click sequence only after a validated release inside the
         // row so an aborted/out-of-bounds press can never turn the next press into a pin.
         lastClickAlias = nil
+        lastClickTimestamp = nil
         consecutiveClicksOnAlias = 0
 
         let rowFrame = rowContainers[index].frame
@@ -608,6 +634,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
                     rowContainers[pinPress.rowIndex].setMenuHighlighted(false)
                 }
                 lastClickAlias = nil
+                lastClickTimestamp = nil
                 consecutiveClicksOnAlias = 0
                 onPointerTrackingEnded?()
             }
@@ -649,6 +676,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
            withinOriginalOrShiftedRow {
             let item = items[session.startIndex]
             lastClickAlias = item.alias
+            lastClickTimestamp = ProcessInfo.processInfo.systemUptime
             consecutiveClicksOnAlias = 1
             if onToggleCollapse != nil {
                 scheduleOrFireSingleClick(for: item.alias, action: .toggleCollapse)
@@ -659,6 +687,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             }
         } else {
             lastClickAlias = nil
+            lastClickTimestamp = nil
             consecutiveClicksOnAlias = 0
             onPointerTrackingEnded?()
         }
@@ -685,6 +714,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
         pressOriginalRowFrame = nil
         if !preserveClickSequence {
             lastClickAlias = nil
+            lastClickTimestamp = nil
             consecutiveClicksOnAlias = 0
         }
         guard let session = dragSession else {
@@ -722,6 +752,9 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
                 guard let self, self.singleClickGeneration == generation else { return }
                 self.pendingSingleClickTimer = nil
                 self.pendingSingleClick = nil
+                self.lastClickAlias = nil
+                self.lastClickTimestamp = nil
+                self.consecutiveClicksOnAlias = 0
                 self.performSingleClick(for: alias, action: action)
                 self.onPointerTrackingEnded?()
             }
@@ -763,7 +796,8 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             setFrameSize(NSSize(width: frame.width, height: max(1, totalHeight)))
             invalidateIntrinsicContentSize()
         }
-        layoutRows(animated: window != nil)
+        // Snap sibling rows in lockstep with NSMenu's instant window resize.
+        layoutRows(animated: false)
         if hoveredIndex == index {
             toolTip = rowContainers[index].toolTip ?? updatedRow.tooltipSummary
         }
@@ -813,6 +847,7 @@ final class MenuAccountRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
 
     private func beginDragVisuals(for index: Int) {
         lastClickAlias = nil
+        lastClickTimestamp = nil
         consecutiveClicksOnAlias = 0
         onDragStateChanged?(true)
         clearHover()

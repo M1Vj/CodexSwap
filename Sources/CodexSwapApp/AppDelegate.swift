@@ -1724,11 +1724,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let account = latest.accounts.first(where: { $0.alias == alias && !$0.isArchived }) else {
             return
         }
-        collapseStore.setCollapsed(collapsed, for: alias, needsLogin: account.needsLogin, windows: account.usage)
         if let rosterItem = activeRosterItem, menu.items.contains(where: { $0 === rosterItem }) {
             menu.itemChanged(rosterItem)
             menu.update()
+            collapseStore.setCollapsed(collapsed, for: alias, needsLogin: account.needsLogin, windows: account.usage)
         } else {
+            collapseStore.setCollapsed(collapsed, for: alias, needsLogin: account.needsLogin, windows: account.usage)
             rebuildMenu()
         }
     }

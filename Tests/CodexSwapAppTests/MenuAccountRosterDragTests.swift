@@ -516,6 +516,51 @@ final class MenuAccountRosterDragTests: XCTestCase {
         XCTAssertNil(roster.lastAccessibilityAnnouncement)
     }
 
+    func testDefaultDoubleClickGraceIntervalStaysResponsiveEvenWhenSystemIntervalIsLong() {
+        XCTAssertEqual(
+            MenuAccountRosterView.clampedDoubleClickGraceInterval(systemInterval: 1.1),
+            0.22,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            MenuAccountRosterView.clampedDoubleClickGraceInterval(systemInterval: 0.15),
+            0.15,
+            accuracy: 0.0001
+        )
+        XCTAssertLessThanOrEqual(MenuAccountRosterView.defaultDoubleClickGraceInterval, 0.22)
+        XCTAssertGreaterThan(MenuAccountRosterView.defaultDoubleClickGraceInterval, 0)
+    }
+
+    func testSecondClickAfterGraceExpiresTogglesExpandEvenWhenSystemReportsClickCountTwo() async throws {
+        var pinCalls: [String] = []
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            doubleClickGraceInterval: 0.04,
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) }
+        )
+        let point = NSPoint(x: 40, y: roster.rowContainers[0].frame.midY)
+
+        // First click collapses after the responsive grace timer.
+        try click(roster, at: point, count: 1)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(collapseCalls, [CollapseCall(alias: "alpha", collapsed: true)])
+        XCTAssertTrue(roster.items[0].row.isCollapsed)
+        XCTAssertTrue(pinCalls.isEmpty)
+
+        // Even if macOS still reports clickCount == 2 (because system doubleClickInterval can be 1.1s),
+        // clicking again after our timer expired must expand cleanly instead of falsely pinning.
+        let collapsedPoint = NSPoint(x: 40, y: roster.rowContainers[0].frame.midY)
+        try click(roster, at: collapsedPoint, count: 2)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(pinCalls.isEmpty)
+        XCTAssertEqual(collapseCalls, [
+            CollapseCall(alias: "alpha", collapsed: true),
+            CollapseCall(alias: "alpha", collapsed: false),
+        ])
+        XCTAssertFalse(roster.items[0].row.isCollapsed)
+    }
+
     func testValidPinReleaseNotifiesPointerTrackingEnded() throws {
         var pinCalls: [String] = []
         var trackingEndedCount = 0
