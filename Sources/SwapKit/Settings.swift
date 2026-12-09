@@ -634,9 +634,8 @@ public struct MenuAccountCollapseStore: Sendable {
             }
             return true
         }
-        let synced = wroteAll && Darwin.fsync(fd) == 0
         let closed = Darwin.close(fd) == 0
-        guard synced && closed else { return }
+        guard wroteAll && closed else { return }
         guard Darwin.rename(tempURL.path, fileURL.path) == 0 else { return }
         published = true
     }
