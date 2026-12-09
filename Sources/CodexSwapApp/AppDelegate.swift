@@ -72,6 +72,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var rankingCoalescer = RankingRequestCoalescer()
     private var preparingToTerminate: Bool { mutationLifecycle.preparingToTerminate }
     private weak var activeRosterView: MenuAccountRosterView?
+    private weak var activeRosterItem: NSMenuItem?
+    private let activePausedRowContainers = NSHashTable<MenuPausedAccountRowContainer>.weakObjects()
     private var pendingMenuRebuild = false
     private var snapshotRefreshTask: Task<Void, Never>?
     private var snapshotRefreshCoalescer = SnapshotRefreshCoalescer()
@@ -101,7 +103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindowController: SettingsWindowController?
     private var taskBoardViewModel: TaskBoardViewModel!
     private var taskBoardWindowController: TaskBoardWindowController?
-    private var usageMonitorWindowController: UsageMonitorWindowController?
+    private lazy var usageMonitorViewModel = UsageMonitorViewModel(engine: engine)
+    private var collapseStore = MenuAccountCollapseStore()
+    private var hasLoadedAuthoritativeAccountsSnapshot = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .started)
@@ -202,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self.engine.importAccounts()
             }
             if !Task.isCancelled, !self.preparingToTerminate {
+                self.hasLoadedAuthoritativeAccountsSnapshot = true
                 await self.refreshSettingsSnapshot()
             }
             if !Task.isCancelled, !self.preparingToTerminate, !self.cutoverActive {
@@ -396,6 +401,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !Task.isCancelled, !preparingToTerminate, snapshotRefreshCoalescer.generation == generation else { return }
             settings = currentSettings
             latest = currentSnapshot
+            collapseStore.reload()
+            if !currentSnapshot.accounts.isEmpty {
+                hasLoadedAuthoritativeAccountsSnapshot = true
+            }
             publishSnapshot()
             if !snapshotRefreshCoalescer.finishPass(generation: generation) {
                 break
@@ -411,6 +420,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !preparingToTerminate, !cutoverActive, !Task.isCancelled else { return false }
         settings = currentSettings
         latest = currentSnapshot
+        collapseStore.reload()
+        if !currentSnapshot.accounts.isEmpty {
+            hasLoadedAuthoritativeAccountsSnapshot = true
+        }
         publishSnapshot()
         return true
     }
@@ -418,6 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshSettingsSnapshot() async {
         settings = await SettingsStoreBridge.current()
         latest = await engine.settingsSnapshot()
+        hasLoadedAuthoritativeAccountsSnapshot = true
         publishSnapshot()
     }
 
@@ -564,11 +578,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.gateway.updateCutover(plan: plan)
             self.rebuildMenu()
         }
-    }
-
-    @objc private func showEngineManagement() {
-        presentSettings(pane: .gateway)
-        refreshCutoverPlan()
     }
 
     /// Every path ends in visible feedback: a sheet on Settings when possible,
@@ -960,12 +969,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         updateStatusIcon()
-        if activeRosterView?.isTrackingPointer == true {
+        if activeRosterView?.isTrackingPointer == true
+            || activePausedRowContainers.allObjects.contains(where: \.isTrackingPointer) {
             pendingMenuRebuild = true
             return
         }
         pendingMenuRebuild = false
         activeRosterView = nil
+        activeRosterItem = nil
+        activePausedRowContainers.removeAllObjects()
         menu.removeAllItems()
 
         let statusTitle = menuStatusPresentation().summaryTitle
@@ -995,82 +1007,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ).makeMenuView(width: 360)
         summary.view = summaryView
         menu.addItem(summary)
-        let details = NSMenu()
         let embeddedRouting = latest.routingEngine == .gateway
         let selectionPresentation = AccountMenuSelectionPresentation.resolve(
             defaultAlias: activeAlias,
             lastRoutedAlias: latest.lastActivityAlias,
             accounts: latest.accounts
         )
-        if embeddedRouting {
-            for title in GatewayMenuPresentation.routingDetailsTitles(pinnedAlias: latest.stickyAlias) {
-                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                item.isEnabled = false
-                details.addItem(item)
-            }
-        } else {
-            let lastRouted = NSMenuItem(title: selectionPresentation.lastRoutedTitle, action: nil, keyEquivalent: "")
-            lastRouted.isEnabled = false
-            details.addItem(lastRouted)
-            let defaultItem = NSMenuItem(title: selectionPresentation.defaultTitle, action: nil, keyEquivalent: "")
-            defaultItem.isEnabled = false
-            details.addItem(defaultItem)
-            if let stickyAlias = latest.stickyAlias {
-                let sticky = NSMenuItem(
-                    title: "Sticky account: \(stickyAlias) · until quota error",
-                    action: nil,
-                    keyEquivalent: ""
-                )
-                sticky.isEnabled = false
-                details.addItem(sticky)
-            }
-        }
-
-        if !activeTasks.isEmpty {
-            let runningTasks = activeTasks.filter { latest.runningTaskIDs.contains($0.id) }
-            let waitingTasks = activeTasks.filter {
-                ($0.column == .queued && $0.phase == .idle)
-                    || ($0.column == .inProgress && ($0.phase == .pausedQuota || $0.phase == .retryWaiting))
-            }
-            let taskStatus = NSMenuItem(
-                title: "Tasks: \(runningTasks.count) running",
-                action: nil,
-                keyEquivalent: ""
-            )
-            taskStatus.isEnabled = false
-            details.addItem(taskStatus)
-
-            for task in runningTasks
-                .sorted(by: { $0.title.localizedStandardCompare($1.title) == .orderedAscending }) {
-                let runningTask = NSMenuItem(title: runningTaskMenuTitle(task), action: nil, keyEquivalent: "")
-                runningTask.isEnabled = false
-                details.addItem(runningTask)
-            }
-
-            let resetAt = TaskBoardMenuStatus.nextQuotaReset(
-                tasks: activeTasks,
-                schedulingReasons: latest.schedulingReasons,
-                accounts: activeAccounts,
-                globalAliases: settings.automationAccounts,
-                now: Date()
-            )
-            if !waitingTasks.isEmpty {
-                let waitingTitle = resetAt.map {
-                    "Waiting: \(waitingTasks.count) · next reset in \(Self.countdown(to: $0))"
-                } ?? "Waiting: \(waitingTasks.count)"
-                let waiting = NSMenuItem(
-                    title: waitingTitle,
-                    action: nil,
-                    keyEquivalent: ""
-                )
-                waiting.isEnabled = false
-                details.addItem(waiting)
-            }
-            if failedCount > 0 {
-                let failed = NSMenuItem(title: "Failed: \(failedCount)", action: nil, keyEquivalent: "")
-                failed.isEnabled = false
-                details.addItem(failed)
-            }
+        let canReconcileCollapseStore = hasLoadedAuthoritativeAccountsSnapshot
+            && !latest.accounts.isEmpty
+        if canReconcileCollapseStore {
+            collapseStore.reconcile(accounts: latest.accounts)
         }
 
         menu.addItem(.separator())
@@ -1110,11 +1056,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             caption.isEnabled = false
             menu.addItem(caption)
         }
+        let now = Date()
         if !activeRoster.isEmpty {
             let allowsReorder = rosterPolicy.isEnabled
                 && activeRoster.count > 1
                 && (!embeddedRouting || !gateway.accountOperationInFlight)
-            let now = Date()
             let gatewayActive = embeddedRouting
                 ? gatewayActiveTracker.resolve(
                     roster: activeRoster,
@@ -1138,6 +1084,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else {
                     rowSelectionLabel = acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"
                 }
+                let isCollapsed = collapseStore.isCollapsed(
+                    alias: acc.alias,
+                    needsLogin: acc.needsLogin,
+                    windows: acc.usage
+                )
                 let row = MenuAccountRow(
                     rank: index + 1,
                     alias: displayAlias,
@@ -1156,7 +1107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     allowsSingleClick: !embeddedRouting,
                     disabledReason: rosterPolicy.disabledReason,
                     showDragHandle: allowsReorder,
-                    planLabel: planLabel
+                    planLabel: planLabel,
+                    isCollapsed: isCollapsed,
+                    allowsClickToCollapse: true
                 )
                 return MenuRosterItem(alias: acc.alias, row: row)
             }
@@ -1171,6 +1124,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 onDoubleClick: { [weak self] alias in
                     self?.togglePinnedAccountFromMenu(alias)
                 },
+                onToggleCollapse: { [weak self] alias, collapsed in
+                    self?.setAccountCollapsedFromMenu(alias, collapsed: collapsed)
+                },
                 onReorder: { [weak self] orderedAliases in
                     self?.applyRanking(orderedAliases, fromMenu: true)
                 }
@@ -1184,25 +1140,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.rebuildMenu()
             }
             activeRosterView = rosterView
-            let rosterItem = NSMenuItem(title: "Accounts", action: nil, keyEquivalent: "")
+            let rosterItem = NSMenuItem(
+                title: "Accounts",
+                action: #selector(MenuAccountRosterView.selectFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            rosterItem.target = rosterView
             rosterItem.view = rosterView
             rosterItem.isEnabled = rosterPolicy.isEnabled
+            activeRosterItem = rosterItem
             menu.addItem(rosterItem)
         }
 
         if !pausedRoster.isEmpty {
             let submenu = NSMenu()
             submenu.autoenablesItems = false
+            submenu.delegate = self
             for acc in pausedRoster {
+                let (displayAlias, planLabel) = MenuAccountPresentation.displayAliasAndPlanBadge(
+                    alias: acc.alias,
+                    planType: acc.planType
+                )
+                let pausedRow = MenuPausedAccountRow(
+                    alias: displayAlias,
+                    planLabel: planLabel,
+                    isEnabled: rosterPolicy.isEnabled,
+                    needsLogin: acc.needsLogin,
+                    cooldownUntil: acc.cooldownUntil(now: now),
+                    windows: acc.usage,
+                    usageLimitSettings: acc.usageLimitSettings,
+                    embeddedRouting: embeddedRouting,
+                    disabledReason: rosterPolicy.disabledReason
+                )
+                let canonicalAlias = acc.alias
+                let container = MenuPausedAccountRowContainer(row: pausedRow, width: 360) { [weak self] in
+                    self?.menu.cancelTracking()
+                    self?.enableRoutingFromMenu(alias: canonicalAlias)
+                }
+                container.onPointerTrackingEnded = { [weak self] in
+                    guard let self, self.pendingMenuRebuild else { return }
+                    self.rebuildMenu()
+                }
+                activePausedRowContainers.add(container)
                 let entry = NSMenuItem(
-                    title: "Enable Routing — \(acc.alias)",
-                    action: #selector(enableRoutingFromMenu(_:)),
+                    title: "Enable Routing — \(displayAlias)",
+                    action: #selector(MenuPausedAccountRowContainer.selectFromMenu(_:)),
                     keyEquivalent: ""
                 )
-                entry.target = self
-                entry.representedObject = acc.alias
+                entry.target = container
+                entry.view = container
                 entry.isEnabled = rosterPolicy.isEnabled
-                entry.toolTip = rosterPolicy.disabledReason
+                entry.toolTip = pausedRow.tooltipSummary
                 submenu.addItem(entry)
             }
             let pausedItem = NSMenuItem(
@@ -1227,19 +1215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ).append(to: menu, model: gateway) { [weak self] action in
             self?.performProvidersRecovery(action)
         }
-        let engineItem = NSMenuItem(
-            title: CutoverPresentation.engineMenuTitle(engine: latest.routingEngine, cutoverActive: cutoverActive),
-            action: cutoverActive ? nil : #selector(showEngineManagement),
-            keyEquivalent: ""
-        )
-        engineItem.target = self
-        engineItem.isEnabled = !cutoverActive
-        if cutoverActive { engineItem.toolTip = CutoverPresentation.switchingLockReason }
-        menu.addItem(engineItem)
         menu.addItem(.separator())
-        let detailsItem = NSMenuItem(title: "Routing & Task Details", action: nil, keyEquivalent: "")
-        detailsItem.submenu = details
-        menu.addItem(detailsItem)
         addAction("Refresh Usage", #selector(refreshUsage))
         let warmTitle = latest.warmupInProgress ? "Warming Quota Windows…" : "Warm Quota Windows…"
         let warm = NSMenuItem(title: warmTitle, action: #selector(warmAllAccountsNow), keyEquivalent: "")
@@ -1247,8 +1223,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         warm.isEnabled = !latest.warmupInProgress
         menu.addItem(warm)
         menu.addItem(.separator())
-        addAction("Usage Monitor…", #selector(showUsageMonitor))
-        addAction("Diagnostics…", #selector(showDiagnostics))
         let taskBoard = NSMenuItem(title: "Task Board…", action: #selector(showTaskBoard), keyEquivalent: "t")
         taskBoard.target = self
         taskBoard.keyEquivalentModifierMask = [.command]
@@ -1274,8 +1248,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gateway.restart()
         case .openGatewaySettings:
             presentSettings(pane: .gateway)
-        case .diagnostics:
-            presentSettings(pane: .diagnostics)
         }
     }
 
@@ -1292,17 +1264,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
         item.target = self
         menu.addItem(item)
-    }
-
-    private func runningTaskMenuTitle(_ task: AutomationTask) -> String {
-        let title = String(task.title.prefix(54))
-        if let progress = task.planProgress {
-            return "↳ \(title) · \(progress.done)/\(progress.total)"
-        }
-        if let run = task.runs.last, let done = run.planDone, let total = run.planTotal {
-            return "↳ \(title) · \(done)/\(total)"
-        }
-        return "↳ \(title) · working"
     }
 
     private func makeSettingsActions() -> SettingsActions {
@@ -1530,13 +1491,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         taskBoardWindowController?.show()
     }
 
-    @objc private func showUsageMonitor() {
-        if usageMonitorWindowController == nil {
-            usageMonitorWindowController = UsageMonitorWindowController(engine: engine)
-        }
-        usageMonitorWindowController?.show()
-    }
-
     @discardableResult
     private func focusTaskBoard(taskID: UUID) -> TaskBoardFocusResult {
         let result = taskBoardViewModel.focusTask(taskID)
@@ -1584,10 +1538,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         presentSettings()
     }
 
-    @objc private func showDiagnostics() {
-        presentSettings(pane: .diagnostics)
-    }
-
     @objc private func showArchivedAccounts() {
         presentSettings(pane: .accounts)
     }
@@ -1597,7 +1547,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsViewModel.requestedPane = pane
         }
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController(viewModel: settingsViewModel, gateway: gateway)
+            settingsWindowController = SettingsWindowController(
+                viewModel: settingsViewModel,
+                gateway: gateway,
+                usageMonitor: usageMonitorViewModel
+            )
         }
         settingsWindowController?.show()
         Task { @MainActor in
@@ -1766,8 +1720,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func enableRoutingFromMenu(_ sender: NSMenuItem) {
-        guard let alias = sender.representedObject as? String else { return }
+    private func setAccountCollapsedFromMenu(_ alias: String, collapsed: Bool) {
+        guard let account = latest.accounts.first(where: { $0.alias == alias && !$0.isArchived }) else {
+            return
+        }
+        collapseStore.setCollapsed(collapsed, for: alias, needsLogin: account.needsLogin, windows: account.usage)
+        if let rosterItem = activeRosterItem, menu.items.contains(where: { $0 === rosterItem }) {
+            menu.itemChanged(rosterItem)
+            menu.update()
+        } else {
+            rebuildMenu()
+        }
+    }
+
+    private func enableRoutingFromMenu(alias: String) {
         let expectedEngine = latest.routingEngine
         guard !cutoverActive else { return }
         if expectedEngine == .gateway {
@@ -2346,16 +2312,19 @@ extension AppDelegate: NSMenuDelegate {
     func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
         for candidate in menu.items {
             (candidate.view as? MenuRowContainer)?.setMenuHighlighted(candidate === item)
+            (candidate.view as? MenuPausedAccountRowContainer)?.setMenuHighlighted(candidate === item)
             (candidate.view as? MenuAccountRosterView)?.setMenuHighlighted(candidate === item)
         }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
         refreshGatewayAccountsForActivityIfNeeded()
         Task { @MainActor in await refreshSnapshot() }
     }
 
     func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
         activeRosterView?.cancelActiveDrag()
         if pendingMenuRebuild {
             rebuildMenu()

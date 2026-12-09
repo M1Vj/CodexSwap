@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum QuotaExhaustionPolicy: String, Codable, Sendable, CaseIterable {
@@ -419,6 +420,226 @@ public enum AppPaths {
     public static func warmupFile() -> URL { supportDir().appendingPathComponent("warmup.json") }
     public static func warmupLockFile() -> URL { supportDir().appendingPathComponent("warmup.lock") }
     public static func usageTelemetryFile() -> URL { supportDir().appendingPathComponent("usage-telemetry-v1.json") }
+    public static func menuCollapseFile(supportDir: URL = AppPaths.supportDir()) -> URL {
+        supportDir.appendingPathComponent("menu-collapse-v1.json")
+    }
+}
+
+/// Persists menu-bar row collapse preferences inside CodexSwap's application-support
+/// directory while auto-collapsing accounts whose weekly quota is fully consumed
+/// (`>= 100%`) or that require sign-in. Manual overrides stay respected until the
+/// account has a confirmed recovery, is archived, or is removed.
+public struct MenuAccountCollapseStore: Sendable {
+    private struct Payload: Codable, Equatable {
+        var explicitlyCollapsed: [String]
+        var explicitlyExpanded: [String]
+    }
+
+    private let fileURL: URL?
+    public private(set) var explicitlyCollapsed: Set<String>
+    public private(set) var explicitlyExpanded: Set<String>
+
+    public init(url: URL? = AppPaths.menuCollapseFile()) {
+        self.fileURL = url
+        let loaded = Self.load(from: url)
+        self.explicitlyCollapsed = Set(loaded.explicitlyCollapsed)
+        self.explicitlyExpanded = Set(loaded.explicitlyExpanded)
+    }
+
+    public mutating func reload() {
+        let loaded = Self.load(from: fileURL)
+        self.explicitlyCollapsed = Set(loaded.explicitlyCollapsed)
+        self.explicitlyExpanded = Set(loaded.explicitlyExpanded)
+    }
+
+    public static func shouldAutoCollapse(needsLogin: Bool, windows: [UsageWindow]) -> Bool {
+        if needsLogin { return true }
+        if let weekly = AccountUsageLimitPresentation.usageWindow(for: .weekly, in: windows),
+           weekly.usedPercent >= 100 {
+            return true
+        }
+        return false
+    }
+
+    /// True only when an account has no auth error AND has a concrete weekly quota
+    /// reading strictly below 100%. Unknown/unfetched quota (`usage: []`, e.g. right
+    /// after an embedded gateway restart) does NOT count as recovery, preserving
+    /// saved manual expansions until live quota actually resets.
+    public static func hasConfirmedRecovery(needsLogin: Bool, windows: [UsageWindow]) -> Bool {
+        guard !needsLogin else { return false }
+        guard let weekly = AccountUsageLimitPresentation.usageWindow(for: .weekly, in: windows) else {
+            return false
+        }
+        return weekly.usedPercent < 100
+    }
+
+    public func isCollapsed(alias: String, needsLogin: Bool, windows: [UsageWindow]) -> Bool {
+        if Self.shouldAutoCollapse(needsLogin: needsLogin, windows: windows) {
+            return !explicitlyExpanded.contains(alias)
+        }
+        return explicitlyCollapsed.contains(alias)
+    }
+
+    public mutating func setCollapsed(_ collapsed: Bool, for alias: String, needsLogin: Bool, windows: [UsageWindow]) {
+        let auto = Self.shouldAutoCollapse(needsLogin: needsLogin, windows: windows)
+        mutateAndPersist { collapsedSet, expandedSet in
+            let beforeCollapsed = collapsedSet
+            let beforeExpanded = expandedSet
+            if auto {
+                collapsedSet.remove(alias)
+                if collapsed {
+                    expandedSet.remove(alias)
+                } else {
+                    expandedSet.insert(alias)
+                }
+            } else {
+                expandedSet.remove(alias)
+                if collapsed {
+                    collapsedSet.insert(alias)
+                } else {
+                    collapsedSet.remove(alias)
+                }
+            }
+            return collapsedSet != beforeCollapsed || expandedSet != beforeExpanded
+        }
+    }
+
+    @discardableResult
+    public mutating func toggle(alias: String, needsLogin: Bool, windows: [UsageWindow]) -> Bool {
+        reload()
+        let nextCollapsed = !isCollapsed(alias: alias, needsLogin: needsLogin, windows: windows)
+        setCollapsed(nextCollapsed, for: alias, needsLogin: needsLogin, windows: windows)
+        return nextCollapsed
+    }
+
+    /// Clears explicit-expand overrides once an account has a confirmed recovery
+    /// (no login error and weekly quota `< 100%`) and prunes accounts explicitly
+    /// marked archived. Aliases merely absent from a partial/transient snapshot
+    /// are preserved so unreadable credentials never wipe saved preferences.
+    public mutating func reconcile(accounts: [Account]) {
+        let accountsByAlias = Dictionary(
+            accounts.map { ($0.alias, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let archivedAliases = Set(accounts.filter(\.isArchived).map(\.alias))
+        mutateAndPersist { collapsedSet, expandedSet in
+            let nextCollapsed = collapsedSet.subtracting(archivedAliases)
+            let nextExpanded = expandedSet.filter { alias in
+                if archivedAliases.contains(alias) { return false }
+                guard let account = accountsByAlias[alias] else { return true }
+                return !Self.hasConfirmedRecovery(needsLogin: account.needsLogin, windows: account.usage)
+            }
+            guard nextCollapsed != collapsedSet || nextExpanded != expandedSet else { return false }
+            collapsedSet = nextCollapsed
+            expandedSet = nextExpanded
+            return true
+        }
+    }
+
+    public mutating func removePreference(for alias: String) {
+        mutateAndPersist { collapsedSet, expandedSet in
+            let removedCollapsed = collapsedSet.remove(alias) != nil
+            let removedExpanded = expandedSet.remove(alias) != nil
+            return removedCollapsed || removedExpanded
+        }
+    }
+
+    private mutating func mutateAndPersist(_ mutate: (inout Set<String>, inout Set<String>) -> Bool) {
+        guard let fileURL else {
+            _ = mutate(&explicitlyCollapsed, &explicitlyExpanded)
+            return
+        }
+        let dir = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let lockURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).lock")
+        let lockFD = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard lockFD >= 0 else { return }
+        _ = fchmod(lockFD, 0o600)
+        var locked = false
+        while true {
+            if flock(lockFD, LOCK_EX) == 0 {
+                locked = true
+                break
+            }
+            if errno != EINTR { break }
+        }
+        guard locked else {
+            _ = Darwin.close(lockFD)
+            return
+        }
+        defer {
+            _ = flock(lockFD, LOCK_UN)
+            _ = Darwin.close(lockFD)
+        }
+        let loaded = Self.load(from: fileURL)
+        explicitlyCollapsed = Set(loaded.explicitlyCollapsed)
+        explicitlyExpanded = Set(loaded.explicitlyExpanded)
+        guard mutate(&explicitlyCollapsed, &explicitlyExpanded) else { return }
+        Self.writeAtomicallyPrivate(
+            Payload(
+                explicitlyCollapsed: explicitlyCollapsed.sorted(),
+                explicitlyExpanded: explicitlyExpanded.sorted()
+            ),
+            to: fileURL
+        )
+    }
+
+    private static func load(from url: URL?) -> Payload {
+        guard let url,
+              let data = try? Data(contentsOf: url),
+              let payload = try? JSONDecoder().decode(Payload.self, from: data) else {
+            return Payload(explicitlyCollapsed: [], explicitlyExpanded: [])
+        }
+        return payload
+    }
+
+    /// Creates a sibling temporary file already restricted to mode `0600` before
+    /// writing any bytes, then atomically renames it into place so alias lists
+    /// are never published with broader permissions.
+    private static func writeAtomicallyPrivate(_ payload: Payload, to fileURL: URL) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(payload) else { return }
+        let dir = fileURL.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return }
+        guard fchmod(fd, 0o600) == 0 else {
+            _ = Darwin.close(fd)
+            _ = Darwin.unlink(tempURL.path)
+            return
+        }
+        var published = false
+        defer {
+            if !published {
+                _ = Darwin.unlink(tempURL.path)
+            }
+        }
+        let wroteAll: Bool = data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return true }
+            var remaining = rawBuffer.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                offset += written
+                remaining -= written
+            }
+            return true
+        }
+        let synced = wroteAll && Darwin.fsync(fd) == 0
+        let closed = Darwin.close(fd) == 0
+        guard synced && closed else { return }
+        guard Darwin.rename(tempURL.path, fileURL.path) == 0 else { return }
+        published = true
+    }
 }
 
 /// Settings-path spelling used by the design documentation. `AppPaths` remains

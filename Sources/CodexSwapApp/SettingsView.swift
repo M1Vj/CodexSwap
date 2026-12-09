@@ -7,6 +7,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     case models
     case quotaAndResets
     case taskBoard
+    case usageMonitor
     case diagnostics
     case advanced
 
@@ -16,6 +17,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .quotaAndResets: "Quota & Resets"
         case .taskBoard: "Task Board"
+        case .usageMonitor: "Usage Monitor"
         case .diagnostics: "Diagnostics"
         default: rawValue.capitalized
         }
@@ -29,6 +31,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         case .models: "square.stack.3d.up"
         case .quotaAndResets: "gauge.with.dots.needle.67percent"
         case .taskBoard: "rectangle.3.group"
+        case .usageMonitor: "chart.xyaxis.line"
         case .diagnostics: "waveform.path.ecg"
         case .advanced: "wrench.and.screwdriver"
         }
@@ -38,6 +41,7 @@ enum SettingsPane: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @ObservedObject var model: SettingsViewModel
     @ObservedObject var gateway: GatewayViewModel
+    @ObservedObject var usageMonitor: UsageMonitorViewModel
     @State private var selection: SettingsPane = .general
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
@@ -62,6 +66,7 @@ struct SettingsView: View {
                 case .models: ModelsSettingsView(model: model, gateway: gateway)
                 case .quotaAndResets: QuotaResetsSettingsView(model: model, gateway: gateway)
                 case .taskBoard: TaskBoardSettingsView(model: model, gateway: gateway)
+                case .usageMonitor: UsageMonitorView(model: usageMonitor, embeddedInSettings: true)
                 case .diagnostics: DiagnosticsView(onBackToSettings: { selection = .general })
                 case .advanced: AdvancedSettingsView(model: model)
                 }

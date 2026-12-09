@@ -27,70 +27,17 @@ struct MenuAccountRow: View {
     var showDragHandle: Bool = false
     var isDragging: Bool = false
     var planLabel: String? = nil
+    var isCollapsed: Bool = false
+    var allowsClickToCollapse: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    if showDragHandle {
-                        Image(systemName: "line.3.horizontal")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.tertiary)
-                            .accessibilityHidden(true)
-                    }
-                    Text("#\(rank)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    Text(alias)
-                        .font(.system(size: 13, weight: isActive ? .semibold : .regular))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .layoutPriority(1)
-                    if let planLabel, !planLabel.isEmpty {
-                        Text(planLabel)
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.primary.opacity(0.08)))
-                            .fixedSize()
-                    }
-                    if isSticky {
-                        Image(systemName: "pin.fill")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .help(isEnabled ? "Pinned manual override; double-click to release" : "Pinned manual override")
-                            .accessibilityLabel("Pinned manual override")
-                    }
-                    if let statusLabel {
-                        Image(systemName: needsLogin ? "exclamationmark.triangle.fill" : isUsageLimitReached || cooldownUntil != nil ? "pause.circle" : isDraining ? "bolt.fill" : "gauge.with.dots.needle.50percent")
-                            .font(.system(size: 11))
-                            .foregroundStyle(needsLogin ? Color.red : Color.secondary)
-                            .help(statusHelp)
-                            .accessibilityLabel(statusLabel)
-                    }
-                    Spacer(minLength: 0)
-                    if let costText = MenuAccountPresentation.costText(costEstimate) {
-                        Text(costText)
-                            .font(.system(size: 10).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                            .help("Estimated API-equivalent value of lifetime usage observed by CodexSwap; not your subscription bill or an additional charge.")
-                    }
-                }
-                if windows.isEmpty {
-                    Text(emptyUsageCaption)
-                        .font(.system(size: 11, weight: needsLogin ? .medium : .regular))
-                        .foregroundStyle(needsLogin ? Color.primary : Color.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    HStack(alignment: .top, spacing: 12) {
-                        ForEach(windows, id: \.label) { window in
-                            MenuUsageWindow(window: window, context: resetContext)
-                        }
-                    }
-                }
+        Group {
+            if isCollapsed {
+                collapsedBody
+            } else {
+                expandedBody
             }
+        }
         .padding(.horizontal, 10)
         .padding(.vertical, 4)
         .background(
@@ -110,7 +57,99 @@ struct MenuAccountRow: View {
         .accessibilityLabel(accessibilitySummary)
     }
 
-    func updating(rank: Int? = nil, isDragging: Bool? = nil) -> MenuAccountRow {
+    private var collapsedBody: some View {
+        HStack(spacing: 5) {
+            rowIdentityPrefix
+            Spacer(minLength: 6)
+            MenuCompactQuotaLines(
+                windows: windows,
+                needsLogin: needsLogin
+            )
+            .layoutPriority(2)
+        }
+    }
+
+    private var expandedBody: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 5) {
+                rowIdentityPrefix
+                Spacer(minLength: 0)
+                if let costText = MenuAccountPresentation.costText(costEstimate) {
+                    Text(costText)
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .layoutPriority(2)
+                        .help("Estimated API-equivalent value of lifetime usage observed by CodexSwap; not your subscription bill or an additional charge.")
+                }
+            }
+            if windows.isEmpty {
+                Text(emptyUsageCaption)
+                    .font(.system(size: 11, weight: needsLogin ? .medium : .regular))
+                    .foregroundStyle(needsLogin ? Color.primary : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(windows, id: \.label) { window in
+                        MenuUsageWindow(window: window, context: resetContext)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rowIdentityPrefix: some View {
+        if showDragHandle {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.tertiary)
+                .fixedSize()
+                .layoutPriority(2)
+                .accessibilityHidden(true)
+        }
+        Text("#\(rank)")
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .fixedSize()
+            .layoutPriority(2)
+        Text(alias)
+            .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .layoutPriority(1)
+        if let planLabel, !planLabel.isEmpty {
+            Text(planLabel)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.primary.opacity(0.08)))
+                .fixedSize()
+                .layoutPriority(2)
+        }
+        if isSticky {
+            Image(systemName: "pin.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .fixedSize()
+                .layoutPriority(2)
+                .help(isEnabled ? "Pinned manual override; double-click to release" : "Pinned manual override")
+                .accessibilityLabel("Pinned manual override")
+        }
+        if let statusLabel {
+            Image(systemName: needsLogin ? "exclamationmark.triangle.fill" : isUsageLimitReached || cooldownUntil != nil ? "pause.circle" : isDraining ? "bolt.fill" : "gauge.with.dots.needle.50percent")
+                .font(.system(size: 11))
+                .foregroundStyle(needsLogin ? Color.red : Color.secondary)
+                .fixedSize()
+                .layoutPriority(2)
+                .help(statusHelp)
+                .accessibilityLabel(statusLabel)
+        }
+    }
+
+    func updating(rank: Int? = nil, isDragging: Bool? = nil, isCollapsed: Bool? = nil) -> MenuAccountRow {
         MenuAccountRow(
             rank: rank ?? self.rank,
             alias: alias,
@@ -129,7 +168,9 @@ struct MenuAccountRow: View {
             disabledReason: disabledReason,
             showDragHandle: showDragHandle,
             isDragging: isDragging ?? self.isDragging,
-            planLabel: planLabel
+            planLabel: planLabel,
+            isCollapsed: isCollapsed ?? self.isCollapsed,
+            allowsClickToCollapse: allowsClickToCollapse
         )
     }
 
@@ -147,11 +188,13 @@ struct MenuAccountRow: View {
             parts.append(disabledReason ?? "Unavailable")
         } else {
             var hints: [String] = []
+            if allowsClickToCollapse {
+                hints.append(isCollapsed ? "Click to expand" : "Click to collapse")
+            } else if allowsSingleClickSelection {
+                hints.append("Click to select")
+            }
             if showDragHandle {
                 hints.append("Drag to reorder")
-            }
-            if allowsSingleClickSelection {
-                hints.append("Click to select")
             }
             hints.append(isSticky ? "Double-click to release pin" : "Double-click to pin")
             parts.append(hints.joined(separator: " · "))
@@ -178,6 +221,9 @@ struct MenuAccountRow: View {
         var parts = ["Rank \(rank)", alias]
         if let planLabel, !planLabel.isEmpty {
             parts.append(planLabel)
+        }
+        if isCollapsed {
+            parts.append("Collapsed")
         }
         parts.append(selectionStatus)
         if !isEnabled { parts.append(disabledReason ?? "Unavailable") }
@@ -206,10 +252,10 @@ struct MenuAccountRow: View {
                         parts.append(isEnabled ? "sticky manual override, double-click to release" : "sticky manual override")
                     }
                 } else if isEnabled {
-                    parts.append(allowsSingleClick
+                    parts.append((allowsSingleClick && !allowsClickToCollapse)
                         ? "single-click disabled; double-click to pin a manual override"
                         : "double-click to pin a manual override")
-                } else if allowsSingleClick {
+                } else if allowsSingleClick && !allowsClickToCollapse {
                     parts.append("single-click disabled")
                 }
             }
@@ -251,11 +297,11 @@ struct MenuAccountRow: View {
                 : "Paused by usage cap (\(cap)); manual override"
         }
         if !isEnabled {
-            return allowsSingleClick
+            return (allowsSingleClick && !allowsClickToCollapse)
                 ? "Paused by usage cap (\(cap)); single-click disabled"
                 : "Paused by usage cap (\(cap))"
         }
-        return allowsSingleClick
+        return (allowsSingleClick && !allowsClickToCollapse)
             ? "Paused by usage cap (\(cap)); single-click disabled, double-click to pin a manual override"
             : "Paused by usage cap (\(cap)); double-click to pin a manual override"
     }
@@ -309,6 +355,16 @@ enum MenuAccountPresentation {
     static func costText(_ estimate: Double?) -> String? {
         guard let estimate, estimate.isFinite, estimate >= 0 else { return nil }
         return String(format: "~$%.2f", estimate)
+    }
+
+    /// Resolves the compact two-bar pair for collapsed menu rows: left bar is the
+    /// 5-hour window and right bar is the weekly window. Non-5-hour windows (for
+    /// example a daily/24-hour window) are never substituted into the 5-hour slot.
+    static func compactWindowPair(from windows: [UsageWindow]) -> (fiveHour: UsageWindow?, weekly: UsageWindow?) {
+        (
+            AccountUsageLimitPresentation.usageWindow(for: .fiveHour, in: windows),
+            AccountUsageLimitPresentation.usageWindow(for: .weekly, in: windows)
+        )
     }
 
     /// Formats the displayed account label and plan badge so every known plan (`Plus`,
@@ -370,6 +426,421 @@ enum MenuAccountPresentation {
 @MainActor
 protocol MenuWidthSynchronizable: NSView {
     func synchronizeToMenuWidth(_ width: CGFloat)
+}
+
+/// Line-only compact quota indicator for collapsed menu rows: left bar is 5-hour
+/// usage, right bar is weekly usage, with no text labels.
+struct MenuCompactQuotaLines: View {
+    static let barWidth: CGFloat = 38
+    static let barHeight: CGFloat = 5
+
+    let windows: [UsageWindow]
+    let needsLogin: Bool
+
+    var body: some View {
+        let pair = MenuAccountPresentation.compactWindowPair(from: windows)
+        HStack(spacing: 4) {
+            compactBar(for: pair.fiveHour)
+            compactBar(for: pair.weekly)
+        }
+        .fixedSize()
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func compactBar(for window: UsageWindow?) -> some View {
+        let trackColor: Color = (needsLogin && window == nil)
+            ? Color.red.opacity(0.22)
+            : Color.primary.opacity(0.12)
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(trackColor)
+                .frame(width: Self.barWidth, height: Self.barHeight)
+            if let window {
+                let clamped = min(100, max(0, window.usedPercent))
+                if clamped > 0 {
+                    Capsule()
+                        .fill(UsageAnalytics.healthTier(usedPercent: clamped).color)
+                        .frame(
+                            width: max(2, Self.barWidth * CGFloat(clamped) / 100),
+                            height: Self.barHeight
+                        )
+                }
+            }
+        }
+        .frame(width: Self.barWidth, height: Self.barHeight, alignment: .leading)
+    }
+}
+
+/// SwiftUI row rendered inside the `Paused Accounts` submenu so hovering Paused
+/// Accounts immediately displays each paused account's quota windows, limits, and
+/// sign-in status alongside a click-to-enable action.
+struct MenuPausedAccountRow: View {
+    let alias: String
+    let planLabel: String?
+    let isEnabled: Bool
+    let needsLogin: Bool
+    let cooldownUntil: Date?
+    let windows: [UsageWindow]
+    var usageLimitSettings: AccountUsageLimitSettings = .disabled
+    var resetContext: UsageResetPresentation = .init()
+    var embeddedRouting: Bool = true
+    var disabledReason: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Image(systemName: needsLogin ? "exclamationmark.triangle.fill" : "pause.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(needsLogin ? Color.red : Color.secondary)
+                    .fixedSize()
+                    .layoutPriority(2)
+                    .accessibilityHidden(true)
+                Text(alias)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+                if let planLabel, !planLabel.isEmpty {
+                    Text(planLabel)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.primary.opacity(0.08)))
+                        .fixedSize()
+                        .layoutPriority(2)
+                }
+                Spacer(minLength: 4)
+                Text(isEnabled ? "Enable" : "Unavailable")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(isEnabled ? Color.accentColor : Color.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill((isEnabled ? Color.accentColor : Color.primary).opacity(0.10)))
+                    .fixedSize()
+                    .layoutPriority(2)
+            }
+            if windows.isEmpty {
+                Text(emptyUsageCaption)
+                    .font(.system(size: 11, weight: needsLogin ? .medium : .regular))
+                    .foregroundStyle(needsLogin ? Color.primary : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(windows, id: \.label) { window in
+                        MenuUsageWindow(window: window, context: resetContext)
+                    }
+                }
+            }
+            if let missingWindowCaption {
+                Text(missingWindowCaption)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if needsLogin && !windows.isEmpty {
+                Text(signInGuidance)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if usageLimitSettings.enabled {
+                Text("Usage caps: 5h \(usageLimitSettings.fiveHourPercent)% · Weekly \(usageLimitSettings.weeklyPercent)%")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .opacity(isEnabled ? 1 : 0.65)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilitySummary)
+    }
+
+    var signInGuidance: String {
+        embeddedRouting
+            ? "Sign-in required · re-authenticate in Providers"
+            : "Sign-in required · re-authenticate account"
+    }
+
+    var missingWindowCaption: String? {
+        guard !windows.isEmpty else { return nil }
+        let pair = MenuAccountPresentation.compactWindowPair(from: windows)
+        switch (pair.fiveHour, pair.weekly) {
+        case (nil, .some):
+            return "5-hour quota unavailable"
+        case (.some, nil):
+            return "Weekly quota unavailable"
+        case (nil, nil):
+            return "5-hour & weekly quota unavailable"
+        case (.some, .some):
+            return nil
+        }
+    }
+
+    var emptyUsageCaption: String {
+        if needsLogin {
+            return signInGuidance
+        }
+        return "Quota unavailable · refresh usage"
+    }
+
+    var tooltipSummary: String {
+        var parts = [alias]
+        if let planLabel, !planLabel.isEmpty {
+            parts.append(planLabel)
+        }
+        parts.append("Paused")
+        if !windows.isEmpty {
+            parts.append(windows.map { "\($0.label) \($0.usedPercent)%" }.joined(separator: " · "))
+            if let missingWindowCaption {
+                parts.append(missingWindowCaption)
+            }
+            if needsLogin {
+                parts.append(signInGuidance)
+            }
+        } else {
+            parts.append(emptyUsageCaption)
+        }
+        if usageLimitSettings.enabled {
+            parts.append("Caps \(usageLimitSettings.fiveHourPercent)% / \(usageLimitSettings.weeklyPercent)%")
+        }
+        if isEnabled {
+            parts.append("Click to enable routing")
+        } else {
+            parts.append(disabledReason ?? "Unavailable")
+        }
+        return parts.joined(separator: " — ")
+    }
+
+    var accessibilitySummary: String {
+        var parts = [alias]
+        if let planLabel, !planLabel.isEmpty {
+            parts.append(planLabel)
+        }
+        parts.append("Paused")
+        if windows.isEmpty {
+            parts.append(emptyUsageCaption)
+        } else {
+            parts += windows.map { "\($0.label) \($0.usedPercent)% used, \(MenuAccountPresentation.resetHelp(for: $0, context: resetContext))" }
+            if let missingWindowCaption {
+                parts.append(missingWindowCaption)
+            }
+            if needsLogin {
+                parts.append(signInGuidance)
+            }
+        }
+        if usageLimitSettings.enabled {
+            parts.append("usage caps \(usageLimitSettings.fiveHourPercent)% 5-hour and \(usageLimitSettings.weeklyPercent)% weekly")
+        }
+        if cooldownUntil != nil {
+            parts.append("Cooling down until limit reset")
+        }
+        if isEnabled {
+            parts.append("Click to enable routing")
+        } else {
+            parts.append(disabledReason ?? "Unavailable")
+        }
+        return parts.joined(separator: ", ")
+    }
+}
+
+private struct HostedMenuPausedAccountRow: View {
+    let row: MenuPausedAccountRow
+
+    var body: some View {
+        row.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Interactive AppKit container hosting a `MenuPausedAccountRow` inside the
+/// `Paused Accounts` submenu so hovering highlights and displays full quota/limits
+/// while clicking re-enables routing.
+@MainActor
+final class MenuPausedAccountRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchronizable {
+    let row: MenuPausedAccountRow
+    private let hostingView: NSHostingView<HostedMenuPausedAccountRow>
+    private let onEnable: () -> Void
+    private var isTrackingPress = false
+    var onPointerTrackingEnded: (() -> Void)?
+    var isTrackingPointer: Bool { isTrackingPress }
+    private var hovering = false {
+        didSet {
+            layer?.backgroundColor = hovering && row.isEnabled
+                ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.35).cgColor
+                : nil
+        }
+    }
+
+    init(row: MenuPausedAccountRow, width: CGFloat = 360, onEnable: @escaping () -> Void) {
+        self.row = row
+        self.onEnable = onEnable
+        let finalWidth = max(280, min(width, 400))
+        let measured = NSHostingView(rootView: row.frame(width: finalWidth))
+        let height = max(36, ceil(measured.fittingSize.height))
+        let hosting = NSHostingView(rootView: HostedMenuPausedAccountRow(row: row))
+        hosting.sizingOptions = []
+        self.hostingView = hosting
+        super.init(frame: NSRect(x: 0, y: 0, width: finalWidth, height: height))
+        autoresizingMask = [.width]
+        wantsLayer = true
+        hosting.frame = bounds
+        hosting.autoresizingMask = [.width, .height]
+        addSubview(hosting)
+
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(row.accessibilitySummary)
+        setAccessibilityEnabled(row.isEnabled)
+        toolTip = row.tooltipSummary
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable")
+    }
+
+    override func layout() {
+        super.layout()
+        hostingView.frame = bounds
+    }
+
+    func synchronizeToMenuWidth(_ width: CGFloat) {
+        guard width > frame.width else { return }
+        let height = max(36, ceil(NSHostingView(rootView: row.frame(width: width)).fittingSize.height))
+        setFrameSize(NSSize(width: width, height: height))
+        layoutSubtreeIfNeeded()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        )
+        addTrackingArea(area)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            cancelPointerPress()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovering = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !isTrackingPress {
+            hovering = false
+        }
+    }
+
+    func setMenuHighlighted(_ highlighted: Bool) {
+        hovering = highlighted
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        row.isEnabled
+    }
+
+    @objc func selectFromMenu(_ sender: Any?) {
+        _ = accessibilityPerformPress()
+    }
+
+    override var acceptsFirstResponder: Bool { row.isEnabled }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard row.isEnabled else { return false }
+        onEnable()
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if [36, 76, 49].contains(event.keyCode) {
+            _ = accessibilityPerformPress()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard row.isEnabled, event.clickCount == 1 else { return }
+        isTrackingPress = true
+        hovering = true
+        guard let window else { return }
+        window.trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp, .rightMouseDown, .keyDown],
+            timeout: NSEvent.foreverDuration,
+            mode: .eventTracking
+        ) { [weak self] trackedEvent, stop in
+            guard let self, let trackedEvent, self.isTrackingPress else {
+                stop.pointee = true
+                return
+            }
+            switch trackedEvent.type {
+            case .leftMouseDragged:
+                let localPoint = self.convert(trackedEvent.locationInWindow, from: nil)
+                self.hovering = self.bounds.contains(localPoint)
+            case .leftMouseUp:
+                let localPoint = self.convert(trackedEvent.locationInWindow, from: nil)
+                self.finishPointerPress(at: localPoint)
+                stop.pointee = true
+            case .rightMouseDown:
+                self.cancelPointerPress()
+                stop.pointee = true
+            case .keyDown:
+                if trackedEvent.keyCode == 53 {
+                    self.cancelPointerPress()
+                    stop.pointee = true
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isTrackingPress else { return }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        hovering = bounds.contains(localPoint)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isTrackingPress else { return }
+        let localPoint = convert(event.locationInWindow, from: nil)
+        finishPointerPress(at: localPoint)
+    }
+
+    private func finishPointerPress(at point: NSPoint) {
+        let wasTracking = isTrackingPress
+        let shouldEnable = wasTracking && row.isEnabled && bounds.contains(point)
+        isTrackingPress = false
+        hovering = false
+        if shouldEnable {
+            onEnable()
+        }
+        if wasTracking {
+            onPointerTrackingEnded?()
+        }
+    }
+
+    private func cancelPointerPress() {
+        let wasTracking = isTrackingPress
+        isTrackingPress = false
+        hovering = false
+        if wasTracking {
+            onPointerTrackingEnded?()
+        }
+    }
 }
 
 private struct MenuUsageWindow: View {
@@ -526,6 +997,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
     private let hostingView: NSHostingView<HostedMenuAccountRow>
     private var onSelect: (() -> Void)?
     private var onDoubleClick: (() -> Void)?
+    private var onToggleCollapse: (() -> Void)?
     private var onMoveUp: (() -> Void)?
     private var onMoveDown: (() -> Void)?
     private let rowIsEnabled: Bool
@@ -543,18 +1015,24 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
         }
     }
 
+    private static func minimumHeight(for row: MenuAccountRow) -> CGFloat {
+        row.isCollapsed ? 26 : 36
+    }
+
     init(
         row: MenuAccountRow,
         width: CGFloat,
         isEnabled: Bool,
         onSelect: @escaping () -> Void,
         onDoubleClick: (() -> Void)? = nil,
+        onToggleCollapse: (() -> Void)? = nil,
         onMoveUp: (() -> Void)? = nil,
         onMoveDown: (() -> Void)? = nil
     ) {
         self.row = row
         self.onSelect = onSelect
         self.onDoubleClick = onDoubleClick
+        self.onToggleCollapse = onToggleCollapse
         self.onMoveUp = onMoveUp
         self.onMoveDown = onMoveDown
         self.rowIsEnabled = isEnabled
@@ -563,7 +1041,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
         // Measure at the initial menu width so wrapped dates never lose their last line,
         // while keeping the live hosted SwiftUI row fluid when NSMenu widens past it.
         let measured = NSHostingView(rootView: row.frame(width: finalWidth))
-        let height = max(36, ceil(measured.fittingSize.height))
+        let height = max(Self.minimumHeight(for: row), ceil(measured.fittingSize.height))
         let hosting = NSHostingView(rootView: HostedMenuAccountRow(row: row))
         hosting.sizingOptions = []
         self.hostingView = hosting
@@ -591,7 +1069,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
         rowAllowsSingleClickSelection = updatedRow.allowsSingleClickSelection
         hostingView.rootView = HostedMenuAccountRow(row: updatedRow)
         let effectiveWidth = width > 0 ? width : frame.width
-        let height = max(36, ceil(NSHostingView(rootView: updatedRow.frame(width: effectiveWidth)).fittingSize.height))
+        let height = max(Self.minimumHeight(for: updatedRow), ceil(NSHostingView(rootView: updatedRow.frame(width: effectiveWidth)).fittingSize.height))
         if frame.width != effectiveWidth || frame.height != height {
             setFrameSize(NSSize(width: effectiveWidth, height: height))
             layoutSubtreeIfNeeded()
@@ -607,11 +1085,18 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
 
     private func refreshAccessibility() {
         setAccessibilityElement(true)
-        setAccessibilityRole(row.allowsSingleClickSelection ? .button : .group)
+        setAccessibilityRole((row.allowsSingleClickSelection || onToggleCollapse != nil) ? .button : .group)
         setAccessibilityLabel(row.accessibilitySummary)
         setAccessibilityEnabled(rowIsEnabled)
         if rowIsEnabled {
             var actions: [NSAccessibilityCustomAction] = []
+            if onToggleCollapse != nil {
+                actions.append(NSAccessibilityCustomAction(
+                    name: row.isCollapsed ? "Expand account details" : "Collapse account details",
+                    target: self,
+                    selector: #selector(performToggleCollapseAction)
+                ))
+            }
             if onDoubleClick != nil {
                 actions.append(NSAccessibilityCustomAction(
                     name: row.isSticky ? "Release manual override" : "Pin manual override",
@@ -635,6 +1120,9 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
             }
             setAccessibilityCustomActions(actions.isEmpty ? nil : actions)
             var helpParts: [String] = []
+            if onToggleCollapse != nil {
+                helpParts.append("Click to \(row.isCollapsed ? "expand" : "collapse") quota details")
+            }
             if onDoubleClick != nil, !row.allowsSingleClickSelection {
                 helpParts.append("Double-click or use Actions to \(row.isSticky ? "release" : "pin") manual override")
             }
@@ -646,7 +1134,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
             } else if helpParts.count == 1 {
                 setAccessibilityHelp(helpParts[0])
             } else {
-                setAccessibilityHelp("\(helpParts[0]). \(helpParts[1])")
+                setAccessibilityHelp(helpParts.joined(separator: ". "))
             }
         } else {
             setAccessibilityCustomActions(nil)
@@ -657,7 +1145,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
 
     func synchronizeToMenuWidth(_ width: CGFloat) {
         guard width > frame.width else { return }
-        let height = max(36, ceil(NSHostingView(rootView: row.frame(width: width)).fittingSize.height))
+        let height = max(Self.minimumHeight(for: row), ceil(NSHostingView(rootView: row.frame(width: width)).fittingSize.height))
         setFrameSize(NSSize(width: width, height: height))
         layoutSubtreeIfNeeded()
     }
@@ -694,7 +1182,7 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
     func setMenuHighlighted(_ highlighted: Bool) { hovering = highlighted }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        rowIsEnabled && rowAllowsSingleClickSelection
+        rowIsEnabled && (rowAllowsSingleClickSelection || onToggleCollapse != nil)
     }
 
     @objc func selectFromMenu(_ sender: Any?) {
@@ -704,8 +1192,19 @@ final class MenuRowContainer: NSView, NSMenuItemValidation, MenuWidthSynchroniza
     override var acceptsFirstResponder: Bool { rowIsEnabled }
 
     override func accessibilityPerformPress() -> Bool {
-        guard rowIsEnabled, rowAllowsSingleClickSelection else { return false }
+        guard rowIsEnabled else { return false }
+        if let onToggleCollapse {
+            onToggleCollapse()
+            return true
+        }
+        guard rowAllowsSingleClickSelection else { return false }
         onSelect?()
+        return true
+    }
+
+    @objc private func performToggleCollapseAction() -> Bool {
+        guard rowIsEnabled, let onToggleCollapse else { return false }
+        onToggleCollapse()
         return true
     }
 

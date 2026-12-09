@@ -7,13 +7,11 @@ import SwapKit
 enum ProvidersRecoveryAction: Equatable {
     case restartGateway
     case openGatewaySettings
-    case diagnostics
 
     var title: String {
         switch self {
         case .restartGateway: "Restart Gateway"
         case .openGatewaySettings: "Open Gateway Settings…"
-        case .diagnostics: "Diagnostics…"
         }
     }
 }
@@ -800,7 +798,7 @@ struct GatewayMenuPresentation {
         let accounts: [GatewayAccount]
     }
 
-    static let embeddedRosterCaption = "Embedded engine — drag to rank · double-click to pin."
+    static let embeddedRosterCaption = "Click to collapse · drag to rank · double-click to pin."
 
     static func rosterPolicy(
         engine: CodexRoutingEngine,
@@ -909,10 +907,9 @@ struct GatewayMenuPresentation {
             return settingsLocked ? .openGatewaySettings : .restartGateway
         }
         switch status {
-        case .notConfigured, .managementKeyMissing, .managementKeyRejected, .managementAccessDenied, .invalidConfiguration:
+        case .notConfigured, .managementKeyMissing, .managementKeyRejected, .managementAccessDenied, .invalidConfiguration,
+             .unsupported, .invalidResponse, .keychainUnavailable:
             return .openGatewaySettings
-        case .unsupported, .invalidResponse, .keychainUnavailable:
-            return .diagnostics
         case .unreachable:
             return settingsLocked ? .openGatewaySettings : .restartGateway
         case .reachable:
