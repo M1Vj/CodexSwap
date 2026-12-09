@@ -205,6 +205,7 @@ enum UsageSortMode: String, CaseIterable, Identifiable {
 
 struct UsageMonitorView: View {
     @ObservedObject var model: UsageMonitorViewModel
+    var embeddedInSettings: Bool = false
     @State private var telemetryOptInConfirmationPresented = false
     @State private var clearTelemetryConfirmationPresented = false
 
@@ -250,10 +251,10 @@ struct UsageMonitorView: View {
                 }
                 footer
             }
-            .padding(20)
+            .padding(embeddedInSettings ? 0 : 20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(embeddedInSettings ? Color.clear : Color(nsColor: .windowBackgroundColor))
         .confirmationDialog(
             "Enable local metadata telemetry?",
             isPresented: $telemetryOptInConfirmationPresented,
@@ -686,30 +687,34 @@ private struct TrendsAnalyticsCard: View {
                     .accessibilityLabel("Daily \(selectedMetric.label) trend")
                     .accessibilityValue(UsageMonitorPresentation.trendAccessibilityValue(metrics))
                     Divider()
-                    HStack {
-                        Text("Day").frame(width: 90, alignment: .leading)
-                        Text("Attempts").frame(width: 70, alignment: .trailing)
-                        Text("Tokens").frame(width: 75, alignment: .trailing)
-                        Text("~Cost").frame(width: 70, alignment: .trailing)
-                        Text("Errors").frame(width: 60, alignment: .trailing)
-                        Text("429s").frame(width: 45, alignment: .trailing)
-                        Text("~p50").frame(width: 65, alignment: .trailing)
-                        Text("~p95").frame(width: 65, alignment: .trailing)
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    ForEach(metrics) { day in
-                        HStack {
-                            Text(day.dayKey).frame(width: 90, alignment: .leading)
-                            Text("\(day.attempts)").frame(width: 70, alignment: .trailing)
-                            Text(compactTokens(day.tokens)).frame(width: 75, alignment: .trailing)
-                            Text(day.estimatedCostUSD.map { String(format: "$%.3f", $0) } ?? "Unknown").frame(width: 70, alignment: .trailing)
-                            Text("\(day.errors)").frame(width: 60, alignment: .trailing)
-                            Text("\(day.rateLimited)").frame(width: 45, alignment: .trailing)
-                            Text(UsageMonitorPresentation.percentileText(value: day.p50Milliseconds, sampleCount: day.p50Milliseconds == nil ? 0 : 3, percentile: 0.5)).frame(width: 65, alignment: .trailing)
-                            Text(UsageMonitorPresentation.percentileText(value: day.p95Milliseconds, sampleCount: day.p95Milliseconds == nil ? 0 : 20, percentile: 0.95)).frame(width: 65, alignment: .trailing)
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack {
+                                Text("Day").frame(width: 90, alignment: .leading)
+                                Text("Attempts").frame(width: 70, alignment: .trailing)
+                                Text("Tokens").frame(width: 75, alignment: .trailing)
+                                Text("~Cost").frame(width: 70, alignment: .trailing)
+                                Text("Errors").frame(width: 60, alignment: .trailing)
+                                Text("429s").frame(width: 45, alignment: .trailing)
+                                Text("~p50").frame(width: 65, alignment: .trailing)
+                                Text("~p95").frame(width: 65, alignment: .trailing)
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            ForEach(metrics) { day in
+                                HStack {
+                                    Text(day.dayKey).frame(width: 90, alignment: .leading)
+                                    Text("\(day.attempts)").frame(width: 70, alignment: .trailing)
+                                    Text(compactTokens(day.tokens)).frame(width: 75, alignment: .trailing)
+                                    Text(day.estimatedCostUSD.map { String(format: "$%.3f", $0) } ?? "Unknown").frame(width: 70, alignment: .trailing)
+                                    Text("\(day.errors)").frame(width: 60, alignment: .trailing)
+                                    Text("\(day.rateLimited)").frame(width: 45, alignment: .trailing)
+                                    Text(UsageMonitorPresentation.percentileText(value: day.p50Milliseconds, sampleCount: day.p50Milliseconds == nil ? 0 : 3, percentile: 0.5)).frame(width: 65, alignment: .trailing)
+                                    Text(UsageMonitorPresentation.percentileText(value: day.p95Milliseconds, sampleCount: day.p95Milliseconds == nil ? 0 : 20, percentile: 0.95)).frame(width: 65, alignment: .trailing)
+                                }
+                                .font(.caption.monospacedDigit())
+                            }
                         }
-                        .font(.caption.monospacedDigit())
                     }
                     if truncated {
                         Text("Detailed request coverage starts \(coverageStartText); the 50,000-event cap truncated the nominal 30-day detail range. Aggregates remain available.")
@@ -860,39 +865,42 @@ private struct PoolSummaryCard: View {
 
     var body: some View {
         GroupBox {
-            HStack(spacing: 24) {
-                metric("\(summary.accountCount)", label: "accounts")
-                metric("\(summary.eligibleCount)", label: "eligible", color: summary.eligibleCount == 0 ? .red : .primary)
-                metric("\(summary.healthyCount)", label: "healthy", color: .green)
-                if smartSwitchEnabled {
-                    metric("\(summary.drainingCount)", label: "draining by others", color: .orange)
+            ScrollView(.horizontal, showsIndicators: true) {
+                HStack(spacing: 24) {
+                    metric("\(summary.accountCount)", label: "accounts")
+                    metric("\(summary.eligibleCount)", label: "eligible", color: summary.eligibleCount == 0 ? .red : .primary)
+                    metric("\(summary.healthyCount)", label: "healthy", color: .green)
+                    if smartSwitchEnabled {
+                        metric("\(summary.drainingCount)", label: "draining by others", color: .orange)
+                    }
+                    Divider().frame(height: 28)
+                    metric(compactTokens(summary.totalProxyTokens), label: "proxy tokens")
+                    metric(TokenMetricPresentation.text(
+                        value: summary.totalCachedInputTokens,
+                        completeness: summary.totalCachedInputCompleteness
+                    ), label: "cached reads")
+                    metric(TokenMetricPresentation.text(
+                        value: summary.totalCacheWriteInputTokens,
+                        completeness: summary.totalCacheWriteInputCompleteness
+                    ), label: "cache writes")
+                    metric(compactTokens(localTotals.totalTokens), label: "local tokens · 7d")
+                    metric("\(localTotals.sessionCount)", label: "local sessions · 7d")
+                    Divider().frame(height: 28)
+                    metric(CostMetricPresentation.text(
+                        cost: summary.estimatedCostTotal,
+                        availability: summary.costAvailability,
+                        prefix: "~$",
+                        decimals: 2
+                    ), label: "est. proxy cost")
+                    metric(CostMetricPresentation.text(
+                        cost: localEstimatedCost,
+                        availability: UsageAnalytics.costAvailability(localTotals),
+                        prefix: "~$",
+                        decimals: 2
+                    ), label: "est. local cost · 7d")
+                    metric("\(Int(summary.avgPrimaryUsedPercent.rounded()))%", label: "avg used")
                 }
-                Divider()
-                metric(compactTokens(summary.totalProxyTokens), label: "proxy tokens")
-                metric(TokenMetricPresentation.text(
-                    value: summary.totalCachedInputTokens,
-                    completeness: summary.totalCachedInputCompleteness
-                ), label: "cached reads")
-                metric(TokenMetricPresentation.text(
-                    value: summary.totalCacheWriteInputTokens,
-                    completeness: summary.totalCacheWriteInputCompleteness
-                ), label: "cache writes")
-                metric(compactTokens(localTotals.totalTokens), label: "local tokens · 7d")
-                metric("\(localTotals.sessionCount)", label: "local sessions · 7d")
-                Divider()
-                metric(CostMetricPresentation.text(
-                    cost: summary.estimatedCostTotal,
-                    availability: summary.costAvailability,
-                    prefix: "~$",
-                    decimals: 2
-                ), label: "est. proxy cost")
-                metric(CostMetricPresentation.text(
-                    cost: localEstimatedCost,
-                    availability: UsageAnalytics.costAvailability(localTotals),
-                    prefix: "~$",
-                    decimals: 2
-                ), label: "est. local cost · 7d")
-                metric("\(Int(summary.avgPrimaryUsedPercent.rounded()))%", label: "avg used")
+                .padding(.vertical, 2)
             }
             .frame(maxWidth: .infinity)
         } label: {

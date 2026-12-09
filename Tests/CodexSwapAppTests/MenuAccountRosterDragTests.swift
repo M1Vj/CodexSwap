@@ -5,6 +5,63 @@ import XCTest
 
 @MainActor
 final class MenuAccountRosterDragTests: XCTestCase {
+    private struct CollapseCall: Equatable {
+        let alias: String
+        let collapsed: Bool
+    }
+
+    @MainActor
+    private final class LiveMenuDelegate: NSObject, NSMenuDelegate {
+        private let onOpen: @MainActor (LiveMenuDelegate) -> Void
+        private let onClose: @MainActor () -> Void
+        private var timers: [Timer] = []
+        private(set) var didClose = false
+
+        init(
+            onOpen: @escaping @MainActor (LiveMenuDelegate) -> Void,
+            onClose: @escaping @MainActor () -> Void = {}
+        ) {
+            self.onOpen = onOpen
+            self.onClose = onClose
+        }
+
+        func after(_ delay: TimeInterval = 0.08, _ action: @escaping @MainActor () -> Void) {
+            let timer = Timer(timeInterval: delay, repeats: false) { _ in
+                MainActor.assumeIsolated { action() }
+            }
+            timers.append(timer)
+            // NSMenu and the roster's mouse-down handler both run nested event loops.
+            RunLoop.main.add(timer, forMode: .common)
+            RunLoop.main.add(timer, forMode: .eventTracking)
+        }
+
+        func menuWillOpen(_ menu: NSMenu) {
+            after { self.onOpen(self) }
+        }
+
+        func menuDidClose(_ menu: NSMenu) {
+            didClose = true
+            onClose()
+        }
+
+        func popUp(_ menu: NSMenu, onTimeout: @escaping @MainActor () -> Void = {}) {
+            _ = NSApplication.shared
+            menu.delegate = self
+            defer {
+                timers.forEach { $0.invalidate() }
+                timers.removeAll()
+                menu.delegate = nil
+            }
+            after(2) {
+                XCTFail("The live menu did not finish tracking")
+                onTimeout()
+                menu.cancelTrackingWithoutAnimation()
+            }
+            menu.popUp(positioning: nil, at: NSPoint(x: 300, y: 500), in: nil)
+            XCTAssertTrue(didClose)
+        }
+    }
+
     private func makeRow(
         rank: Int,
         alias: String,
@@ -13,7 +70,8 @@ final class MenuAccountRosterDragTests: XCTestCase {
         isEnabled: Bool = true,
         allowsSingleClick: Bool = false,
         showDragHandle: Bool = true,
-        windows: [UsageWindow] = []
+        windows: [UsageWindow] = [],
+        allowsClickToCollapse: Bool = false
     ) -> MenuAccountRow {
         MenuAccountRow(
             rank: rank,
@@ -28,7 +86,8 @@ final class MenuAccountRosterDragTests: XCTestCase {
             costEstimate: nil,
             selectionLabel: allowsSingleClick ? "Selected" : "Pinned",
             allowsSingleClick: allowsSingleClick,
-            showDragHandle: showDragHandle
+            showDragHandle: showDragHandle,
+            allowsClickToCollapse: allowsClickToCollapse
         )
     }
 
@@ -63,11 +122,62 @@ final class MenuAccountRosterDragTests: XCTestCase {
             location: windowPoint,
             modifierFlags: [],
             timestamp: 0,
-            windowNumber: 0,
+            windowNumber: view.window?.windowNumber ?? 0,
             context: nil,
             eventNumber: eventNumber,
             clickCount: clickCount,
             pressure: 0
+        ))
+    }
+
+    private func click(_ roster: MenuAccountRosterView, at point: NSPoint, count: Int = 1) throws {
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: point, clickCount: count))
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: point, clickCount: count))
+    }
+
+    private func makeCrossRowClickRoster(
+        firstStartsCollapsed: Bool = false,
+        isEnabled: Bool = true,
+        doubleClickGraceInterval: TimeInterval = 0.05,
+        onDoubleClick: @escaping (String) -> Void,
+        onToggleCollapse: @escaping (String, Bool) -> Void
+    ) -> MenuAccountRosterView {
+        let items = ["alpha", "beta"].enumerated().map { index, alias in
+            MenuRosterItem(alias: alias, row: makeRow(
+                rank: index + 1, alias: alias, allowsSingleClick: true,
+                windows: [UsageWindow(label: "Weekly", usedPercent: 60, windowSeconds: 604_800, resetAt: nil)],
+                allowsClickToCollapse: true
+            ).updating(isCollapsed: index == 0 && firstStartsCollapsed))
+        }
+        return MenuAccountRosterView(
+            items: items, width: 360, isEnabled: isEnabled, allowsReorder: true,
+            doubleClickGraceInterval: doubleClickGraceInterval,
+            onSelect: { _ in XCTFail("A collapse click selected a row") },
+            onDoubleClick: onDoubleClick,
+            onToggleCollapse: onToggleCollapse,
+            onReorder: { _ in XCTFail("A collapse click reordered the roster") }
+        )
+    }
+
+    private func makeRosterMenuItem(_ roster: MenuAccountRosterView) -> NSMenuItem {
+        let item = NSMenuItem(
+            title: "Accounts", action: #selector(MenuAccountRosterView.selectFromMenu(_:)), keyEquivalent: ""
+        )
+        item.target = roster
+        item.view = roster
+        return item
+    }
+
+    private func keyEvent(
+        code: UInt16,
+        modifiers: NSEvent.ModifierFlags = [],
+        characters: String = "",
+        windowNumber: Int = 0
+    ) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+            windowNumber: windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
+            isARepeat: false, keyCode: code
         ))
     }
 
@@ -195,6 +305,107 @@ final class MenuAccountRosterDragTests: XCTestCase {
         XCTAssertTrue(doubleClickCalls.isEmpty)
     }
 
+    func testDraggingCollapsedAndExpandedRowsPreservesCollapseStateAndUpdatesRanks() throws {
+        let items = [
+            MenuRosterItem(alias: "alpha", row: makeRow(rank: 1, alias: "alpha").updating(isCollapsed: true)),
+            MenuRosterItem(alias: "beta", row: makeRow(rank: 2, alias: "beta")),
+            MenuRosterItem(alias: "gamma", row: makeRow(rank: 3, alias: "gamma"))
+        ]
+        var reorderedCalls: [[String]] = []
+        let roster = MenuAccountRosterView(
+            items: items, width: 360, isEnabled: true, allowsReorder: true,
+            onSelect: { _ in XCTFail("Dragging selected a row") },
+            onDoubleClick: { _ in XCTFail("Dragging pinned a row") },
+            onToggleCollapse: { _, _ in XCTFail("Dragging toggled collapse") },
+            onReorder: { reorderedCalls.append($0) }
+        )
+        let initialHeights = roster.rowContainers.map { $0.frame.height }
+        let initialRosterHeight = roster.frame.height
+        XCTAssertLessThan(initialHeights[0], initialHeights[1])
+
+        func dragFirstRowToBottom() throws {
+            let start = NSPoint(x: 40, y: roster.rowContainers[0].frame.midY)
+            let end = NSPoint(x: 40, y: roster.bounds.maxY - 1)
+            roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: start))
+            roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: end))
+            XCTAssertTrue(roster.isDragging)
+            roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: end))
+            XCTAssertFalse(roster.isTrackingPointer)
+        }
+
+        try dragFirstRowToBottom() // Collapsed alpha crosses expanded beta and gamma.
+        XCTAssertEqual(roster.items.map(\.alias), ["beta", "gamma", "alpha"])
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [false, false, true])
+        XCTAssertEqual(roster.rowContainers.map(\.currentRow.rank), [1, 2, 3])
+        XCTAssertEqual(roster.rowContainers.map { $0.frame.height }, [initialHeights[1], initialHeights[2], initialHeights[0]])
+
+        try dragFirstRowToBottom() // Expanded beta crosses collapsed alpha.
+        XCTAssertEqual(reorderedCalls, [["beta", "gamma", "alpha"], ["gamma", "alpha", "beta"]])
+        XCTAssertEqual(roster.items.map(\.alias), ["gamma", "alpha", "beta"])
+        XCTAssertEqual(roster.items.map(\.row.rank), [1, 2, 3])
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [false, true, false])
+        XCTAssertEqual(roster.rowContainers.map(\.currentRow.rank), [1, 2, 3])
+        XCTAssertEqual(roster.rowContainers.map(\.currentRow.isCollapsed), [false, true, false])
+        XCTAssertEqual(roster.rowContainers.map { $0.frame.minY }, [0, initialHeights[2], initialHeights[2] + initialHeights[0]])
+        XCTAssertEqual(roster.frame.height, initialRosterHeight)
+    }
+
+    func testSingleClickTogglesCollapseInPlaceAndReflowsRoster() throws {
+        let items = [
+            MenuRosterItem(alias: "first", row: makeRow(rank: 1, alias: "first")),
+            MenuRosterItem(alias: "account-team", row: makeRow(
+                rank: 2, alias: "Account", allowsSingleClick: true,
+                windows: [UsageWindow(label: "Weekly", usedPercent: 60, windowSeconds: 604_800, resetAt: nil)],
+                allowsClickToCollapse: true
+            )),
+            MenuRosterItem(alias: "last", row: makeRow(rank: 3, alias: "last"))
+        ]
+        var collapseCalls: [CollapseCall] = []
+        let roster = MenuAccountRosterView(
+            items: items, width: 360, isEnabled: true, allowsReorder: true, doubleClickGraceInterval: 0,
+            onSelect: { _ in XCTFail("Toggling collapse selected a row") },
+            onDoubleClick: { _ in XCTFail("A single click pinned a row") },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) },
+            onReorder: { _ in XCTFail("Toggling collapse reordered the roster") }
+        )
+        let target = roster.rowContainers[1]
+        let expandedHeight = target.frame.height
+        let initialFrames = roster.rowContainers.map(\.frame)
+        let initialRosterHeight = roster.frame.height
+
+        func clickTarget() throws {
+            let point = NSPoint(x: 40, y: target.frame.midY)
+            roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: point))
+            roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: point))
+        }
+
+        try clickTarget()
+        let heightReduction = expandedHeight - target.frame.height
+        XCTAssertTrue(roster.rowContainers[1] === target)
+        XCTAssertTrue(roster.items[1].row.isCollapsed)
+        XCTAssertTrue(target.currentRow.isCollapsed)
+        XCTAssertLessThan(target.frame.height, expandedHeight)
+        XCTAssertLessThanOrEqual(target.frame.height, 32)
+        XCTAssertEqual(roster.rowContainers[0].frame, initialFrames[0])
+        XCTAssertEqual(target.frame.origin, initialFrames[1].origin)
+        XCTAssertEqual(roster.rowContainers[2].frame.minY, initialFrames[2].minY - heightReduction)
+        XCTAssertEqual(roster.frame.height, initialRosterHeight - heightReduction)
+        XCTAssertEqual(roster.lastAccessibilityAnnouncement, "Collapsed account-team")
+        XCTAssertEqual(collapseCalls, [CollapseCall(alias: "account-team", collapsed: true)])
+
+        try clickTarget()
+        XCTAssertTrue(roster.rowContainers[1] === target)
+        XCTAssertFalse(roster.items[1].row.isCollapsed)
+        XCTAssertFalse(target.currentRow.isCollapsed)
+        XCTAssertEqual(roster.rowContainers.map(\.frame), initialFrames)
+        XCTAssertEqual(roster.frame.height, initialRosterHeight)
+        XCTAssertEqual(roster.lastAccessibilityAnnouncement, "Expanded account-team")
+        XCTAssertEqual(collapseCalls, [
+            CollapseCall(alias: "account-team", collapsed: true),
+            CollapseCall(alias: "account-team", collapsed: false),
+        ])
+    }
+
     func testDoubleClickPinsWithoutTriggeringDragOrSelect() throws {
         var reorderedCalls: [[String]] = []
         var selectCalls: [String] = []
@@ -209,26 +420,364 @@ final class MenuAccountRosterDragTests: XCTestCase {
             onReorder: { reorderedCalls.append($0) }
         )
 
-        let row1MidY = roster.rowContainers[1].frame.midY
-        roster.mouseDown(with: try mouseEvent(
-            type: .leftMouseDown,
-            in: roster,
-            localPoint: NSPoint(x: 50, y: row1MidY),
-            clickCount: 2,
-            eventNumber: 10
-        ))
-        roster.mouseUp(with: try mouseEvent(
-            type: .leftMouseUp,
-            in: roster,
-            localPoint: NSPoint(x: 50, y: row1MidY),
-            clickCount: 2,
-            eventNumber: 11
-        ))
+        let point = NSPoint(x: 50, y: roster.rowContainers[1].frame.midY)
+        try click(roster, at: point, count: 1)
+        XCTAssertTrue(doubleClickCalls.isEmpty)
+        try click(roster, at: point, count: 2)
 
         XCTAssertFalse(roster.isDragging)
         XCTAssertEqual(doubleClickCalls, ["beta"])
         XCTAssertTrue(selectCalls.isEmpty)
         XCTAssertTrue(reorderedCalls.isEmpty)
+    }
+
+    func testUnpairedDoubleClickCountStartsSingleClickOnFreshRoster() throws {
+        var selectCalls: [String] = []
+        var pinCalls: [String] = []
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360, isEnabled: true, allowsReorder: true, doubleClickGraceInterval: 0,
+            onSelect: { selectCalls.append($0) },
+            onDoubleClick: { pinCalls.append($0) },
+            onReorder: { _ in XCTFail("A single click reordered the roster") }
+        )
+        let point = NSPoint(x: 40, y: roster.rowContainers[1].frame.midY)
+
+        roster.mouseDown(with: try mouseEvent(
+            type: .leftMouseDown, in: roster, localPoint: point, clickCount: 2
+        ))
+        XCTAssertTrue(roster.isTrackingPointer)
+        XCTAssertTrue(pinCalls.isEmpty)
+        XCTAssertTrue(selectCalls.isEmpty)
+
+        roster.mouseUp(with: try mouseEvent(
+            type: .leftMouseUp, in: roster, localPoint: point, clickCount: 2
+        ))
+
+        XCTAssertFalse(roster.isTrackingPointer)
+        XCTAssertEqual(selectCalls, ["beta"])
+        XCTAssertTrue(pinCalls.isEmpty)
+    }
+
+    func testRejectedOutOfBoundsReleaseDoesNotArmDoubleClickPin() throws {
+        var collapseCalls: [CollapseCall] = []
+        var pinCalls: [String] = []
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360, isEnabled: true, allowsReorder: true, doubleClickGraceInterval: 0,
+            onSelect: { _ in XCTFail("Unexpected select") },
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) },
+            onReorder: { _ in XCTFail("Unexpected reorder") }
+        )
+        let inside = NSPoint(x: 40, y: roster.rowContainers[1].frame.midY)
+        let outside = NSPoint(x: -20, y: inside.y)
+
+        // Press inside row 1, release outside bounds -> rejected click must not arm pin.
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: inside, clickCount: 1))
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: outside, clickCount: 1))
+        XCTAssertTrue(collapseCalls.isEmpty)
+        XCTAssertTrue(pinCalls.isEmpty)
+
+        // Next press on the same row arriving with clickCount == 2 treats as a fresh click, not a pin.
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: inside, clickCount: 2))
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: inside, clickCount: 2))
+        XCTAssertTrue(pinCalls.isEmpty)
+        XCTAssertEqual(collapseCalls, [CollapseCall(alias: "beta", collapsed: true)])
+    }
+
+    func testDoubleClickPinsAndCancelsPendingCollapse() async throws {
+        var pinCalls: [String] = []
+        var collapseCalls: [CollapseCall] = []
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360, isEnabled: true, allowsReorder: true, doubleClickGraceInterval: 0.04,
+            onSelect: { _ in XCTFail("A double click selected a row") },
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) },
+            onReorder: { _ in XCTFail("A double click reordered the roster") }
+        )
+        let point = NSPoint(x: 40, y: roster.rowContainers[1].frame.midY)
+        for clickCount in [1, 2] {
+            roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: point, clickCount: clickCount))
+            XCTAssertTrue(roster.isTrackingPointer)
+            XCTAssertTrue(pinCalls.isEmpty)
+            roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: point, clickCount: clickCount))
+            XCTAssertEqual(pinCalls, clickCount == 1 ? [] : ["beta"])
+            XCTAssertEqual(roster.isTrackingPointer, clickCount == 1)
+            XCTAssertTrue(collapseCalls.isEmpty)
+        }
+
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertEqual(pinCalls, ["beta"])
+        XCTAssertTrue(collapseCalls.isEmpty)
+        XCTAssertFalse(roster.items[1].row.isCollapsed)
+        XCTAssertNil(roster.lastAccessibilityAnnouncement)
+    }
+
+    func testValidPinReleaseNotifiesPointerTrackingEnded() throws {
+        var pinCalls: [String] = []
+        var trackingEndedCount = 0
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360, isEnabled: true, allowsReorder: true, doubleClickGraceInterval: 0.04,
+            onSelect: { _ in XCTFail("Unexpected select") },
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { _, _ in XCTFail("Unexpected collapse") },
+            onReorder: { _ in XCTFail("Unexpected reorder") }
+        )
+        roster.onPointerTrackingEnded = { trackingEndedCount += 1 }
+        let point = NSPoint(x: 40, y: roster.rowContainers[1].frame.midY)
+
+        try click(roster, at: point, count: 1)
+        XCTAssertEqual(trackingEndedCount, 0)
+        try click(roster, at: point, count: 2)
+
+        XCTAssertEqual(pinCalls, ["beta"])
+        XCTAssertEqual(trackingEndedCount, 1)
+        XCTAssertFalse(roster.isTrackingPointer)
+    }
+
+    func testOverThresholdVerticalDragInsideSingleRowDoesNotCollapseOrArmPin() throws {
+        var collapseCalls: [CollapseCall] = []
+        var pinCalls: [String] = []
+        let roster = MenuAccountRosterView(
+            items: [MenuRosterItem(alias: "solo", row: makeRow(
+                rank: 1, alias: "solo", allowsSingleClick: true,
+                windows: [UsageWindow(label: "Weekly", usedPercent: 40, windowSeconds: 604_800, resetAt: nil)],
+                allowsClickToCollapse: true
+            ))],
+            width: 360, isEnabled: true, allowsReorder: false, doubleClickGraceInterval: 0,
+            onSelect: { _ in XCTFail("Unexpected select") },
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) },
+            onReorder: { _ in XCTFail("Unexpected reorder") }
+        )
+        let row = roster.rowContainers[0]
+        XCTAssertGreaterThan(row.frame.height, 30)
+        let start = NSPoint(x: 40, y: row.frame.minY + 4)
+        let dragged = NSPoint(x: 40, y: row.frame.minY + 14)
+        XCTAssertTrue(row.frame.contains(dragged))
+
+        // Over-threshold vertical movement inside a single row must reject click and not arm pin.
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: start, clickCount: 1))
+        roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: dragged, clickCount: 1))
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: dragged, clickCount: 1))
+        XCTAssertTrue(collapseCalls.isEmpty)
+        XCTAssertTrue(pinCalls.isEmpty)
+
+        // Dragging past threshold and returning to start point before release also rejects click.
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: start, clickCount: 2))
+        roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: dragged, clickCount: 2))
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: start, clickCount: 2))
+        XCTAssertTrue(pinCalls.isEmpty)
+        XCTAssertTrue(collapseCalls.isEmpty)
+    }
+
+    func testDoubleClickPinCancelsWhenDraggedAndReleasedOutsideRow() throws {
+        var pinCalls: [String] = []
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) }
+        )
+        let beta = NSPoint(x: 40, y: roster.rowContainers[1].frame.midY)
+        let alpha = NSPoint(x: 40, y: roster.rowContainers[0].frame.midY)
+
+        try click(roster, at: beta)
+        XCTAssertTrue(roster.isTrackingPointer)
+        XCTAssertTrue(collapseCalls.isEmpty)
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: beta, clickCount: 2))
+        XCTAssertTrue(roster.isTrackingPointer)
+        XCTAssertTrue(pinCalls.isEmpty)
+        roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: alpha, clickCount: 2))
+        XCTAssertFalse(roster.isDragging)
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: alpha, clickCount: 2))
+
+        XCTAssertFalse(roster.isTrackingPointer)
+        XCTAssertTrue(pinCalls.isEmpty)
+        roster.cancelActiveDrag()
+        XCTAssertTrue(collapseCalls.isEmpty)
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [false, false])
+    }
+
+    func testFastCrossRowClickFlushesFirstCollapseAndDefersSecondWithoutPinning() async throws {
+        let secondCollapse = expectation(description: "Cross-row click collapses beta after the grace interval")
+        var pinCalls: [String] = []
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { alias, collapsed in
+                collapseCalls.append(CollapseCall(alias: alias, collapsed: collapsed))
+                if alias == "beta" { secondCollapse.fulfill() }
+            }
+        )
+
+        try click(roster, at: NSPoint(x: 40, y: roster.rowContainers[0].frame.midY))
+        XCTAssertTrue(collapseCalls.isEmpty)
+        try click(roster, at: NSPoint(x: 40, y: roster.rowContainers[1].frame.midY), count: 2)
+
+        XCTAssertEqual(collapseCalls, [CollapseCall(alias: "alpha", collapsed: true)])
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [true, false])
+        XCTAssertTrue(pinCalls.isEmpty)
+
+        let result = await XCTWaiter.fulfillment(of: [secondCollapse], timeout: 2)
+
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(collapseCalls, [
+            CollapseCall(alias: "alpha", collapsed: true),
+            CollapseCall(alias: "beta", collapsed: true),
+        ])
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [true, true])
+        XCTAssertTrue(pinCalls.isEmpty)
+    }
+
+    func testFastThirdClickOnSecondRowPinsAndCancelsItsPendingCollapse() async throws {
+        let secondCollapse = expectation(description: "Pinning beta cancels its pending collapse")
+        secondCollapse.isInverted = true
+        var pinCalls: [String] = []
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { alias, collapsed in
+                collapseCalls.append(CollapseCall(alias: alias, collapsed: collapsed))
+                if alias == "beta" { secondCollapse.fulfill() }
+            }
+        )
+
+        try click(roster, at: NSPoint(x: 40, y: roster.rowContainers[0].frame.midY))
+        try click(roster, at: NSPoint(x: 40, y: roster.rowContainers[1].frame.midY), count: 2)
+        XCTAssertEqual(collapseCalls, [CollapseCall(alias: "alpha", collapsed: true)])
+        XCTAssertTrue(roster.isTrackingPointer)
+        XCTAssertTrue(pinCalls.isEmpty)
+
+        try click(roster, at: NSPoint(x: 40, y: roster.rowContainers[1].frame.midY), count: 3)
+        XCTAssertEqual(pinCalls, ["beta"])
+        XCTAssertFalse(roster.isTrackingPointer)
+
+        let result = await XCTWaiter.fulfillment(of: [secondCollapse], timeout: 0.2)
+
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(collapseCalls, [CollapseCall(alias: "alpha", collapsed: true)])
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [true, false])
+        XCTAssertEqual(pinCalls, ["beta"])
+    }
+
+    func testFastCrossRowClickSurvivesFirstRowExpansionMovingSecondRowBelowRelease() async throws {
+        let secondCollapse = expectation(description: "Mouse-up at beta's original position collapses beta")
+        var pinCalls: [String] = []
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            firstStartsCollapsed: true,
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { alias, collapsed in
+                collapseCalls.append(CollapseCall(alias: alias, collapsed: collapsed))
+                if alias == "beta" { secondCollapse.fulfill() }
+            }
+        )
+        let firstPoint = NSPoint(x: 40, y: roster.rowContainers[0].frame.midY)
+        let secondRow = roster.rowContainers[1]
+        let secondPoint = NSPoint(x: 40, y: secondRow.frame.minY + 1)
+
+        try click(roster, at: firstPoint)
+        XCTAssertTrue(collapseCalls.isEmpty)
+        XCTAssertTrue(secondRow.frame.contains(secondPoint))
+        roster.mouseDown(with: try mouseEvent(
+            type: .leftMouseDown, in: roster, localPoint: secondPoint, clickCount: 2
+        ))
+        XCTAssertEqual(collapseCalls, [CollapseCall(alias: "alpha", collapsed: false)])
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [false, false])
+        XCTAssertLessThan(secondPoint.y, secondRow.frame.minY)
+        roster.mouseUp(with: try mouseEvent(
+            type: .leftMouseUp, in: roster, localPoint: secondPoint, clickCount: 2
+        ))
+        XCTAssertTrue(roster.isTrackingPointer)
+        XCTAssertTrue(pinCalls.isEmpty)
+
+        let result = await XCTWaiter.fulfillment(of: [secondCollapse], timeout: 2)
+
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(collapseCalls, [
+            CollapseCall(alias: "alpha", collapsed: false),
+            CollapseCall(alias: "beta", collapsed: true),
+        ])
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [false, true])
+        XCTAssertTrue(pinCalls.isEmpty)
+    }
+
+    func testHorizontalReleaseOutsideShiftedRowCancelsCollapse() throws {
+        for outsideX: CGFloat in [-40, 420] {
+            var collapseCalls: [CollapseCall] = []
+            let roster = makeCrossRowClickRoster(
+                firstStartsCollapsed: true,
+                onDoubleClick: { _ in XCTFail("A cross-row click pinned an account") },
+                onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) }
+            )
+            let firstPoint = NSPoint(x: 40, y: roster.rowContainers[0].frame.midY)
+            let secondRow = roster.rowContainers[1]
+            let secondPoint = NSPoint(x: 40, y: secondRow.frame.minY + 1)
+            let firstExpansion = CollapseCall(alias: "alpha", collapsed: false)
+
+            try click(roster, at: firstPoint)
+            XCTAssertTrue(collapseCalls.isEmpty)
+            roster.mouseDown(with: try mouseEvent(
+                type: .leftMouseDown, in: roster, localPoint: secondPoint, clickCount: 2
+            ))
+            XCTAssertEqual(collapseCalls, [firstExpansion])
+            XCTAssertLessThan(secondPoint.y, secondRow.frame.minY)
+
+            roster.mouseUp(with: try mouseEvent(
+                type: .leftMouseUp, in: roster, localPoint: NSPoint(x: outsideX, y: secondPoint.y), clickCount: 2
+            ))
+
+            XCTAssertFalse(roster.isTrackingPointer)
+            roster.cancelActiveDrag()
+            XCTAssertEqual(collapseCalls, [firstExpansion])
+            XCTAssertFalse(roster.items[1].row.isCollapsed)
+        }
+    }
+
+    func testReleaseAboveOriginalAndShiftedRowCancelsCollapseAndDoesNotArmPin() async throws {
+        let betaCollapse = expectation(description: "Fresh click on beta collapses after the grace interval")
+        var pinCalls: [String] = []
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            firstStartsCollapsed: true,
+            onDoubleClick: { pinCalls.append($0) },
+            onToggleCollapse: { alias, collapsed in
+                collapseCalls.append(CollapseCall(alias: alias, collapsed: collapsed))
+                if alias == "beta" { betaCollapse.fulfill() }
+            }
+        )
+        let beta = roster.rowContainers[1]
+        let originalFrame = beta.frame
+        let press = NSPoint(x: 40, y: originalFrame.minY + 1)
+        let release = NSPoint(x: 40, y: originalFrame.minY - 1)
+        let alphaExpansion = CollapseCall(alias: "alpha", collapsed: false)
+
+        try click(roster, at: NSPoint(x: 40, y: roster.rowContainers[0].frame.midY))
+        XCTAssertTrue(roster.isTrackingPointer)
+        XCTAssertTrue(collapseCalls.isEmpty)
+        XCTAssertTrue(originalFrame.contains(press))
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: press))
+        XCTAssertEqual(collapseCalls, [alphaExpansion])
+        XCTAssertGreaterThan(beta.frame.minY, press.y)
+        XCTAssertFalse(originalFrame.contains(release))
+        XCTAssertFalse(beta.frame.contains(release))
+        XCTAssertLessThan(abs(press.y - release.y), MenuRosterDragSession.dragThreshold)
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: release))
+
+        XCTAssertFalse(roster.isTrackingPointer)
+        XCTAssertEqual(collapseCalls, [alphaExpansion])
+        XCTAssertFalse(roster.items[1].row.isCollapsed)
+
+        try click(roster, at: NSPoint(x: 40, y: beta.frame.midY), count: 2)
+        XCTAssertTrue(pinCalls.isEmpty)
+        XCTAssertTrue(roster.isTrackingPointer)
+        let result = await XCTWaiter.fulfillment(of: [betaCollapse], timeout: 2)
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(collapseCalls, [alphaExpansion, CollapseCall(alias: "beta", collapsed: true)])
     }
 
     func testSingleClickBelowThresholdSelectsLegacyRowWithoutReordering() async throws {
@@ -388,7 +937,7 @@ final class MenuAccountRosterDragTests: XCTestCase {
         }
     }
 
-    func testLegacyPendingSingleClickCancelsOnMenuCloseAndDragStart() async throws {
+    func testLegacyPendingSingleClickCancelsOnMenuCloseAndFlushesBeforeCrossRowDrag() async throws {
         // 1. Menu close (viewDidMoveToWindow with window == nil) cancels pending click.
         var selectCallsClose: [String] = []
         let rosterClose = MenuAccountRosterView(
@@ -408,7 +957,7 @@ final class MenuAccountRosterDragTests: XCTestCase {
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertTrue(selectCallsClose.isEmpty)
 
-        // 2. Starting a drag on another row cancels prior pending single-click.
+        // 2. Pressing another row flushes the pending click before the drag starts.
         var selectCallsDrag: [String] = []
         var reorderedDrag: [[String]] = []
         let rosterDrag = MenuAccountRosterView(
@@ -425,12 +974,188 @@ final class MenuAccountRosterDragTests: XCTestCase {
         let row1Y = rosterDrag.rowContainers[1].frame.midY
         rosterDrag.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: rosterDrag, localPoint: NSPoint(x: 40, y: row0Y), clickCount: 1, eventNumber: 142))
         rosterDrag.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: rosterDrag, localPoint: NSPoint(x: 40, y: row0Y), clickCount: 1, eventNumber: 143))
+        XCTAssertTrue(selectCallsDrag.isEmpty)
         rosterDrag.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: rosterDrag, localPoint: NSPoint(x: 40, y: row1Y), clickCount: 1, eventNumber: 144))
+        XCTAssertEqual(selectCallsDrag, ["alpha"])
         rosterDrag.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: rosterDrag, localPoint: NSPoint(x: 40, y: row0Y), eventNumber: 145))
         rosterDrag.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: rosterDrag, localPoint: NSPoint(x: 40, y: row0Y), eventNumber: 146))
         try await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertTrue(selectCallsDrag.isEmpty)
+        XCTAssertEqual(selectCallsDrag, ["alpha"])
         XCTAssertEqual(reorderedDrag, [["beta", "alpha"]])
+    }
+
+    func testMenuCloseDuringDoubleClickGraceCancelsUnrenderedCollapse() async throws {
+        for callsMenuCloseHandler in [true, false] {
+            var collapseCalls: [CollapseCall] = []
+            let roster = makeCrossRowClickRoster(
+                onDoubleClick: { _ in XCTFail("A single click pinned a row") },
+                onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) }
+            )
+
+            try click(roster, at: NSPoint(x: 40, y: roster.rowContainers[0].frame.midY))
+            XCTAssertTrue(roster.isTrackingPointer)
+            XCTAssertTrue(collapseCalls.isEmpty)
+            XCTAssertFalse(roster.items[0].row.isCollapsed)
+
+            if callsMenuCloseHandler {
+                roster.cancelActiveDrag()
+            }
+            roster.viewDidMoveToWindow()
+            try await Task.sleep(nanoseconds: 90_000_000)
+
+            XCTAssertTrue(collapseCalls.isEmpty)
+            XCTAssertFalse(roster.items[0].row.isCollapsed)
+            XCTAssertFalse(roster.isTrackingPointer)
+        }
+    }
+
+    func testEscapeDuringDoubleClickGraceCancelsPendingCollapse() async throws {
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            onDoubleClick: { _ in XCTFail("A single click pinned a row") },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) }
+        )
+
+        try click(roster, at: NSPoint(x: 40, y: roster.rowContainers[0].frame.midY))
+        XCTAssertTrue(roster.isTrackingPointer)
+        XCTAssertTrue(collapseCalls.isEmpty)
+
+        roster.keyDown(with: try keyEvent(code: 53))
+        XCTAssertFalse(roster.isTrackingPointer)
+        roster.viewDidMoveToWindow()
+        try await Task.sleep(nanoseconds: 90_000_000)
+
+        XCTAssertTrue(collapseCalls.isEmpty)
+        XCTAssertFalse(roster.items[0].row.isCollapsed)
+    }
+
+    func testLiveMenuEscapeCancelsPendingCollapse() {
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            doubleClickGraceInterval: 0.4,
+            onDoubleClick: { _ in XCTFail("A single click pinned a row") },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) }
+        )
+        let menu = NSMenu()
+        menu.addItem(makeRosterMenuItem(roster))
+        var pendingMouseUp: NSEvent?
+        var postedEscape = false
+        let delegate = LiveMenuDelegate(onOpen: { _ in
+            do {
+                let window = try XCTUnwrap(roster.window)
+                let point = NSPoint(x: 40, y: roster.rowContainers[0].frame.midY)
+                let down = try self.mouseEvent(type: .leftMouseDown, in: roster, localPoint: point)
+                let up = try self.mouseEvent(type: .leftMouseUp, in: roster, localPoint: point)
+                let escape = try self.keyEvent(code: 53, characters: "\u{001B}", windowNumber: window.windowNumber)
+
+                // Feed the release to the window's nested pointer-tracking loop.
+                pendingMouseUp = up
+                window.postEvent(up, atStart: true)
+                roster.mouseDown(with: down)
+                pendingMouseUp = nil
+                XCTAssertTrue(roster.isTrackingPointer)
+                XCTAssertTrue(collapseCalls.isEmpty)
+
+                NSApp.postEvent(escape, atStart: true)
+                postedEscape = true
+            } catch {
+                XCTFail("Could not click the open menu: \(error)")
+                menu.cancelTrackingWithoutAnimation()
+            }
+        }, onClose: {
+            roster.cancelActiveDrag()
+        })
+
+        delegate.popUp(menu) {
+            if let pendingMouseUp {
+                // Release mouseDown's nested event loop if tracking times out there.
+                roster.cancelActiveDrag()
+                NSApp.postEvent(pendingMouseUp, atStart: true)
+            }
+        }
+
+        XCTAssertTrue(postedEscape)
+        XCTAssertTrue(collapseCalls.isEmpty)
+        XCTAssertFalse(roster.items[0].row.isCollapsed)
+        XCTAssertFalse(roster.isTrackingPointer)
+    }
+
+    func testLiveMenuResizesByRowHeightWhenCollapsingAndExpanding() {
+        var collapseCalls: [CollapseCall] = []
+        let menu = NSMenu()
+        weak var weakRosterItem: NSMenuItem?
+        let roster = makeCrossRowClickRoster(
+            doubleClickGraceInterval: 0.04,
+            onDoubleClick: { _ in XCTFail("Toggling collapse pinned a row") },
+            onToggleCollapse: { alias, collapsed in
+                collapseCalls.append(CollapseCall(alias: alias, collapsed: collapsed))
+                if let item = weakRosterItem {
+                    menu.itemChanged(item)
+                    menu.update()
+                }
+            }
+        )
+        let rosterItem = makeRosterMenuItem(roster)
+        weakRosterItem = rosterItem
+        menu.addItem(rosterItem)
+        menu.addItem(NSMenuItem(title: "Sibling", action: nil, keyEquivalent: ""))
+        var checkedExpandedHeight = false
+
+        let delegate = LiveMenuDelegate { tracking in
+            guard let window = roster.window else {
+                XCTFail("The open menu has no window")
+                menu.cancelTrackingWithoutAnimation()
+                return
+            }
+            let initialMenuHeight = window.frame.height
+            let row = roster.rowContainers[0]
+            let initialRowHeight = row.frame.height
+
+            do {
+                let collapsePoint = NSPoint(x: 40, y: row.frame.midY)
+                let down = try self.mouseEvent(type: .leftMouseDown, in: roster, localPoint: collapsePoint)
+                let up = try self.mouseEvent(type: .leftMouseUp, in: roster, localPoint: collapsePoint)
+                window.postEvent(up, atStart: true)
+                roster.mouseDown(with: down)
+            } catch {
+                XCTFail("Could not click to collapse: \(error)")
+                menu.cancelTrackingWithoutAnimation()
+                return
+            }
+            XCTAssertTrue(collapseCalls.isEmpty, "Nonzero grace interval must defer collapse until grace elapses")
+
+            tracking.after(0.14) {
+                let reduction = initialRowHeight - row.frame.height
+                XCTAssertGreaterThan(reduction, 0)
+                XCTAssertEqual(roster.window?.frame.height, initialMenuHeight - reduction)
+
+                do {
+                    let expandPoint = NSPoint(x: 40, y: row.frame.midY)
+                    let down = try self.mouseEvent(type: .leftMouseDown, in: roster, localPoint: expandPoint)
+                    let up = try self.mouseEvent(type: .leftMouseUp, in: roster, localPoint: expandPoint)
+                    window.postEvent(up, atStart: true)
+                    roster.mouseDown(with: down)
+                } catch {
+                    XCTFail("Could not click to expand: \(error)")
+                    menu.cancelTrackingWithoutAnimation()
+                    return
+                }
+
+                tracking.after(0.14) {
+                    XCTAssertEqual(row.frame.height, initialRowHeight)
+                    XCTAssertEqual(roster.window?.frame.height, initialMenuHeight)
+                    checkedExpandedHeight = true
+                    menu.cancelTrackingWithoutAnimation()
+                }
+            }
+        }
+        delegate.popUp(menu)
+
+        XCTAssertTrue(checkedExpandedHeight)
+        XCTAssertEqual(collapseCalls, [
+            CollapseCall(alias: "alpha", collapsed: true),
+            CollapseCall(alias: "alpha", collapsed: false),
+        ])
     }
 
     func testKeyboardNavigationOptionReorderVoiceOverAnnouncementAndAccessibilityHelp() throws {
@@ -454,21 +1179,6 @@ final class MenuAccountRosterDragTests: XCTestCase {
             roster.rowContainers[0].toolTip?.contains("Drag to reorder") == true
         )
 
-        func keyEvent(code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
-            try XCTUnwrap(NSEvent.keyEvent(
-                with: .keyDown,
-                location: .zero,
-                modifierFlags: modifiers,
-                timestamp: 0,
-                windowNumber: 0,
-                context: nil,
-                characters: "",
-                charactersIgnoringModifiers: "",
-                isARepeat: false,
-                keyCode: code
-            ))
-        }
-
         // Down arrow focuses row 0, second Down focuses row 1.
         roster.keyDown(with: try keyEvent(code: 125))
         XCTAssertEqual(roster.focusedIndex, 0)
@@ -484,6 +1194,70 @@ final class MenuAccountRosterDragTests: XCTestCase {
         XCTAssertEqual(roster.focusedIndex, 0)
         XCTAssertEqual(reorderedCalls, [["beta", "alpha", "gamma"]])
         XCTAssertEqual(roster.lastAccessibilityAnnouncement, "Moved beta to rank #1")
+    }
+
+    func testReturnAndSpaceToggleCollapseOnFocusedRow() throws {
+        var collapseCalls: [CollapseCall] = []
+        let roster = MenuAccountRosterView(
+            items: makeItems(aliases: ["alpha", "beta"], allowsSingleClick: true),
+            width: 360, isEnabled: true, allowsReorder: true,
+            onSelect: { _ in XCTFail("Return or Space selected a row") },
+            onDoubleClick: { _ in XCTFail("Return or Space pinned a row") },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) },
+            onReorder: { _ in XCTFail("Return or Space reordered the roster") }
+        )
+        roster.keyDown(with: try keyEvent(code: 125))
+        roster.keyDown(with: try keyEvent(code: 125))
+        XCTAssertEqual(roster.focusedIndex, 1)
+
+        roster.keyDown(with: try keyEvent(code: 36))
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [false, true])
+        XCTAssertEqual(roster.lastAccessibilityAnnouncement, "Collapsed beta")
+        XCTAssertEqual(collapseCalls, [CollapseCall(alias: "beta", collapsed: true)])
+
+        roster.keyDown(with: try keyEvent(code: 49))
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [false, false])
+        XCTAssertEqual(roster.lastAccessibilityAnnouncement, "Expanded beta")
+        XCTAssertEqual(roster.focusedIndex, 1)
+        XCTAssertEqual(collapseCalls, [
+            CollapseCall(alias: "beta", collapsed: true),
+            CollapseCall(alias: "beta", collapsed: false),
+        ])
+    }
+
+    func testMenuItemActivationTogglesDefaultAndFocusedRowsOnlyWhenEnabled() throws {
+        var collapseCalls: [CollapseCall] = []
+        let roster = makeCrossRowClickRoster(
+            onDoubleClick: { _ in XCTFail("Menu activation pinned a row") },
+            onToggleCollapse: { collapseCalls.append(CollapseCall(alias: $0, collapsed: $1)) }
+        )
+        let item = makeRosterMenuItem(roster)
+
+        XCTAssertNil(roster.focusedIndex)
+        XCTAssertTrue(roster.validateMenuItem(item))
+        roster.selectFromMenu(item)
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [true, false])
+
+        roster.keyDown(with: try keyEvent(code: 125))
+        roster.keyDown(with: try keyEvent(code: 125))
+        XCTAssertEqual(roster.focusedIndex, 1)
+        XCTAssertTrue(roster.validateMenuItem(item))
+        roster.selectFromMenu(item)
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [true, true])
+        XCTAssertEqual(collapseCalls, [
+            CollapseCall(alias: "alpha", collapsed: true),
+            CollapseCall(alias: "beta", collapsed: true),
+        ])
+
+        let disabled = makeCrossRowClickRoster(
+            isEnabled: false,
+            onDoubleClick: { _ in XCTFail("Disabled menu activation pinned a row") },
+            onToggleCollapse: { _, _ in XCTFail("Disabled menu activation toggled collapse") }
+        )
+        let disabledItem = makeRosterMenuItem(disabled)
+        XCTAssertFalse(disabled.validateMenuItem(disabledItem))
+        disabled.selectFromMenu(disabledItem)
+        XCTAssertEqual(disabled.items.map(\.row.isCollapsed), [false, false])
     }
 
     func testEscapeCancelsActiveDragWithoutEmittingReorder() throws {
@@ -612,7 +1386,7 @@ final class MenuAccountRosterDragTests: XCTestCase {
         XCTAssertEqual(roster.rowContainers.map(\.currentRow.rank), [1, 2, 3])
     }
 
-    func testDisabledRosterBlocksDragClickDoubleClickAndCustomActions() throws {
+    func testDisabledRosterBlocksDragClickDoubleClickKeyboardAndCustomActions() throws {
         var reorderedCalls: [[String]] = []
         var selectCalls: [String] = []
         var doubleClickCalls: [String] = []
@@ -623,12 +1397,14 @@ final class MenuAccountRosterDragTests: XCTestCase {
             allowsReorder: true,
             onSelect: { selectCalls.append($0) },
             onDoubleClick: { doubleClickCalls.append($0) },
+            onToggleCollapse: { _, _ in XCTFail("A disabled roster toggled collapse") },
             onReorder: { reorderedCalls.append($0) }
         )
 
         XCTAssertFalse(roster.acceptsFirstResponder)
         for container in roster.rowContainers {
             XCTAssertTrue(container.accessibilityCustomActions()?.isEmpty ?? true)
+            XCTAssertFalse(container.accessibilityPerformPress())
         }
 
         let row0MidY = roster.rowContainers[0].frame.midY
@@ -638,8 +1414,16 @@ final class MenuAccountRosterDragTests: XCTestCase {
         roster.mouseDragged(with: try mouseEvent(type: .leftMouseDragged, in: roster, localPoint: NSPoint(x: 30, y: row1MidY), eventNumber: 41))
         roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 30, y: row1MidY), eventNumber: 42))
         roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 30, y: row0MidY), clickCount: 2, eventNumber: 43))
+        roster.mouseDown(with: try mouseEvent(type: .leftMouseDown, in: roster, localPoint: NSPoint(x: 30, y: row0MidY), eventNumber: 44))
+        roster.mouseUp(with: try mouseEvent(type: .leftMouseUp, in: roster, localPoint: NSPoint(x: 30, y: row0MidY), eventNumber: 45))
+        roster.keyDown(with: try keyEvent(code: 125))
+        roster.keyDown(with: try keyEvent(code: 36))
+        roster.keyDown(with: try keyEvent(code: 49))
 
-        XCTAssertFalse(roster.isDragging)
+        XCTAssertFalse(roster.isTrackingPointer)
+        XCTAssertNil(roster.focusedIndex)
+        XCTAssertNil(roster.lastAccessibilityAnnouncement)
+        XCTAssertEqual(roster.items.map(\.row.isCollapsed), [false, false])
         XCTAssertTrue(reorderedCalls.isEmpty)
         XCTAssertTrue(selectCalls.isEmpty)
         XCTAssertTrue(doubleClickCalls.isEmpty)
@@ -762,7 +1546,7 @@ final class MenuAccountRosterDragTests: XCTestCase {
         // GatewayMenuPresentation mirrors priority-descending Codex sorting and updated caption.
         XCTAssertEqual(
             GatewayMenuPresentation.embeddedRosterCaption,
-            "Embedded engine — drag to rank · double-click to pin."
+            "Click to collapse · drag to rank · double-click to pin."
         )
         let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: all)
         let menuPresentation = GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway)

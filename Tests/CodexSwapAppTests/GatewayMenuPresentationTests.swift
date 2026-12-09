@@ -107,9 +107,9 @@ final class GatewayMenuPresentationTests: XCTestCase {
             (.managementAccessDenied, .running, .openGatewaySettings),
             (.invalidConfiguration, .running, .openGatewaySettings),
             (.notConfigured, nil, .openGatewaySettings),
-            (.unsupported, .running, .diagnostics),
-            (.invalidResponse, .running, .diagnostics),
-            (.keychainUnavailable, .running, .diagnostics),
+            (.unsupported, .running, .openGatewaySettings),
+            (.invalidResponse, .running, .openGatewaySettings),
+            (.keychainUnavailable, .running, .openGatewaySettings),
             (.unreachable, .starting, nil),
         ]
         for (status, phase, expected) in cases {
@@ -121,7 +121,22 @@ final class GatewayMenuPresentationTests: XCTestCase {
                                                               settingsLocked: true), .openGatewaySettings)
         XCTAssertEqual(ProvidersRecoveryAction.restartGateway.title, "Restart Gateway")
         XCTAssertEqual(ProvidersRecoveryAction.openGatewaySettings.title, "Open Gateway Settings…")
-        XCTAssertEqual(ProvidersRecoveryAction.diagnostics.title, "Diagnostics…")
+    }
+
+    func testGatewayFailuresOfferSettingsWithoutADiagnosticsMenuItem() throws {
+        let statuses: [GatewayStatus] = [.unsupported, .invalidResponse, .keychainUnavailable]
+        for status in statuses {
+            let presentation = GatewayMenuPresentation(GatewaySnapshot(status: status), phase: .running, engine: .gateway)
+            var received: [ProvidersRecoveryAction] = []
+            let menu = NSMenu()
+            presentation.append(to: menu) { received.append($0) }
+
+            XCTAssertNil(menu.item(withTitle: "Diagnostics…"), "\(status)")
+            let settings = try XCTUnwrap(menu.item(withTitle: "Open Gateway Settings…"), "\(status)")
+            let target = try XCTUnwrap(settings.target as? ClosureMenuTarget, "\(status)")
+            target.invoke(settings)
+            XCTAssertEqual(received, [.openGatewaySettings], "\(status)")
+        }
     }
 
     func testRecoveryItemIsAppendedOnlyWithAHandlerAndInvokesTheMatchedAction() throws {
@@ -256,7 +271,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
     func testEmbeddedModeRosterCaptionAndCutoverLockedDisabledRow() {
         XCTAssertEqual(
             GatewayMenuPresentation.embeddedRosterCaption,
-            "Embedded engine — drag to rank · double-click to pin."
+            "Click to collapse · drag to rank · double-click to pin."
         )
         let lockedRow = MenuAccountRow(
             rank: 1,

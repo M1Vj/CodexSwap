@@ -15,6 +15,532 @@ final class MenuAccountRowTests: XCTestCase {
         )
     }
 
+    private func withCollapseFile(_ body: (URL) throws -> Void) rethrows {
+        let fileManager = FileManager.default
+        let supportDir = fileManager.temporaryDirectory.appendingPathComponent(
+            "codexswap-menu-collapse-\(UUID().uuidString)", isDirectory: true
+        )
+        defer { try? fileManager.removeItem(at: supportDir) }
+        try body(AppPaths.menuCollapseFile(supportDir: supportDir))
+    }
+
+    private func weeklyWindow(_ usedPercent: Int) -> UsageWindow {
+        UsageWindow(label: "Weekly", usedPercent: usedPercent, windowSeconds: 604_800, resetAt: nil)
+    }
+
+    private func fiveHourWindow(_ usedPercent: Int) -> UsageWindow {
+        UsageWindow(label: "5h", usedPercent: usedPercent, windowSeconds: 18_000, resetAt: nil)
+    }
+
+    func testCollapseStoreAutoCollapsesForExhaustedWeeklyQuotaOrSignIn() {
+        withCollapseFile { fileURL in
+            let store = MenuAccountCollapseStore(url: fileURL)
+
+            XCTAssertTrue(store.isCollapsed(alias: "weekly-full", needsLogin: false, windows: [weeklyWindow(100)]))
+            XCTAssertTrue(store.isCollapsed(alias: "weekly-over", needsLogin: false, windows: [weeklyWindow(105)]))
+            XCTAssertTrue(store.isCollapsed(alias: "sign-in", needsLogin: true, windows: []))
+            XCTAssertFalse(store.isCollapsed(alias: "healthy", needsLogin: false, windows: [fiveHourWindow(25), weeklyWindow(35)]))
+            XCTAssertFalse(store.isCollapsed(alias: "five-hour-full", needsLogin: false, windows: [fiveHourWindow(100), weeklyWindow(99)]))
+            XCTAssertFalse(store.isCollapsed(alias: "no-quota", needsLogin: false, windows: []))
+        }
+    }
+
+    func testCollapseStorePersistsManualExpansionAndCollapse() {
+        withCollapseFile { fileURL in
+            let exhausted = [weeklyWindow(100)]
+            let healthy = [weeklyWindow(42)]
+            var store = MenuAccountCollapseStore(url: fileURL)
+
+            XCTAssertFalse(store.toggle(alias: "exhausted", needsLogin: false, windows: exhausted))
+            XCTAssertTrue(store.toggle(alias: "healthy", needsLogin: false, windows: healthy))
+
+            store = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertEqual(store.explicitlyExpanded, ["exhausted"])
+            XCTAssertEqual(store.explicitlyCollapsed, ["healthy"])
+            XCTAssertFalse(store.isCollapsed(alias: "exhausted", needsLogin: false, windows: exhausted))
+            XCTAssertTrue(store.isCollapsed(alias: "healthy", needsLogin: false, windows: healthy))
+
+            XCTAssertTrue(store.toggle(alias: "exhausted", needsLogin: false, windows: exhausted))
+            XCTAssertFalse(store.toggle(alias: "healthy", needsLogin: false, windows: healthy))
+            let reloaded = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertTrue(reloaded.explicitlyExpanded.isEmpty)
+            XCTAssertTrue(reloaded.explicitlyCollapsed.isEmpty)
+        }
+    }
+
+    func testCollapseStoreWritesPrivateFileAndReloadsAfterSupportDirectoryDeletion() throws {
+        try withCollapseFile { fileURL in
+            var store = MenuAccountCollapseStore(url: fileURL)
+            store.setCollapsed(true, for: "healthy", needsLogin: false, windows: [])
+            store.setCollapsed(false, for: "needs-login", needsLogin: true, windows: [])
+
+            let fileManager = FileManager.default
+            XCTAssertEqual(fileURL.lastPathComponent, "menu-collapse-v1.json")
+            let attributes = try fileManager.attributesOfItem(atPath: fileURL.path)
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+            let saved = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertEqual(saved.explicitlyCollapsed, ["healthy"])
+            XCTAssertEqual(saved.explicitlyExpanded, ["needs-login"])
+
+            try fileManager.removeItem(at: fileURL.deletingLastPathComponent())
+            store.reload()
+
+            XCTAssertTrue(store.explicitlyCollapsed.isEmpty)
+            XCTAssertTrue(store.explicitlyExpanded.isEmpty)
+            XCTAssertFalse(fileManager.fileExists(atPath: fileURL.path))
+            XCTAssertFalse(fileManager.fileExists(atPath: fileURL.deletingLastPathComponent().path))
+        }
+    }
+
+    func testCollapseStoreReloadsPreferencesRemovedByAnotherStore() {
+        withCollapseFile { fileURL in
+            var menuStore = MenuAccountCollapseStore(url: fileURL)
+            menuStore.setCollapsed(true, for: "removed-collapsed", needsLogin: false, windows: [])
+            menuStore.setCollapsed(false, for: "removed-expanded", needsLogin: true, windows: [])
+            menuStore.setCollapsed(true, for: "retained", needsLogin: false, windows: [])
+
+            var removalStore = MenuAccountCollapseStore(url: fileURL)
+            removalStore.removePreference(for: "removed-collapsed")
+            removalStore.removePreference(for: "removed-expanded")
+
+            XCTAssertEqual(menuStore.explicitlyCollapsed, ["removed-collapsed", "retained"])
+            XCTAssertEqual(menuStore.explicitlyExpanded, ["removed-expanded"])
+            menuStore.reload()
+            XCTAssertEqual(menuStore.explicitlyCollapsed, ["retained"])
+            XCTAssertTrue(menuStore.explicitlyExpanded.isEmpty)
+        }
+    }
+
+    func testCollapseStoreKeepsExplicitCollapseIntentWhenWeeklyQuotaReaches100Percent() {
+        withCollapseFile { fileURL in
+            let alias = "account"
+            let exhausted = [weeklyWindow(100)]
+            var store = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertFalse(store.isCollapsed(alias: alias, needsLogin: false, windows: [weeklyWindow(99)]))
+
+            store.setCollapsed(true, for: alias, needsLogin: false, windows: exhausted)
+
+            XCTAssertTrue(store.isCollapsed(alias: alias, needsLogin: false, windows: exhausted))
+            XCTAssertTrue(store.explicitlyExpanded.isEmpty)
+            XCTAssertTrue(store.explicitlyCollapsed.isEmpty)
+            let reloaded = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertTrue(reloaded.isCollapsed(alias: alias, needsLogin: false, windows: exhausted))
+            XCTAssertTrue(reloaded.explicitlyExpanded.isEmpty)
+            XCTAssertTrue(reloaded.explicitlyCollapsed.isEmpty)
+        }
+    }
+
+    func testCollapseStoreKeepsExplicitExpandIntentWhenWeeklyQuotaResetsToZero() {
+        withCollapseFile { fileURL in
+            let alias = "account"
+            let reset = [weeklyWindow(0)]
+            var store = MenuAccountCollapseStore(url: fileURL)
+            store.setCollapsed(true, for: alias, needsLogin: false, windows: [weeklyWindow(99)])
+            XCTAssertTrue(store.isCollapsed(alias: alias, needsLogin: false, windows: [weeklyWindow(100)]))
+            XCTAssertEqual(MenuAccountCollapseStore(url: fileURL).explicitlyCollapsed, [alias])
+
+            store.setCollapsed(false, for: alias, needsLogin: false, windows: reset)
+
+            XCTAssertFalse(store.isCollapsed(alias: alias, needsLogin: false, windows: reset))
+            let reloaded = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertFalse(reloaded.isCollapsed(alias: alias, needsLogin: false, windows: reset))
+            XCTAssertTrue(reloaded.explicitlyCollapsed.isEmpty)
+            XCTAssertTrue(reloaded.explicitlyExpanded.isEmpty)
+        }
+    }
+
+    func testCollapseStoreReconcilePreservesManualExpansionUntilWeeklyRecoveryAfterRestart() {
+        withCollapseFile { fileURL in
+            let alias = "account"
+            let exhausted = [weeklyWindow(100)]
+            var store = MenuAccountCollapseStore(url: fileURL)
+            store.setCollapsed(false, for: alias, needsLogin: false, windows: exhausted)
+            store = MenuAccountCollapseStore(url: fileURL)
+
+            store.reconcile(accounts: [Account(alias: alias, needsLogin: false, usage: [])])
+
+            XCTAssertEqual(store.explicitlyExpanded, [alias])
+            XCTAssertEqual(MenuAccountCollapseStore(url: fileURL).explicitlyExpanded, [alias])
+
+            store.reconcile(accounts: [Account(alias: alias, needsLogin: false, usage: exhausted)])
+
+            XCTAssertEqual(store.explicitlyExpanded, [alias])
+            XCTAssertFalse(store.isCollapsed(alias: alias, needsLogin: false, windows: exhausted))
+
+            let recovered = [weeklyWindow(99)]
+            store.reconcile(accounts: [Account(alias: alias, needsLogin: false, usage: recovered)])
+
+            XCTAssertTrue(store.explicitlyExpanded.isEmpty)
+            let reloaded = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertTrue(reloaded.explicitlyExpanded.isEmpty)
+            XCTAssertTrue(reloaded.isCollapsed(alias: alias, needsLogin: false, windows: exhausted))
+        }
+    }
+
+    func testCollapseStoreReconcilePrunesOverridesAndRestoresAutoCollapseAfterRecovery() {
+        withCollapseFile { fileURL in
+            let exhausted = [weeklyWindow(100)]
+            let healthy = [weeklyWindow(99)]
+            let archiveDate = Date(timeIntervalSince1970: 1)
+            var store = MenuAccountCollapseStore(url: fileURL)
+            for alias in ["active-collapsed", "partial-absent-collapsed", "archived-collapsed"] {
+                store.toggle(alias: alias, needsLogin: false, windows: healthy)
+            }
+            for alias in ["still-exhausted", "recovered-weekly", "partial-absent-expanded", "archived-expanded"] {
+                store.toggle(alias: alias, needsLogin: false, windows: exhausted)
+            }
+            for alias in ["still-needs-login", "recovered-login"] {
+                store.toggle(alias: alias, needsLogin: true, windows: healthy)
+            }
+
+            // Passive snapshot reconciliation prunes explicitly archived accounts and clears
+            // confirmed recoveries, while preserving aliases absent from a partial roster.
+            store.reconcile(accounts: [
+                Account(alias: "active-collapsed", usage: healthy),
+                Account(alias: "archived-collapsed", usage: healthy, archivedAt: archiveDate),
+                Account(alias: "archived-expanded", usage: [], archivedAt: archiveDate),
+                Account(alias: "still-exhausted", usage: exhausted),
+                Account(alias: "still-needs-login", needsLogin: true, usage: healthy),
+                Account(alias: "recovered-weekly", usage: healthy),
+                Account(alias: "recovered-login", usage: healthy),
+            ])
+
+            let reloaded = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertEqual(store.explicitlyCollapsed, ["active-collapsed", "partial-absent-collapsed"])
+            XCTAssertEqual(store.explicitlyExpanded, ["partial-absent-expanded", "still-exhausted", "still-needs-login"])
+            XCTAssertEqual(reloaded.explicitlyCollapsed, store.explicitlyCollapsed)
+            XCTAssertEqual(reloaded.explicitlyExpanded, store.explicitlyExpanded)
+            XCTAssertFalse(reloaded.isCollapsed(alias: "recovered-weekly", needsLogin: false, windows: healthy))
+            XCTAssertTrue(reloaded.isCollapsed(alias: "recovered-weekly", needsLogin: false, windows: exhausted))
+            XCTAssertTrue(reloaded.isCollapsed(alias: "recovered-login", needsLogin: true, windows: healthy))
+        }
+    }
+
+    func testCollapseStoreSerializedReadModifyWriteNeverResurrectsExternallyRemovedAlias() {
+        withCollapseFile { fileURL in
+            let healthy = [weeklyWindow(40)]
+            var appStore = MenuAccountCollapseStore(url: fileURL)
+            appStore.setCollapsed(true, for: "alpha", needsLogin: false, windows: healthy)
+
+            // Another process (e.g. swapd CLI removal) removes alpha while appStore still has it cached.
+            var cliStore = MenuAccountCollapseStore(url: fileURL)
+            cliStore.removePreference(for: "alpha")
+
+            // App toggles beta without a prior reload; serialized RMW must not resurrect alpha.
+            appStore.setCollapsed(true, for: "beta", needsLogin: false, windows: healthy)
+
+            let persisted = MenuAccountCollapseStore(url: fileURL)
+            XCTAssertEqual(appStore.explicitlyCollapsed, ["beta"])
+            XCTAssertEqual(persisted.explicitlyCollapsed, ["beta"])
+            XCTAssertFalse(persisted.isCollapsed(alias: "alpha", needsLogin: false, windows: healthy))
+            XCTAssertTrue(persisted.isCollapsed(alias: "beta", needsLogin: false, windows: healthy))
+        }
+    }
+
+    func testCollapseStoreRefusesUnlockedWriteWhenLockPathCannotBeOpened() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("codexswap-collapse-lockfail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("menu-collapse-v1.json")
+        let healthy = [weeklyWindow(40)]
+        var store = MenuAccountCollapseStore(url: fileURL)
+        store.setCollapsed(true, for: "alpha", needsLogin: false, windows: healthy)
+        XCTAssertTrue(MenuAccountCollapseStore(url: fileURL).isCollapsed(alias: "alpha", needsLogin: false, windows: healthy))
+
+        // Replace the lockfile with a directory so open(..., O_RDWR) fails with EISDIR.
+        let lockURL = dir.appendingPathComponent(".\(fileURL.lastPathComponent).lock")
+        try? FileManager.default.removeItem(at: lockURL)
+        try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: true)
+
+        var blockedStore = MenuAccountCollapseStore(url: fileURL)
+        blockedStore.setCollapsed(true, for: "beta", needsLogin: false, windows: healthy)
+
+        let persisted = MenuAccountCollapseStore(url: fileURL)
+        XCTAssertEqual(persisted.explicitlyCollapsed, ["alpha"])
+        XCTAssertFalse(persisted.isCollapsed(alias: "beta", needsLogin: false, windows: healthy))
+    }
+
+    func testCompactWindowPairOrdersFiveHourBeforeWeeklyRegardlessOfInputOrder() {
+        let fiveHour = fiveHourWindow(23)
+        let weekly = weeklyWindow(71)
+        let daily = UsageWindow(label: "Daily", usedPercent: 50, windowSeconds: 86_400, resetAt: nil)
+
+        for windows in [[daily, fiveHour, weekly], [weekly, daily, fiveHour]] {
+            let pair = MenuAccountPresentation.compactWindowPair(from: windows)
+            XCTAssertEqual(pair.fiveHour, fiveHour)
+            XCTAssertEqual(pair.weekly, weekly)
+        }
+    }
+
+    func testCompactWindowPairLeavesMissingSlotsEmptyWithoutSubstitutingDailyQuota() {
+        let daily = UsageWindow(label: "Daily", usedPercent: 50, windowSeconds: 86_400, resetAt: nil)
+        let weekly = UsageWindow(label: "7d", usedPercent: 70, windowSeconds: 0, resetAt: nil)
+        let monthly = UsageWindow(label: "Monthly", usedPercent: 41, windowSeconds: 2_592_000, resetAt: nil)
+
+        let dailyAndWeekly = MenuAccountPresentation.compactWindowPair(from: [daily, weekly])
+        XCTAssertNil(dailyAndWeekly.fiveHour)
+        XCTAssertEqual(dailyAndWeekly.weekly, weekly)
+
+        let weeklyOnly = MenuAccountPresentation.compactWindowPair(from: [weekly, monthly])
+        XCTAssertNil(weeklyOnly.fiveHour)
+        XCTAssertEqual(weeklyOnly.weekly, weekly)
+
+        let dailyOnly = MenuAccountPresentation.compactWindowPair(from: [daily])
+        XCTAssertNil(dailyOnly.fiveHour)
+        XCTAssertNil(dailyOnly.weekly)
+
+        let empty = MenuAccountPresentation.compactWindowPair(from: [])
+        XCTAssertNil(empty.fiveHour)
+        XCTAssertNil(empty.weekly)
+    }
+
+    func testCollapsedAccountRowFitsWithin32PointsAndKeepsFullUsageSummaries() {
+        let expanded = MenuAccountRow(
+            rank: 1, alias: "account", isActive: true, isSticky: false, isEnabled: true,
+            needsLogin: false, isDraining: false, cooldownUntil: nil,
+            windows: [fiveHourWindow(23), weeklyWindow(104)], costEstimate: nil,
+            allowsClickToCollapse: true
+        )
+        let collapsed = expanded.updating(isCollapsed: true)
+        let expandedView = MenuRowContainer(row: expanded, width: 360, isEnabled: true, onSelect: {})
+        let collapsedView = MenuRowContainer(row: collapsed, width: 360, isEnabled: true, onSelect: {})
+
+        XCTAssertLessThan(collapsedView.frame.height, expandedView.frame.height)
+        XCTAssertLessThanOrEqual(collapsedView.frame.height, 32)
+        XCTAssertTrue(expanded.tooltipSummary.contains("Click to collapse"))
+        XCTAssertTrue(collapsed.tooltipSummary.contains("Click to expand"))
+        XCTAssertTrue(collapsed.tooltipSummary.contains("5h 23% · Weekly 104%"))
+        XCTAssertTrue(collapsed.accessibilitySummary.contains("Collapsed"))
+        XCTAssertTrue(collapsed.accessibilitySummary.contains("5h 23% used"))
+        XCTAssertTrue(collapsed.accessibilitySummary.contains("Weekly 104% used"))
+        XCTAssertFalse(expanded.accessibilitySummary.contains("Collapsed"))
+    }
+
+    func testCollapsedAccountRowWithFullIdentityFitsWithin32PointsAt280PointsWide() {
+        let row = MenuAccountRow(
+            rank: 12, alias: "A deliberately long account alias that must truncate in the narrow menu",
+            isActive: true, isSticky: false, isEnabled: true, needsLogin: false, isDraining: true,
+            cooldownUntil: nil, windows: [fiveHourWindow(23), weeklyWindow(71)], costEstimate: nil,
+            showDragHandle: true, planLabel: "Team", isCollapsed: true, allowsClickToCollapse: true
+        )
+        let container = MenuRowContainer(row: row, width: 280, isEnabled: true, onSelect: {})
+
+        XCTAssertEqual(row.statusLabel, "Usage from others")
+        XCTAssertEqual(container.frame.width, 280)
+        XCTAssertLessThanOrEqual(container.frame.height, 32)
+    }
+
+    func testCappedLegacyRowReportsSingleClickDisabledOnlyWhenClickCannotCollapse() {
+        var row = MenuAccountRow(
+            rank: 1, alias: "capped-account", isActive: false, isSticky: false, isEnabled: true,
+            needsLogin: false, isDraining: false, cooldownUntil: nil,
+            windows: [fiveHourWindow(80), weeklyWindow(50)], costEstimate: nil,
+            usageLimitSettings: .init(enabled: true, fiveHourPercent: 75, weeklyPercent: 90),
+            allowsSingleClick: true, allowsClickToCollapse: true
+        )
+
+        XCTAssertFalse(row.allowsSingleClickSelection)
+        XCTAssertFalse(row.accessibilitySummary.contains("single-click disabled"))
+        XCTAssertFalse(row.statusHelp.contains("single-click disabled"))
+        XCTAssertTrue(row.accessibilitySummary.contains("paused by usage cap"))
+        XCTAssertTrue(row.statusHelp.contains("Paused by usage cap"))
+
+        row.allowsClickToCollapse = false
+
+        XCTAssertTrue(row.accessibilitySummary.contains("single-click disabled"))
+        XCTAssertTrue(row.statusHelp.contains("single-click disabled"))
+    }
+
+    func testPausedRowRendersQuotaAndCapsAndExposesSummaries() {
+        var row = MenuPausedAccountRow(
+            alias: "paused-account", planLabel: "Team", isEnabled: true, needsLogin: false,
+            cooldownUntil: Date(timeIntervalSince1970: 1), windows: [fiveHourWindow(78), weeklyWindow(65)],
+            usageLimitSettings: .init(enabled: true, fiveHourPercent: 75, weeklyPercent: 90)
+        )
+        let capped = MenuPausedAccountRowContainer(row: row, width: 360) {}
+        row.usageLimitSettings = .disabled
+        let uncapped = MenuPausedAccountRowContainer(row: row, width: 360) {}
+        let noQuota = MenuPausedAccountRowContainer(row: MenuPausedAccountRow(
+            alias: "paused-account", planLabel: "Team", isEnabled: true, needsLogin: false,
+            cooldownUntil: nil, windows: []
+        ), width: 360) {}
+
+        XCTAssertGreaterThan(capped.frame.height, uncapped.frame.height)
+        XCTAssertGreaterThan(uncapped.frame.height, noQuota.frame.height)
+        XCTAssertEqual(capped.toolTip, "paused-account — Team — Paused — 5h 78% · Weekly 65% — Caps 75% / 90% — Click to enable routing")
+        let summary = capped.row.accessibilitySummary
+        XCTAssertTrue(summary.contains("paused-account, Team, Paused"))
+        XCTAssertTrue(summary.contains("5h 78% used, Reset time unavailable"))
+        XCTAssertTrue(summary.contains("Weekly 65% used, Reset time unavailable"))
+        XCTAssertTrue(summary.contains("usage caps 75% 5-hour and 90% weekly"))
+        XCTAssertTrue(summary.contains("Cooling down until limit reset"))
+        XCTAssertTrue(summary.contains("Click to enable routing"))
+        XCTAssertEqual(capped.accessibilityLabel(), summary)
+        XCTAssertEqual(capped.accessibilityRole(), .button)
+    }
+
+    func testPausedRowExplainsSignInAndUnavailableQuotaInEachRoutingMode() {
+        var needsLogin = MenuPausedAccountRow(
+            alias: "sign-in", planLabel: nil, isEnabled: true, needsLogin: true,
+            cooldownUntil: nil, windows: []
+        )
+        for (embedded, expected) in [
+            (true, "Sign-in required · re-authenticate in Providers"),
+            (false, "Sign-in required · re-authenticate account"),
+        ] {
+            needsLogin.embeddedRouting = embedded
+            XCTAssertEqual(needsLogin.emptyUsageCaption, expected)
+            XCTAssertTrue(needsLogin.tooltipSummary.contains(expected))
+            XCTAssertTrue(needsLogin.accessibilitySummary.contains(expected))
+        }
+
+        var unavailable = MenuPausedAccountRow(
+            alias: "missing-quota", planLabel: nil, isEnabled: false, needsLogin: false,
+            cooldownUntil: nil, windows: []
+        )
+        XCTAssertEqual(unavailable.emptyUsageCaption, "Quota unavailable · refresh usage")
+        XCTAssertTrue(unavailable.tooltipSummary.contains(unavailable.emptyUsageCaption))
+        XCTAssertTrue(unavailable.accessibilitySummary.contains(unavailable.emptyUsageCaption))
+        XCTAssertTrue(unavailable.tooltipSummary.hasSuffix("Unavailable"))
+        XCTAssertTrue(unavailable.accessibilitySummary.hasSuffix("Unavailable"))
+        unavailable.disabledReason = CutoverPresentation.switchingLockReason
+        XCTAssertTrue(unavailable.tooltipSummary.hasSuffix(CutoverPresentation.switchingLockReason))
+        XCTAssertTrue(unavailable.accessibilitySummary.hasSuffix(CutoverPresentation.switchingLockReason))
+        XCTAssertFalse(unavailable.tooltipSummary.contains("Click to enable routing"))
+        XCTAssertFalse(unavailable.accessibilitySummary.contains("Click to enable routing"))
+    }
+
+    func testPausedRowReportsMissingQuotaWindowInCaptionAndSummaries() {
+        let fiveHour = fiveHourWindow(78)
+        let weekly = weeklyWindow(65)
+        let daily = UsageWindow(label: "Daily", usedPercent: 40, windowSeconds: 86_400, resetAt: nil)
+        let missingFiveHour = "5-hour quota unavailable"
+        let missingWeekly = "Weekly quota unavailable"
+        let missingBoth = "5-hour & weekly quota unavailable"
+        let cases: [(windows: [UsageWindow], expectedCaption: String?)] = [
+            ([weekly], missingFiveHour),
+            ([fiveHour], missingWeekly),
+            ([daily], missingBoth),
+            ([fiveHour, weekly], nil),
+            ([], nil),
+        ]
+
+        for (windows, expectedCaption) in cases {
+            let row = MenuPausedAccountRow(
+                alias: "paused-account", planLabel: nil, isEnabled: true, needsLogin: false,
+                cooldownUntil: nil, windows: windows
+            )
+            let windowLabels = windows.map(\.label).joined(separator: ", ")
+            XCTAssertEqual(row.missingWindowCaption, expectedCaption, "Windows: \(windowLabels)")
+            for caption in [missingFiveHour, missingWeekly, missingBoth] {
+                XCTAssertEqual(row.tooltipSummary.contains(caption), expectedCaption == caption, "Windows: \(windowLabels)")
+                XCTAssertEqual(row.accessibilitySummary.contains(caption), expectedCaption == caption, "Windows: \(windowLabels)")
+            }
+        }
+    }
+
+    func testPausedRowContainerSynchronizesWithWiderSubmenu() {
+        let row = MenuPausedAccountRow(
+            alias: "paused-account", planLabel: nil, isEnabled: true, needsLogin: false,
+            cooldownUntil: nil, windows: [fiveHourWindow(78), weeklyWindow(65)]
+        )
+        let container = MenuPausedAccountRowContainer(row: row, width: 280) {}
+        let item = NSMenuItem(title: "Enable Routing", action: nil, keyEquivalent: "")
+        item.view = container
+        let submenu = NSMenu()
+        submenu.minimumWidth = 400
+        submenu.addItem(item)
+        let paused = NSMenuItem(title: "Paused Accounts", action: nil, keyEquivalent: "")
+        paused.submenu = submenu
+        let menu = NSMenu()
+        menu.addItem(paused)
+        submenu.update()
+        let width = ceil(submenu.size.width)
+        XCTAssertGreaterThan(width, container.frame.width)
+
+        MenuAccountPresentation.synchronizeCustomViewWidths(in: menu)
+
+        XCTAssertEqual(container.frame.width, width)
+        XCTAssertEqual(container.subviews.first?.frame, container.bounds)
+        XCTAssertGreaterThanOrEqual(container.frame.height, 36)
+    }
+
+    func testPausedRowContainerEnablesOnlyOnMouseUpInsideAfterPress() throws {
+        for enabled in [true, false] {
+            var enableCalls = 0
+            var trackingEndedCalls = 0
+            let row = MenuPausedAccountRow(
+                alias: "paused-account", planLabel: nil, isEnabled: enabled, needsLogin: false,
+                cooldownUntil: nil, windows: [weeklyWindow(65)]
+            )
+            let container = MenuPausedAccountRowContainer(row: row) { enableCalls += 1 }
+            container.onPointerTrackingEnded = { trackingEndedCalls += 1 }
+            let inside = NSPoint(x: container.bounds.midX, y: container.bounds.midY)
+            let outside = NSPoint(x: container.bounds.maxX + 10, y: container.bounds.midY)
+            func mouseEvent(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: container.convert(point, to: nil), modifierFlags: [], timestamp: 0,
+                    windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 0
+                ))
+            }
+
+            XCTAssertFalse(container.isTrackingPointer)
+            container.mouseDown(with: try mouseEvent(.leftMouseDown, at: inside))
+            XCTAssertEqual(container.isTrackingPointer, enabled)
+            XCTAssertEqual(trackingEndedCalls, 0)
+            XCTAssertEqual(enableCalls, 0)
+            container.mouseDragged(with: try mouseEvent(.leftMouseDragged, at: outside))
+            container.mouseUp(with: try mouseEvent(.leftMouseUp, at: outside))
+            XCTAssertFalse(container.isTrackingPointer)
+            XCTAssertEqual(trackingEndedCalls, enabled ? 1 : 0)
+            XCTAssertEqual(enableCalls, 0)
+
+            container.mouseUp(with: try mouseEvent(.leftMouseUp, at: inside))
+            XCTAssertEqual(enableCalls, 0)
+            XCTAssertEqual(trackingEndedCalls, enabled ? 1 : 0)
+            container.mouseDown(with: try mouseEvent(.leftMouseDown, at: inside))
+            XCTAssertEqual(container.isTrackingPointer, enabled)
+            container.mouseUp(with: try mouseEvent(.leftMouseUp, at: inside))
+            XCTAssertFalse(container.isTrackingPointer)
+            XCTAssertEqual(trackingEndedCalls, enabled ? 2 : 0)
+            XCTAssertEqual(enableCalls, enabled ? 1 : 0)
+
+            container.mouseDown(with: try mouseEvent(.leftMouseDown, at: inside))
+            XCTAssertEqual(container.isTrackingPointer, enabled)
+            container.viewDidMoveToWindow()
+            XCTAssertFalse(container.isTrackingPointer)
+            XCTAssertEqual(trackingEndedCalls, enabled ? 3 : 0)
+            container.mouseUp(with: try mouseEvent(.leftMouseUp, at: inside))
+            XCTAssertEqual(trackingEndedCalls, enabled ? 3 : 0)
+            XCTAssertEqual(enableCalls, enabled ? 1 : 0)
+        }
+    }
+
+    func testPausedRowContainerMenuActivationAndAccessibilityPressRespectEnabledState() {
+        for enabled in [true, false] {
+            var enableCalls = 0
+            let row = MenuPausedAccountRow(
+                alias: "paused-account", planLabel: nil, isEnabled: enabled, needsLogin: false,
+                cooldownUntil: nil, windows: [weeklyWindow(65)]
+            )
+            let container = MenuPausedAccountRowContainer(row: row) { enableCalls += 1 }
+            let item = NSMenuItem(
+                title: "Enable Routing",
+                action: #selector(MenuPausedAccountRowContainer.selectFromMenu(_:)),
+                keyEquivalent: ""
+            )
+
+            XCTAssertEqual(container.acceptsFirstResponder, enabled)
+            XCTAssertEqual(container.validateMenuItem(item), row.isEnabled)
+            container.selectFromMenu(item)
+            XCTAssertEqual(enableCalls, enabled ? 1 : 0)
+            XCTAssertEqual(container.accessibilityPerformPress(), enabled)
+            XCTAssertEqual(enableCalls, enabled ? 2 : 0)
+        }
+    }
+
     func testMenuDistinguishesLastRoutedAccountFromDefaultForNewTasks() {
         let presentation = AccountMenuSelectionPresentation.resolve(
             defaultAlias: "default",
@@ -492,7 +1018,8 @@ final class MenuAccountRowTests: XCTestCase {
         summaryItem.view = summaryView
         menu.addItem(summaryItem)
 
-        let caption = NSMenuItem(title: GatewayMenuPresentation.embeddedRosterCaption, action: nil, keyEquivalent: "")
+        let wideTitle = "A deliberately wide native menu item that exceeds the initial custom row width"
+        let caption = NSMenuItem(title: wideTitle, action: nil, keyEquivalent: "")
         caption.isEnabled = false
         menu.addItem(caption)
 
@@ -559,9 +1086,9 @@ final class MenuAccountRowTests: XCTestCase {
         let compactItem = NSMenuItem(title: "gateway-alpha", action: nil, keyEquivalent: "")
         compactItem.view = compactContainer
         compactMenu.addItem(compactItem)
-        let details = NSMenuItem(title: "Routing & Task Details", action: nil, keyEquivalent: "")
-        details.submenu = NSMenu()
-        compactMenu.addItem(details)
+        let compactProviders = NSMenuItem(title: "Providers", action: nil, keyEquivalent: "")
+        compactProviders.submenu = NSMenu()
+        compactMenu.addItem(compactProviders)
         compactMenu.addItem(NSMenuItem(title: "Refresh Usage", action: nil, keyEquivalent: ""))
         let quit = NSMenuItem(title: "Quit CodexSwap", action: nil, keyEquivalent: "q")
         quit.keyEquivalentModifierMask = [.command]
@@ -594,7 +1121,7 @@ final class MenuAccountRowTests: XCTestCase {
             authIndex: "idx-long"
         )
         let inlineMenu = NSMenu()
-        let wideCaption = NSMenuItem(title: GatewayMenuPresentation.embeddedRosterCaption, action: nil, keyEquivalent: "")
+        let wideCaption = NSMenuItem(title: wideTitle, action: nil, keyEquivalent: "")
         wideCaption.isEnabled = false
         inlineMenu.addItem(wideCaption)
         let inlineQuit = NSMenuItem(title: "Quit CodexSwap", action: nil, keyEquivalent: "q")

@@ -1,8 +1,99 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import CodexSwapApp
 import SwapKit
 
 final class UsageMonitorWindowTests: XCTestCase {
+    @MainActor
+    func testUsageMonitorIsRegisteredUnderSystemAndSupportsBothPresentationModes() {
+        XCTAssertEqual(SettingsSidebarPresentation.groupTitle(for: .usageMonitor), "System")
+
+        let supportDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("usage-monitor-\(UUID().uuidString)", isDirectory: true)
+        let store = AccountStore(url: supportDir.appendingPathComponent("accounts.json"))
+        let model = makeUsageMonitorModel(store: store, supportDir: supportDir)
+
+        XCTAssertFalse(UsageMonitorView(model: model).embeddedInSettings)
+        XCTAssertTrue(UsageMonitorView(model: model, embeddedInSettings: true).embeddedInSettings)
+    }
+
+    @MainActor
+    func testEmbeddedUsageMonitorFitsSettingsDetailWidthWithDailyTrends() async throws {
+        let supportDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("usage-monitor-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: supportDir) }
+
+        let store = AccountStore(url: supportDir.appendingPathComponent("accounts.json"))
+        let account = await store.upsert(Account(alias: "fixture", needsLogin: true, routingEnabled: false))
+        let telemetry = UsageTelemetryStore(
+            url: supportDir.appendingPathComponent(UsageTelemetryStore.defaultFileName),
+            enabled: true
+        )
+        let now = Date()
+        await telemetry.recordAttempt(UsageTelemetryAttemptEvent(
+            startedAt: now.addingTimeInterval(-1),
+            finishedAt: now,
+            accountTelemetryID: account.telemetryID,
+            inputTokens: 1_000,
+            outputTokens: 200
+        ))
+        await telemetry.flush()
+
+        let model = makeUsageMonitorModel(store: store, supportDir: supportDir)
+        await model.refresh()
+        XCTAssertEqual(model.overview.summary.accountCount, 1)
+        let day = try XCTUnwrap(model.analytics?.daily.first)
+        XCTAssertEqual(day.attempts, 1)
+        XCTAssertEqual(day.tokens, 1_200)
+
+        let size = NSSize(width: 580, height: 640)
+        let hostingView = NSHostingView(rootView: ProposedSizeLayout(proposal: ProposedViewSize(size)) {
+            UsageMonitorView(model: model, embeddedInSettings: true)
+        })
+        hostingView.setFrameSize(size)
+        hostingView.layoutSubtreeIfNeeded()
+
+        let measured = hostingView.fittingSize
+        XCTAssertGreaterThan(measured.width, 0)
+        XCTAssertLessThanOrEqual(measured.width, size.width)
+        XCTAssertTrue(measured.height.isFinite)
+        XCTAssertGreaterThan(measured.height, 0)
+    }
+
+    @MainActor
+    private func makeUsageMonitorModel(store: AccountStore, supportDir: URL) -> UsageMonitorViewModel {
+        let engine = AppEngine(
+            store: store,
+            settingsStore: SettingsStore(url: supportDir.appendingPathComponent("settings.json")),
+            configManager: CodexConfigManager(codexHome: supportDir, supportDir: supportDir),
+            warmupService: QuotaWarmupService(
+                runner: ProcessWarmupRunner(binary: nil),
+                ledger: WarmupLedgerStore(url: supportDir.appendingPathComponent("warmup.json")),
+                lockURL: supportDir.appendingPathComponent("warmup.lock")
+            ),
+            taskStore: TaskStore(url: supportDir.appendingPathComponent("tasks.json")),
+            autoLog: AutomationLog(url: supportDir.appendingPathComponent("automation.log")),
+            supportDir: supportDir,
+            networkCheck: { false }
+        )
+        return UsageMonitorViewModel(engine: engine)
+    }
+
+    // Forward the proposal and report the child's size so a fixed frame cannot hide overflow.
+    private struct ProposedSizeLayout: Layout {
+        let proposal: ProposedViewSize
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            subviews[0].sizeThatFits(self.proposal)
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: self.proposal)
+        }
+    }
+
     func testUsageMonitorPresentationExposesRangeSectionsAndPrivacyCopy() {
         XCTAssertEqual(
             UsageMonitorPresentation.rangeLabels,

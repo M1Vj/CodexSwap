@@ -1787,6 +1787,8 @@ public actor AppEngine {
             for telemetryID in details.removedTelemetryIDs {
                 await telemetry.purge(accountTelemetryID: telemetryID)
             }
+            var collapsePreferences = MenuAccountCollapseStore(url: AppPaths.menuCollapseFile(supportDir: supportDir))
+            collapsePreferences.removePreference(for: alias)
             needsLoginNotified.remove(alias)
             emit(.snapshotChanged)
             await scheduleResetCreditStatusRefresh()

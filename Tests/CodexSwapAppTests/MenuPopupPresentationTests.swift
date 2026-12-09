@@ -131,7 +131,7 @@ final class MenuPopupPresentationTests: XCTestCase {
         }
         _ = NSApplication.shared
         for (name, appearance, width) in [("light", NSAppearance.Name.aqua, CGFloat(360)), ("dark", .darkAqua, 360), ("narrow", .aqua, 280)] {
-            let surface = FixtureSurface(frame: .zero)
+            let surface = FixtureSurface(frame: NSRect(x: 0, y: 0, width: width, height: 1))
             surface.appearance = NSAppearance(named: appearance)
             surface.wantsLayer = true
             var y: CGFloat = 0
@@ -147,20 +147,31 @@ final class MenuPopupPresentationTests: XCTestCase {
                 needsLogin: false, isDraining: false, cooldownUntil: now.addingTimeInterval(500_000), windows: [
                     UsageWindow(label: "5h", usedPercent: 30, windowSeconds: 18_000, resetAt: now.addingTimeInterval(7_200)),
                     UsageWindow(label: "Weekly", usedPercent: 100, windowSeconds: 604_800, resetAt: now.addingTimeInterval(500_000))
-                ], costEstimate: nil, resetContext: context()
+                ], costEstimate: nil, resetContext: context(), isCollapsed: true, allowsClickToCollapse: true
             ), row(rank: 4, alias: "Account needing attention", isActive: false, needsLogin: true)
             ] {
                 let container = MenuRowContainer(row: sample, width: width, isEnabled: true, onSelect: {})
-                print("Compact fixture row \(sample.rank): \(container.frame.height) points")
                 add(container, height: container.frame.height)
             }
-            for title in ["Routing & Task Details     ›", "Refresh Usage", "Warm Quota Windows…", "Usage Monitor…", "Diagnostics…", "Task Board…                 ⌘T", "Settings…                      ⌘,", "Quit CodexSwap             ⌘Q"] {
+            let actions = [
+                ("Refresh Usage", ""), ("Warm Quota Windows…", ""),
+                ("Task Board…", "⌘T"), ("Settings…", "⌘,"), ("Quit CodexSwap", "⌘Q"),
+            ]
+            for (title, shortcut) in actions {
                 let label = NSTextField(labelWithString: title)
                 label.font = .menuFont(ofSize: 13)
                 label.textColor = .labelColor
                 let wrapper = NSView()
                 label.frame = NSRect(x: 10, y: 2, width: width - 20, height: 20)
                 wrapper.addSubview(label)
+                if !shortcut.isEmpty {
+                    let key = NSTextField(labelWithString: shortcut)
+                    key.font = label.font
+                    key.textColor = .secondaryLabelColor
+                    key.alignment = .right
+                    key.frame = NSRect(x: width - 58, y: 2, width: 48, height: 20)
+                    wrapper.addSubview(key)
+                }
                 add(wrapper, height: 24)
             }
             surface.frame = NSRect(x: 0, y: 0, width: width, height: y + 6)
@@ -170,6 +181,14 @@ final class MenuPopupPresentationTests: XCTestCase {
                 surface.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
             }
             surface.layoutSubtreeIfNeeded()
+            for case let container as MenuRowContainer in surface.subviews {
+                let row = container.currentRow
+                XCTAssertEqual(container.frame.width, width, "\(name) fixture row \(row.rank)")
+                if row.isCollapsed {
+                    XCTAssertLessThanOrEqual(container.frame.height, 32, "\(name) fixture row \(row.rank)")
+                }
+                print("Compact fixture row \(row.rank): \(container.frame.height) points")
+            }
             surface.displayIfNeeded()
             let bitmap = try XCTUnwrap(surface.bitmapImageRepForCachingDisplay(in: surface.bounds))
             surface.cacheDisplay(in: surface.bounds, to: bitmap)
