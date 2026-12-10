@@ -15,21 +15,55 @@ for file in .github/workflows/ci.yml .github/workflows/release.yml .github/CODEO
   [[ -f "$file" ]] || fail "missing $file"
 done
 
-ruby -e 'require "yaml"; ARGV.each { |path| YAML.parse_file(path) }' \
-  .github/workflows/ci.yml .github/workflows/release.yml .github/dependabot.yml \
-  .github/ISSUE_TEMPLATE/bug_report.yml .github/ISSUE_TEMPLATE/feature_request.yml
+ruby - .github/workflows/ci.yml .github/workflows/release.yml .github/dependabot.yml \
+  .github/ISSUE_TEMPLATE/bug_report.yml .github/ISSUE_TEMPLATE/feature_request.yml <<'RUBY'
+require "yaml"
 
-grep -Fq 'permissions:' .github/workflows/ci.yml || fail "CI must declare least-privilege permissions"
-grep -Fq 'contents: read' .github/workflows/ci.yml || fail "CI must only read repository contents"
-[[ "$(grep -F 'runs-on: macos-15' .github/workflows/ci.yml .github/workflows/release.yml | wc -l | tr -d ' ')" == "2" ]] \
-  || fail "Swift 6 workflows must use the macOS 15 runner"
-[[ "$(grep -F 'uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1' .github/workflows/ci.yml .github/workflows/release.yml | wc -l | tr -d ' ')" == "2" ]] \
-  || fail "workflows must pin checkout v7.0.1 to its immutable SHA"
-grep -A6 -F 'Check out tagged source' .github/workflows/release.yml | grep -Fq 'persist-credentials: false' \
-  || fail "release checkout must not persist a write credential"
+def check(condition, message)
+  abort "repository-config test failed: #{message}" unless condition
+end
+
+ci_path, release_path, *other_yaml = ARGV
+other_yaml.each { |path| YAML.parse_file(path) }
+ci = YAML.safe_load(File.read(ci_path))
+release = YAML.safe_load(File.read(release_path))
+jobs = ci.fetch("jobs")
+events = ci.fetch("on")
+
+check(ci["permissions"] == { "contents" => "read" }, "CI must only read repository contents")
+check(events.key?("workflow_dispatch"), "CI must support explicit cask validation")
+check(events["push"] == { "branches" => ["main"] }, "CI must run on every push to main")
+check(events.key?("pull_request"), "CI must run on pull requests")
+check((%w[paths paths-ignore] & (events["pull_request"] || {}).keys).empty?,
+      "the required PR workflow must not filter paths")
+check(ci.dig("concurrency", "cancel-in-progress") == true, "CI must cancel superseded runs")
+
+lanes = %w[unit-tests release-validation]
+classifier = jobs.fetch("classify")
+check(classifier["runs-on"] == "ubuntu-latest", "change classification must use Ubuntu")
+runner = %q(${{ needs.classify.outputs.docs-only == 'true' && 'ubuntu-latest' || 'macos-15' }})
+lanes.each do |name|
+  job = jobs.fetch(name)
+  check(job["needs"] == "classify" && job["runs-on"] == runner,
+        "#{name} must use macOS 15 with an Ubuntu path for docs-only PRs")
+end
+gate = jobs.fetch("test")
+check(gate["name"] == "Test and build" && gate["runs-on"] == "ubuntu-latest" &&
+      gate["needs"].sort == lanes.sort && gate["if"] == "always()",
+      "Test and build must always report both CI lane results")
+
+release_job = release.dig("jobs", "release")
+check(release_job["runs-on"] == "macos-15", "the release workflow must use macOS 15")
+checkout_pin = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+[classifier, jobs.fetch("unit-tests"), jobs.fetch("release-validation"), release_job].each do |job|
+  checkout = job.fetch("steps").find { |step| step.fetch("uses", "").start_with?("actions/checkout@") }
+  check(checkout && checkout["uses"] == checkout_pin, "workflows must pin checkout v7.0.1 to its immutable SHA")
+  check(checkout.dig("with", "persist-credentials") == false, "checkouts must not persist credentials")
+end
+RUBY
+
 grep -Fq 'gh auth setup-git' .github/workflows/release.yml || fail "cask publication does not explicitly configure git authentication"
 grep -Fq 'contents: write' .github/workflows/release.yml || fail "release workflow must declare release permission"
-grep -Fq 'workflow_dispatch:' .github/workflows/ci.yml || fail "CI must support explicit cask validation"
 grep -Fq 'actions: write' .github/workflows/release.yml || fail "release workflow cannot dispatch cask CI"
 grep -Fq 'DEVELOPER_ID_CERTIFICATE_BASE64' .github/workflows/release.yml || fail "release workflow has no Developer ID certificate input"
 grep -Fq 'APPLE_API_KEY_P8_BASE64' .github/workflows/release.yml || fail "release workflow has no notarization API key input"

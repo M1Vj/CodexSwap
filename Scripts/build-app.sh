@@ -28,10 +28,8 @@ CONTENTS="$APP/Contents"
 
 if [[ -z "${BUILD_PRODUCTS_DIR:-}" ]]; then
   echo "› building release binaries…"
-  swift build -c release --product CodexSwapApp
-  swift build -c release --product swapd
-  swift build -c release --product codexswap-alpha-mcp
-  BUILD_PRODUCTS_DIR="$ROOT/.build/release"
+  swift build -c release
+  BUILD_PRODUCTS_DIR="$(swift build -c release --show-bin-path)"
   "$ROOT/Scripts/build-gateway.sh" "$BUILD_PRODUCTS_DIR/codexswap-gateway"
 fi
 

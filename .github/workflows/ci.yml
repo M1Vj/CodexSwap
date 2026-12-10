@@ -1,6 +1,6 @@
 name: CI
 
-on:
+"on":
   workflow_dispatch:
   push:
     branches: [main]
@@ -13,36 +13,155 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-jobs:
-  test:
-    name: Test and build
-    runs-on: macos-15
-    timeout-minutes: 30
+defaults:
+  run:
+    shell: bash
 
+jobs:
+  classify:
+    name: Classify changes
+    runs-on: ubuntu-latest
+    outputs:
+      docs-only: ${{ steps.paths.outputs.docs-only }}
     steps:
-      - name: Check out source
+      - name: Check out PR merge commit and its parents
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Detect documentation-only changes
+        id: paths
+        run: |
+          docs_only=false
+          changed_paths="$RUNNER_TEMP/ci-changed-paths"
+          # Include both paths of a rename so moving code into docs still runs full CI.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]] &&
+             git rev-parse --verify HEAD^2 >/dev/null 2>&1 &&
+             git diff --no-renames --name-only -z HEAD^1 HEAD -- > "$changed_paths" &&
+             [[ -s "$changed_paths" ]]; then
+            docs_only=true
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                *.md|docs/*) ;;
+                *) docs_only=false; break ;;
+              esac
+            done < "$changed_paths"
+          fi
+          echo "docs-only=$docs_only" >> "$GITHUB_OUTPUT"
+
+  unit-tests:
+    name: Go and Swift tests
+    needs: classify
+    runs-on: ${{ needs.classify.outputs.docs-only == 'true' && 'ubuntu-latest' || 'macos-15' }}
+    timeout-minutes: 30
+    steps:
+      - name: Report documentation-only run
+        if: runner.os == 'Linux'
+        run: echo 'Documentation-only PR. Repository configuration is checked in release validation.'
+
+      - name: Check out source
+        if: runner.os == 'macOS'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go for the bundled gateway
+        if: runner.os == 'macOS'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: Gateway/go.mod
           cache-dependency-path: Gateway/go.sum
 
-      - name: Validate repository configuration
-        run: bash Scripts/test-repository-config.sh
+      - name: Identify Swift toolchain
+        if: runner.os == 'macOS'
+        id: toolchain
+        run: |
+          xcode="$(xcodebuild -version)"
+          swift="$(swift --version)"
+          fingerprint="$(printf '%s\n' "$xcode" "$swift" | shasum -a 256)"
+          echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
 
-      - name: Validate release tooling
-        run: bash Scripts/test-release-tools.sh
+      - name: Cache SwiftPM debug build
+        if: runner.os == 'macOS'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .build
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-debug-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ hashFiles('Sources/**', 'Tests/**') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-debug-${{ hashFiles('Package.swift', 'Package.resolved') }}-
 
       - name: Run unit tests
+        if: runner.os == 'macOS'
         run: |
           (cd Gateway && go vet ./... && go test ./...)
           Scripts/build-gateway.sh "$RUNNER_TEMP/codexswap-gateway"
+          # XCTest cases mutate shared URL protocol fixtures.
           CODEXSWAP_GATEWAY_TEST_BINARY="$RUNNER_TEMP/codexswap-gateway" swift test
 
-      - name: Build release products
-        run: swift build -c release
+  release-validation:
+    name: Release validation
+    needs: classify
+    runs-on: ${{ needs.classify.outputs.docs-only == 'true' && 'ubuntu-latest' || 'macos-15' }}
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Assemble local app bundle
-        run: Scripts/build-app.sh
+      - name: Validate repository configuration
+        run: bash Scripts/test-repository-config.sh
+
+      - name: Set up Go for the bundled gateway
+        if: runner.os == 'macOS'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: Gateway/go.mod
+          cache-dependency-path: Gateway/go.sum
+
+      - name: Identify Swift toolchain
+        if: runner.os == 'macOS'
+        id: toolchain
+        run: |
+          xcode="$(xcodebuild -version)"
+          swift="$(swift --version)"
+          fingerprint="$(printf '%s\n' "$xcode" "$swift" | shasum -a 256)"
+          echo "fingerprint=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM release build
+        if: runner.os == 'macOS'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .build
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-release-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ hashFiles('Sources/**') }}
+          restore-keys: |
+            swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.fingerprint }}-release-${{ hashFiles('Package.swift', 'Package.resolved') }}-
+
+      - name: Build release products
+        if: runner.os == 'macOS'
+        run: |
+          swift build -c release
+          products_dir="$(swift build -c release --show-bin-path)"
+          Scripts/build-gateway.sh "$products_dir/codexswap-gateway"
+          echo "BUILD_PRODUCTS_DIR=$products_dir" >> "$GITHUB_ENV"
+
+      - name: Validate release tooling and signed app bundle
+        if: runner.os == 'macOS'
+        # The test harness calls build-app.sh with BUILD_PRODUCTS_DIR and smokes the signed bundle.
+        run: bash Scripts/test-release-tools.sh
+
+  test:
+    name: Test and build
+    runs-on: ubuntu-latest
+    needs: [unit-tests, release-validation]
+    if: always()
+    steps:
+      - name: Require both CI lanes to succeed
+        env:
+          UNIT_TESTS_RESULT: ${{ needs.unit-tests.result }}
+          RELEASE_VALIDATION_RESULT: ${{ needs.release-validation.result }}
+        run: |
+          printf 'Unit tests: %s\nRelease validation: %s\n' "$UNIT_TESTS_RESULT" "$RELEASE_VALIDATION_RESULT"
+          [[ "$UNIT_TESTS_RESULT" == success && "$RELEASE_VALIDATION_RESULT" == success ]]
