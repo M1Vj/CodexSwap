@@ -54,10 +54,14 @@ public enum GatewayConnection {
 
     static func embeddedClient(settings: GatewaySettingsStore, dataDirectory: URL,
                                keys: any EmbeddedGatewayKeyStore) throws -> CLIProxyAPIClient {
-        guard let configuration = try settings.load(), configuration.embeddedGatewayEnabled else {
+        let supportDirectory = dataDirectory.deletingLastPathComponent()
+        let proxyPort = GatewaySettingsStore.configuredProxyPort(in: supportDirectory)
+        let configuration = try settings.loadOrDefault(avoidingProxyPort: proxyPort)
+        guard configuration.embeddedGatewayEnabled else {
             throw GatewayError.unsupported
         }
-        guard let data = try? Data(contentsOf: GatewayInstance.file(in: dataDirectory)),
+        guard LocalProxyLifecycle.legacyJournalStatus(in: supportDirectory).allowsGatewayStartup,
+              let data = try? Data(contentsOf: GatewayInstance.file(in: dataDirectory)),
               let instance = try? JSONDecoder().decode(GatewayInstance.self, from: data),
               instance.port == configuration.port else { throw GatewayError.unavailable }
         guard let key = try keys.readEmbedded() else { throw GatewayError.invalidManagementKey }

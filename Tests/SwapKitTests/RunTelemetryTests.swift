@@ -409,7 +409,7 @@ final class RunTelemetryTests: XCTestCase {
     func testInteractiveTrafficRefusedOnlyWhenRoutingDisabled() {
         XCTAssertTrue(refusesInteractiveTraffic(mode: .normal, routingEnabled: false))
         XCTAssertFalse(refusesInteractiveTraffic(mode: .normal, routingEnabled: true))
-        XCTAssertFalse(refusesInteractiveTraffic(mode: .task(allowed: ["a"]), routingEnabled: false))
+        XCTAssertTrue(refusesInteractiveTraffic(mode: .task(allowed: ["a"]), routingEnabled: false))
         XCTAssertFalse(refusesInteractiveTraffic(mode: .warmup(alias: "a"), routingEnabled: false))
     }
 

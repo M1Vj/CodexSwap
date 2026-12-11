@@ -200,7 +200,7 @@ final class BoardPowerTests: XCTestCase {
         let archived = makeTask(archivedAt: Date())
         let store = TaskStore(url: directory.appendingPathComponent("tasks.json"))
         await store.add(archived)
-        let engine = AppEngine(taskStore: store, supportDir: directory)
+        let engine = AppEngine(taskStore: store, taskRunning: TaskRunner(), supportDir: directory)
 
         let result = await engine.runTaskNow(id: archived.id)
         XCTAssertEqual(

@@ -232,7 +232,7 @@ final class GatewayAccountListPresentationTests: XCTestCase {
         XCTAssertEqual(GatewayAccountListPresentation.mutationDisabledReason(managed, settingsLocked: true, lockReason: "Locked."),
                        "Locked.")
         XCTAssertEqual(GatewayAccountListPresentation.mutationDisabledReason(managed, settingsLocked: true, lockReason: nil),
-                       CutoverPresentation.switchingLockReason)
+                       GatewayEditLock.fallbackReason)
     }
 
     func testGivenPriorityAndWeightWhenBuildingChipThenDefaultsAreShownForMissingValues() {

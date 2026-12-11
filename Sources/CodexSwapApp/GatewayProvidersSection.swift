@@ -10,7 +10,7 @@ struct GatewayProvidersSection: View {
 
     private var providers: GatewayProviderOptions { model.configuration.providers }
     private var lockReason: String? {
-        model.canEditRouting ? nil : (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+        model.canEditRouting ? nil : (model.gatewayEditLockReason ?? GatewayEditLock.fallbackReason)
     }
 
     var body: some View {

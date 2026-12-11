@@ -10,7 +10,7 @@ struct GatewayNetworkSection: View {
 
     private var network: GatewayNetworkOptions { model.configuration.network }
     private var lockReason: String? {
-        model.canEditRouting ? nil : (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+        model.canEditRouting ? nil : (model.gatewayEditLockReason ?? GatewayEditLock.fallbackReason)
     }
     private var trimmedProxyText: String { proxyText.trimmingCharacters(in: .whitespacesAndNewlines) }
 

@@ -3,25 +3,6 @@ import XCTest
 @testable import SwapKit
 
 final class AppEngineResetSettingsIntegrationTests: XCTestCase {
-    func testReaddedManagedAccountCanNotifyForANewSignInEpisode() async throws {
-        let fixture = try await makeFixture(availableCount: 0)
-        let events = ResetSettingsEventCounter()
-        await fixture.engine.setEventHandler { event in
-            if case .needsLogin = event { events.increment() }
-        }
-        let managed = Account(alias: "managed", accountID: "managed-id", accessToken: "synthetic",
-                              managedHomePath: "/synthetic/managed-home")
-        let event = ProxyEvent(kind: .needsLogin, from: "managed", to: nil, limit: nil, resetAt: nil)
-        await fixture.engine.reconcileManagedAccounts([managed], presentAccountIDs: ["managed-id"])
-        await fixture.engine.forwardProxyEvent(event)
-        await fixture.engine.forwardProxyEvent(event)
-        XCTAssertEqual(events.value(), 1)
-        await fixture.engine.reconcileManagedAccounts([], presentAccountIDs: [])
-        await fixture.engine.reconcileManagedAccounts([managed], presentAccountIDs: ["managed-id"])
-        await fixture.engine.forwardProxyEvent(event)
-        XCTAssertEqual(events.value(), 2)
-    }
-
     func testSuspendedServiceWaitTimesOutAndReleasesPendingOperation() async throws {
         let fixture = try await makeFixture(availableCount: 1)
         await fixture.service.suspendNextFetch()
@@ -72,39 +53,6 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
         XCTAssertEqual(manual, .reset(windowsReset: 2))
         let consumeCount = await fixture.service.consumeCount()
         XCTAssertEqual(consumeCount, 1)
-    }
-
-    func testProxyAutomaticResetHandlerAndUIResetShareRetainedCoordinator() async throws {
-        let fixture = try await makeFixture(availableCount: 1)
-        _ = await fixture.settingsStore.update {
-            $0.automaticallyResetExhaustedAccounts = true
-            $0.autoResetProtectedAccounts = []
-        }
-        let proxyReset = await fixture.engine.proxyAutomaticResetHandler()
-
-        let automatic = await proxyReset("alpha")
-        let uiManual = await fixture.engine.resetQuota(alias: "alpha", trigger: .manual)
-
-        XCTAssertEqual(automatic, .reset(windowsReset: 2))
-        XCTAssertEqual(uiManual, .noCredit)
-        XCTAssertNotNil(fixture.coordinatorReference.value)
-        let consumeCount = await fixture.service.consumeCount()
-        XCTAssertEqual(consumeCount, 1)
-    }
-
-    func testAutomaticResetRejectsRoutingDisabledAccountWithoutConsumingCredit() async throws {
-        let fixture = try await makeFixture(availableCount: 1)
-        _ = await fixture.settingsStore.update {
-            $0.automaticallyResetExhaustedAccounts = true
-            $0.autoResetProtectedAccounts = []
-        }
-        await fixture.store.setRoutingEnabled("alpha", enabled: false)
-
-        let result = await fixture.engine.proxyAutomaticResetHandler()("alpha")
-        let consumeCount = await fixture.service.consumeCount()
-
-        XCTAssertEqual(result, .accountUnavailable)
-        XCTAssertEqual(consumeCount, 0)
     }
 
     func testManualResetAllowsAuthenticatedRoutingDisabledAccount() async throws {
@@ -223,90 +171,6 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
         XCTAssertEqual(creditFetchCount, 2)
     }
 
-    func testCoalescedRefreshesCannotPublishOlderStatusAfterNewerMutation() async throws {
-        let fixture = try await makeFixture(availableCount: 1)
-        await fixture.engine.refreshResetCreditStatuses()
-        await fixture.service.suspendNextFetch()
-        let events = ResetSettingsEventCounter()
-        await fixture.engine.setEventHandler { event in
-            if case .snapshotChanged = event { events.increment() }
-        }
-
-        await fixture.engine.switchTo("alpha")
-        try await fixture.service.waitForFetchCount(2)
-        await fixture.service.setAvailableCount(0)
-        await fixture.engine.setStrategy(.roundRobin)
-        await fixture.engine.setPriority("alpha", priority: 4)
-        await fixture.service.suspendNextFetch()
-        await fixture.service.resumeSuspendedFetch()
-        try await fixture.service.waitForFetchCount(3)
-        let betweenGenerations = await fixture.engine.snapshot().resetCreditStatuses["alpha"]
-        XCTAssertNotEqual(betweenGenerations, .available(count: 1, earliestExpiry: nil))
-        await fixture.service.resumeSuspendedFetch()
-        await waitUntil { events.value() >= 4 }
-
-        let status = await fixture.engine.snapshot().resetCreditStatuses["alpha"]
-        XCTAssertEqual(status, .noCredit)
-        let fetchCount = await fixture.service.creditFetchCount()
-        XCTAssertEqual(fetchCount, 3)
-    }
-
-    func testManagedAccountReconciliationAndResetPolicyChangesScheduleRefreshes() async throws {
-        let fixture = try await makeFixture(availableCount: 1)
-        let events = ResetSettingsEventCounter()
-        await fixture.engine.setEventHandler { event in
-            if case .snapshotChanged = event { events.increment() }
-        }
-        let managed = Account(alias: "managed", accountID: "managed-id", accessToken: "managed-token")
-
-        await fixture.engine.reconcileManagedAccounts([managed], presentAccountIDs: ["managed-id"])
-        await waitUntil {
-            await fixture.engine.snapshot().resetCreditStatuses["managed"] == .available(count: 1, earliestExpiry: nil)
-        }
-        let fetchCountBeforePolicyChange = await fixture.service.creditFetchCount()
-        await fixture.service.setAvailableCount(0)
-        let before = Settings.default
-        var after = before
-        after.automaticallyResetExhaustedAccounts = true
-        after.autoResetProtectedAccounts = ["managed"]
-        await fixture.engine.settingsDidChange(from: before, to: after)
-        await waitUntil {
-            await fixture.engine.snapshot().resetCreditStatuses["managed"] == .noCredit
-        }
-
-        let snapshot = await fixture.engine.snapshot()
-        let fetchCount = await fixture.service.creditFetchCount()
-        XCTAssertTrue(snapshot.accounts.contains { $0.alias == "managed" })
-        XCTAssertEqual(snapshot.resetCreditStatuses["managed"], .noCredit)
-        XCTAssertEqual(fetchCount - fetchCountBeforePolicyChange, 2)
-        XCTAssertGreaterThanOrEqual(events.value(), 4)
-    }
-
-    func testUnreadableManagedSnapshotPreservesAccountUntilVerifiedEmptyRoster() async throws {
-        let fixture = try await makeFixture(availableCount: 1)
-        let managed = Account(
-            alias: "managed",
-            accountID: "managed-id",
-            accessToken: "managed-token",
-            managedHomePath: "/synthetic/missing-managed-home"
-        )
-        await fixture.engine.reconcileManagedAccounts([managed], presentAccountIDs: ["managed-id"])
-
-        await fixture.engine.syncCodexBar(snapshot: .failure(.malformed))
-        let afterFailure = await fixture.engine.snapshot()
-        XCTAssertTrue(afterFailure.accounts.contains { $0.alias == "managed" })
-
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let source = directory.appendingPathComponent("roster.json")
-        try Data(#"{"accounts":[]}"#.utf8).write(to: source)
-        await fixture.engine.syncCodexBar(snapshot: CodexBarBridge.readManagedAccountsSnapshot(from: source))
-        let afterEmpty = await fixture.engine.snapshot()
-        XCTAssertFalse(afterEmpty.accounts.contains { $0.alias == "managed" })
-        XCTAssertTrue(afterEmpty.accounts.contains { $0.alias == "alpha" })
-    }
-
     func testSettingsChangePublishesPersistedValueBeforeRefreshIsScheduled() async throws {
         let fixture = try await makeFixture(availableCount: 1)
         let ordering = ResetSettingsOrderingRecorder()
@@ -322,23 +186,6 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
         }
 
         XCTAssertEqual(ordering.values().first, "settings-published")
-    }
-
-    func testImportedAccountPublishesAndSchedulesRefresh() async throws {
-        let fixture = try await makeFixture(availableCount: 1)
-        let events = ResetSettingsEventCounter()
-        await fixture.engine.setEventHandler { event in
-            if case .snapshotChanged = event { events.increment() }
-        }
-        let imported = Account(alias: "imported", accountID: "imported-id", accessToken: "imported-token")
-
-        await fixture.engine.reconcileImportedAccounts([imported])
-        await waitUntil { events.value() >= 2 }
-        let importedSnapshot = await fixture.engine.snapshot()
-        XCTAssertTrue(importedSnapshot.accounts.contains { $0.alias == "imported" })
-
-        let fetchCount = await fixture.service.creditFetchCount()
-        XCTAssertGreaterThanOrEqual(fetchCount, 1)
     }
 
     func testGenericSnapshotDoesNotFetchResetCredits() async throws {
@@ -450,48 +297,6 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
         XCTAssertEqual(betaStatus, .noCredit)
     }
 
-    func testConcurrentProxyResetJoinerDoesNotInvalidateSharedOperationCache() async throws {
-        let fixture = try await makeFixture(availableCount: 1)
-        _ = await fixture.settingsStore.update {
-            $0.automaticallyResetExhaustedAccounts = true
-            $0.autoResetProtectedAccounts = []
-        }
-        let proxyReset = await fixture.engine.proxyAutomaticResetHandler()
-        await fixture.service.suspendNextFetch()
-
-        let first = Task { await proxyReset("alpha") }
-        try await fixture.service.waitForFetchCount(1)
-        let joiner = Task { await proxyReset("alpha") }
-        await fixture.service.resumeSuspendedFetch()
-        let outcomes = await [first.value, joiner.value]
-
-        XCTAssertEqual(outcomes, [.reset(windowsReset: 2), .reset(windowsReset: 2)])
-        let status = await fixture.engine.snapshot().resetCreditStatuses["alpha"]
-        let consumeCount = await fixture.service.consumeCount()
-        XCTAssertEqual(status, .noCredit)
-        XCTAssertEqual(consumeCount, 1)
-    }
-
-    func testRefreshDuringProxyResetCannotLeavePreRedemptionCreditCached() async throws {
-        let fixture = try await makeFixture(availableCount: 1)
-        _ = await fixture.settingsStore.update {
-            $0.automaticallyResetExhaustedAccounts = true
-            $0.autoResetProtectedAccounts = []
-        }
-        let proxyReset = await fixture.engine.proxyAutomaticResetHandler()
-        await fixture.service.suspendNextConsume()
-
-        let reset = Task { await proxyReset("alpha") }
-        try await fixture.service.waitForConsumeCount(1)
-        await fixture.engine.refreshResetCreditStatuses()
-        await fixture.service.resumeSuspendedConsume()
-        let outcome = await reset.value
-        XCTAssertEqual(outcome, .reset(windowsReset: 2))
-
-        let status = await fixture.engine.snapshot().resetCreditStatuses["alpha"]
-        XCTAssertEqual(status, .noCredit)
-    }
-
     func testManualResetDistinguishesAuthorizationAndNetworkFailuresInOutcomeAndPresentation() async throws {
         let authorizationFixture = try await makeFixture(availableCount: 1)
         await authorizationFixture.service.failNextCredits(with: .unauthorized)
@@ -543,6 +348,7 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
             settingsStore: settingsStore,
             usage: ResetSettingsUsage(),
             quotaResetCoordinator: coordinator,
+            taskRunning: TaskRunner(),
             supportDir: directory
         )
 
@@ -550,50 +356,6 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
 
         let status = await engine.snapshot().resetCreditStatuses["signed-out"]
         XCTAssertEqual(status, .unavailable)
-    }
-
-    func testFreshAlternativeAllowsFreshlyReportedHundredPercentUntilUpstreamRejectsIt() async throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("AppEngineFreshAlternative-\(UUID().uuidString)", isDirectory: true)
-        let store = AccountStore(url: directory.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "current", accountID: "current", accessToken: "current-token"))
-        await store.upsert(Account(alias: "cached-clear", accountID: "cached-clear", accessToken: "beta-token", priority: 10,
-                                  usage: [UsageWindow(label: "5h", usedPercent: 10, windowSeconds: 18_000, resetAt: nil)]))
-        await store.upsert(Account(alias: "fresh-clear", accountID: "fresh-clear", accessToken: "gamma-token", priority: 5,
-                                  usage: [UsageWindow(label: "5h", usedPercent: 99, windowSeconds: 18_000, resetAt: nil)]))
-        await store.upsert(Account(alias: "disallowed", accountID: "disallowed", accessToken: "delta-token", priority: 10))
-        let usage = AlternativeUsage(values: [
-            "cached-clear": [UsageWindow(label: "5h", usedPercent: 100, windowSeconds: 18_000, resetAt: nil)],
-            "fresh-clear": [UsageWindow(label: "5h", usedPercent: 25, windowSeconds: 18_000, resetAt: nil)],
-            "disallowed": [UsageWindow(label: "5h", usedPercent: 0, windowSeconds: 18_000, resetAt: nil)],
-        ])
-
-        let alternative = await AppEngine.freshAlternative(
-            store: store,
-            usage: usage,
-            currentAlias: "current",
-            allowedAliases: ["cached-clear", "fresh-clear"]
-        )
-
-        XCTAssertEqual(alternative?.alias, "cached-clear")
-        let requestedAliases = await usage.requestedAliases()
-        XCTAssertEqual(requestedAliases, ["cached-clear", "fresh-clear"])
-        if let alternative { await store.releaseRoutingLease(alternative.alias) }
-    }
-
-    func testFreshAlternativeSkipsRoutingDisabledAccountWithoutFetchingUsage() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AppEnginePausedAlternative-\(UUID().uuidString)", isDirectory: true)
-        let store = AccountStore(url: directory.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "current", accountID: "current", accessToken: "current-token"))
-        await store.upsert(Account(alias: "paused", accountID: "paused", accessToken: "paused-token", priority: 10, routingEnabled: false))
-        await store.upsert(Account(alias: "enabled", accountID: "enabled", accessToken: "enabled-token", priority: 1))
-        let usage = AlternativeUsage(values: ["paused": [], "enabled": [UsageWindow(label: "5h", usedPercent: 10, windowSeconds: 18_000, resetAt: nil)]])
-
-        let alternative = await AppEngine.freshAlternative(store: store, usage: usage, currentAlias: "current", allowedAliases: ["paused", "enabled"])
-        let requestedAliases = await usage.requestedAliases()
-
-        XCTAssertEqual(alternative?.alias, "enabled")
-        XCTAssertEqual(requestedAliases, ["enabled"])
     }
 
     func testAutomaticExpiryResetGatingAndExecution() async throws {
@@ -654,7 +416,7 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
         XCTAssertLessThanOrEqual(tickSleep, 60.0)
     }
 
-    func testProactiveExpiryResetTickFreshEligibleConsumesCreditAndPollsUsage() async throws {
+    func testProactiveExpiryResetTickConsumesCreditForFreshEligibleAccount() async throws {
         let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
         let expiry = fixedNow.addingTimeInterval(250) // 250s <= 300s
         let fixture = try await makeFixture(availableCount: 1, expiry: expiry, clock: { fixedNow })
@@ -1106,6 +868,7 @@ final class AppEngineResetSettingsIntegrationTests: XCTestCase {
             settingsStore: settingsStore,
             usage: usage,
             quotaResetCoordinator: coordinator,
+            taskRunning: TaskRunner(),
             supportDir: directory
         )
         return (engine, WeakCoordinatorReference(coordinator), service, settingsStore, store, usage)
@@ -1331,17 +1094,6 @@ private actor ResetSettingsUsage: UsageFetching {
     }
 
     func fetchCount() -> Int { fetches }
-}
-
-private actor AlternativeUsage: UsageFetching {
-    private let values: [String: [UsageWindow]]
-    private var requested: [String] = []
-    init(values: [String: [UsageWindow]]) { self.values = values }
-    func fetch(accessToken: String, accountID: String) async throws -> [UsageWindow] {
-        requested.append(accountID)
-        return values[accountID] ?? []
-    }
-    func requestedAliases() -> [String] { requested }
 }
 
 private final class ResetSettingsEventCounter: @unchecked Sendable {

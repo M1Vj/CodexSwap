@@ -69,12 +69,9 @@ final class GatewayRoutingPresentationTests: XCTestCase {
         XCTAssertEqual(GatewayRoutingPresentation.priorityHelp, "Higher numbers are tried first.")
     }
 
-    func testGivenCutoverStateWhenCheckingRoutingEditsThenPostCutoverIsEditableAndLocksBlockIt() {
-        XCTAssertTrue(GatewayRoutingPresentation.canEditRouting(settingsLocked: false, cutoverOperation: nil))
-        XCTAssertFalse(GatewayRoutingPresentation.canEditRouting(settingsLocked: true, cutoverOperation: nil))
-        XCTAssertFalse(GatewayRoutingPresentation.canEditRouting(settingsLocked: false, cutoverOperation: .apply))
-        XCTAssertFalse(GatewayRoutingPresentation.canEditRouting(settingsLocked: false, cutoverOperation: .rollback))
-        XCTAssertFalse(GatewayRoutingPresentation.canEditRouting(settingsLocked: true, cutoverOperation: .apply))
+    func testGivenGatewaySettingsLockWhenCheckingRoutingEditsThenOnlyUnlockedSettingsAreEditable() {
+        XCTAssertTrue(GatewayRoutingPresentation.canEditRouting(settingsLocked: false))
+        XCTAssertFalse(GatewayRoutingPresentation.canEditRouting(settingsLocked: true))
     }
 
     func testGivenSaveStatusesWhenPresentedThenMessagesMatch() {
@@ -172,7 +169,7 @@ final class GatewayRoutingSaveTests: XCTestCase {
     private func makeModel(locked: Bool = false) -> GatewayViewModel {
         GatewayViewModel(
             runtime: GatewayRuntime(),
-            cutoverSettingsLocked: locked,
+            legacyJournalStatus: locked ? .applying : .absent,
             settingsStore: store,
             actions: GatewayViewModelActions()
         )
@@ -184,8 +181,8 @@ final class GatewayRoutingSaveTests: XCTestCase {
         }
     }
 
-    func testGivenRoutingEditWhenDebounceElapsesThenPolicyPersistsWithoutClobberingEngineFields() async throws {
-        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: false, port: 61_234, engine: .gateway))
+    func testGivenRoutingEditWhenDebounceElapsesThenPolicyPersistsWithoutClobberingEndpointSettings() async throws {
+        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: false, port: 61_234))
         let model = makeModel()
 
         model.updateRouting { $0.strategy = .fillFirst }
@@ -197,33 +194,15 @@ final class GatewayRoutingSaveTests: XCTestCase {
         let stored = try XCTUnwrap(store.load())
         XCTAssertEqual(stored.routing.strategy, .fillFirst)
         XCTAssertEqual(stored.routing.requestRetry, 1)
-        XCTAssertEqual(stored.engine, .gateway)
         XCTAssertEqual(stored.port, 61_234)
-        XCTAssertEqual(model.configuration.engine, .gateway)
+        XCTAssertFalse(stored.embeddedGatewayEnabled)
         XCTAssertEqual(model.routingSaveStatus, .savedPendingRestart)
     }
 
-    func testGivenRunningCutoverWhenEditingRoutingThenNothingChangesOrPersists() async throws {
+    func testGivenDisabledGatewayWhenUnlockedThenRoutingRemainsEditable() async throws {
         let model = makeModel()
-        model.setCutoverOperation(.apply)
-        XCTAssertFalse(model.canEditRouting)
-
-        model.updateRouting { $0.strategy = .weightedRoundRobin }
-        XCTAssertEqual(model.configuration.routing.strategy, .roundRobin)
-        XCTAssertEqual(model.routingSaveStatus, .idle)
-
-        model.saveRouting()
-        XCTAssertEqual(model.routingSaveStatus, .failed(CutoverPresentation.switchingLockReason))
-        XCTAssertNil(try store.load())
-    }
-
-    func testGivenPostCutoverGatewayEngineWhenUnlockedThenRoutingRemainsEditable() async throws {
-        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: false, engine: .gateway))
-        let model = makeModel(locked: false)
-        model.reloadAfterCutover(allowsGatewayStartup: true)
-        XCTAssertEqual(model.configuration.engine, .gateway)
-        XCTAssertFalse(model.cutoverSettingsLocked)
-        XCTAssertNil(model.cutoverOperation)
+        model.adoptConfiguration(EmbeddedGatewaySettings(embeddedGatewayEnabled: false))
+        XCTAssertFalse(model.isGatewayEditLocked)
         XCTAssertTrue(model.canEditRouting)
 
         model.updateRouting { $0.sessionAffinity = true }
@@ -232,8 +211,8 @@ final class GatewayRoutingSaveTests: XCTestCase {
         XCTAssertEqual(model.routingSaveStatus, .savedPendingRestart)
     }
 
-    func testGivenInterruptedCutoverLockWhenEditingRoutingThenEditsAndSaveAreBlocked() async throws {
-        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, engine: .gateway))
+    func testGivenInterruptedJournalWhenEditingRoutingThenEditsAndSaveAreBlocked() async throws {
+        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: true))
         let model = makeModel(locked: true)
         XCTAssertFalse(model.canEditRouting)
 
@@ -242,12 +221,13 @@ final class GatewayRoutingSaveTests: XCTestCase {
         XCTAssertEqual(model.routingSaveStatus, .idle)
 
         model.saveRouting()
-        XCTAssertEqual(model.routingSaveStatus, .failed(CutoverPresentation.unresolvedLockReason))
+        XCTAssertEqual(model.routingSaveStatus, .failed("A previous migration was interrupted."))
         XCTAssertEqual(try store.load()?.routing.sessionAffinity, false)
     }
 
     func testGivenPendingRoutingSaveWhenSavingGatewaySettingsThenDebounceIsCancelled() throws {
         let model = makeModel()
+        model.adoptConfiguration(EmbeddedGatewaySettings(embeddedGatewayEnabled: false))
         model.updateRouting { $0.strategy = .fillFirst }
         XCTAssertNotNil(model.routingSaveTask)
         XCTAssertEqual(model.routingSaveStatus, .pending)
@@ -260,21 +240,11 @@ final class GatewayRoutingSaveTests: XCTestCase {
         XCTAssertEqual(stored.routing.strategy, .fillFirst)
     }
 
-    func testGivenAbortedDraftWhenReloadingAfterCutoverWithEmptyStoreThenConfigurationResetsToDefaults() {
-        let model = makeModel()
-        model.updateRouting { $0.strategy = .fillFirst }
-        model.cancelPendingRoutingSave()
-        XCTAssertEqual(model.configuration.routing.strategy, .fillFirst)
-
-        model.reloadAfterCutover(allowsGatewayStartup: true)
-        XCTAssertEqual(model.configuration, EmbeddedGatewaySettings())
-    }
-
-    func testGivenLoadingModelCatalogWhenPausingForCutoverThenStateResetsToIdle() async {
+    func testGivenLoadingModelCatalogWhenPreparingToQuitThenStateResetsToIdle() {
         let model = makeModel()
         model.updateModelCatalog(.loading)
-        await model.pauseForCutover()
-        XCTAssertTrue(model.cutoverSettingsLocked)
+        _ = model.prepareForQuit()
+        XCTAssertTrue(model.isGatewayEditLocked)
         XCTAssertEqual(model.modelCatalog, .idle)
         XCTAssertNil(model.modelCatalogTask)
     }
@@ -297,7 +267,7 @@ final class GatewayRoutingSaveTests: XCTestCase {
         XCTAssertEqual(model.routingSaveStatus, .idle)
     }
 
-    func testGivenPendingSaveWhenCutoverPausesThenTheSaveIsCancelled() async throws {
+    func testGivenPendingSaveWhenCancelledThenTheStoreIsUnchanged() async throws {
         let model = makeModel()
         model.updateRouting { $0.strategy = .fillFirst }
         model.cancelPendingRoutingSave()

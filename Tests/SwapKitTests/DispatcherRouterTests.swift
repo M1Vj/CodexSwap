@@ -312,9 +312,9 @@ final class DispatcherRouterTests: XCTestCase {
 
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "catalog-test", accountID: "catalog-test", accessToken: "test-token"))
-        let server = ProxyServer(store: store, config: config, settingsProvider: { .default })
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
+        let server = ProxyServer(config: config, settingsProvider: { .default })
         try await server.start()
         defer { Task { await server.stop() } }
 
@@ -348,9 +348,9 @@ final class DispatcherRouterTests: XCTestCase {
 
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "fallback-test", accountID: "fallback-test", accessToken: "test-token"))
-        let server = ProxyServer(store: store, config: config, settingsProvider: { .default })
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
+        let server = ProxyServer(config: config, settingsProvider: { .default })
         try await server.start()
         defer { Task { await server.stop() } }
 

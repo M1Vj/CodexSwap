@@ -46,20 +46,17 @@ struct QuotaResetsSettingsView: View {
                 Text("Automatically redeems available reset credits ~5 minutes before they expire, provided the account has active usage that can benefit.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Picker("Interactive exhaustion policy", selection: interactivePolicyBinding) {
-                    ExhaustionPolicyChoices()
-                }
-                Text("Controls what happens when the active account exhausts its quota. 'Stop and notify' keeps the account strictly pinned without switching on 429 quota exhaustion, halting and notifying you when limits are reached. 'Switch account first' and 'Use reset on current account first' fail over to the next eligible account.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if let banner = EngineScopePresentation.banner(
-                    for: .interactiveExhaustionPolicy, engine: gateway.configuration.engine
-                ) {
-                    EngineScopeBanner(copy: banner) { _ in
+                LabeledContent("Interactive exhaustion") {
+                    Button("Retries & Cooldown…") {
                         gateway.requestedGatewayTab = .routing
                         model.requestedPane = .gateway
                     }
+                    .controlSize(.small)
+                    .accessibilityLabel("Open Gateway routing retries and cooldown")
                 }
+                Text("The embedded gateway fails over interactive 429s using its Retries & Cooldown policy.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
 
             SettingsSection(title: "Notifications") {
@@ -85,10 +82,6 @@ struct QuotaResetsSettingsView: View {
 
     private var automaticExpiryResetBinding: Binding<Bool> {
         Binding(get: { model.settings.automaticallyResetExpiringCredits }, set: { model.actions.setAutomaticExpiryReset($0) })
-    }
-
-    private var interactivePolicyBinding: Binding<QuotaExhaustionPolicy> {
-        Binding(get: { model.settings.interactiveExhaustionPolicy }, set: { model.actions.setInteractiveExhaustionPolicy($0) })
     }
 
     private var warmupAccountRows: [WarmupAccountRow] {
@@ -140,36 +133,32 @@ struct TaskBoardSettingsView: View {
     @ObservedObject var model: SettingsViewModel
     @ObservedObject var gateway: GatewayViewModel
 
-    private var allowedAccountsBanner: EngineScopeBannerCopy? {
-        EngineScopePresentation.banner(for: .taskBoardAllowedAccounts, engine: gateway.configuration.engine)
-    }
-
     var body: some View {
         Form {
             SettingsSection(title: "Task Automation") {
-                Toggle("Automation", isOn: automationEnabledBinding)
-                Toggle("Notify on task events", isOn: notifyOnTaskEventsBinding)
-                Toggle("May consume banked window", isOn: consumeBankedBinding)
-                Stepper("Maximum concurrent tasks: \(model.settings.automationMaxConcurrent)", value: maxConcurrentBinding, in: 1...4)
-                Picker("When Task Board accounts are exhausted", selection: taskBoardPolicyBinding) {
-                    ExhaustionPolicyChoices()
+                if let reason = model.taskRunBlockReason {
+                    TintedStatusLabel(reason, systemImage: "info.circle", tint: .accentColor, font: .callout)
                 }
+                Group {
+                    Toggle("Automation", isOn: automationEnabledBinding)
+                    Toggle("Notify on task events", isOn: notifyOnTaskEventsBinding)
+                    Toggle("May consume banked window", isOn: consumeBankedBinding)
+                    Stepper("Maximum concurrent tasks: \(model.settings.automationMaxConcurrent)", value: maxConcurrentBinding, in: 1...4)
+                    Picker("When Task Board accounts are exhausted", selection: taskBoardPolicyBinding) {
+                        ExhaustionPolicyChoices()
+                    }
+                }
+                .disabled(model.taskRunBlockReason != nil)
             }
 
             SettingsSection(title: "Allowed Accounts") {
-                if let banner = allowedAccountsBanner {
-                    EngineScopeBanner(copy: banner) { _ in
-                        gateway.requestedGatewayTab = .overview
-                        model.requestedPane = .gateway
-                    }
-                }
                 if model.snapshot.accounts.isEmpty {
                     Text("No accounts available for Task Board automation.").foregroundStyle(.secondary)
                 } else {
                     ForEach(model.snapshot.accounts.sorted { $0.alias < $1.alias }) { account in
                         Toggle(account.email.isEmpty ? account.alias : account.email, isOn: automationAccountBinding(account.alias))
                     }
-                    .disabled(allowedAccountsBanner != nil)
+                    .disabled(model.taskRunBlockReason != nil)
                 }
             }
         }

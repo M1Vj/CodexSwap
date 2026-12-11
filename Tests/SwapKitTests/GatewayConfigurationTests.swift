@@ -13,11 +13,131 @@ final class GatewayConfigurationTests: XCTestCase {
         XCTAssertTrue(decoded.embeddedGatewayEnabled)
         XCTAssertEqual(decoded.port, 58_433)
         XCTAssertEqual(decoded.pollSeconds, GatewayConfiguration.defaultPollSeconds)
-        XCTAssertEqual(decoded.engine, .legacy)
+        XCTAssertEqual(decoded.schemaVersion, 2)
         XCTAssertEqual(decoded.routing, GatewayRoutingOptions())
         XCTAssertEqual(decoded.network, GatewayNetworkOptions())
         XCTAssertEqual(decoded.providers, GatewayProviderOptions())
         XCTAssertEqual(decoded.modelRules, GatewayModelRulesOptions())
+    }
+
+    func testLegacyEngineEnablesGatewayAndPreservesNondefaultSettings() throws {
+        let json = Data("""
+        {
+          "schemaVersion": 1,
+          "engine": "legacy",
+          "embeddedGatewayEnabled": false,
+          "cutoverPhase": "applied",
+          "cutover": { "completed": ["engine"] },
+          "port": 59222,
+          "pollSeconds": 45,
+          "routing": { "strategy": "weighted-round-robin", "sessionAffinity": true },
+          "network": { "proxyURL": "socks5://127.0.0.1:1080", "streamBootstrapRetries": 2 },
+          "providers": { "codexEnableApplyPatch": true, "claudeSessionDatePinDays": 12 },
+          "modelRules": {
+            "aliases": [{ "channel": "codex", "name": "fixture-model", "alias": "fixture-alias", "fork": true }],
+            "excludedModels": [{ "channel": "codex", "pattern": "fixture-excluded*" }]
+          }
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(EmbeddedGatewaySettings.self, from: json)
+
+        XCTAssertEqual(decoded, EmbeddedGatewaySettings(
+            embeddedGatewayEnabled: true,
+            port: 59_222,
+            pollSeconds: 45,
+            routing: .init(strategy: .weightedRoundRobin, sessionAffinity: true),
+            network: .init(proxyURL: "socks5://127.0.0.1:1080", streamBootstrapRetries: 2),
+            providers: .init(codexEnableApplyPatch: true, claudeSessionDatePinDays: 12),
+            modelRules: .init(
+                aliases: [.init(channel: .codex, name: "fixture-model", alias: "fixture-alias", fork: true)],
+                excludedModels: [.init(channel: .codex, pattern: "fixture-excluded*")]
+            )
+        ))
+        let encoded = try JSONEncoder().encode(decoded)
+        let persisted = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(persisted["schemaVersion"] as? Int, 2)
+        XCTAssertNil(persisted["engine"])
+        XCTAssertNil(persisted["cutover"])
+    }
+
+    func testExplicitGatewayOptOutSurvivesCurrentAndPreviousSettingsFormats() throws {
+        for json in [
+            #"{"schemaVersion":2,"embeddedGatewayEnabled":false}"#,
+            #"{"schemaVersion":2,"engine":"gateway","embeddedGatewayEnabled":false}"#,
+            #"{"engine":"gateway","embeddedGatewayEnabled":false}"#,
+        ] {
+            let decoded = try JSONDecoder().decode(EmbeddedGatewaySettings.self, from: Data(json.utf8))
+            XCTAssertFalse(decoded.embeddedGatewayEnabled, json)
+            XCTAssertEqual(decoded.schemaVersion, 2, json)
+        }
+    }
+
+    func testMissingSettingsFileDefaultsToEnabledGateway() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("gateway-settings.json")
+
+        let store = GatewaySettingsStore(url: file)
+        XCTAssertTrue(try store.loadOrDefault().embeddedGatewayEnabled)
+        XCTAssertEqual(try store.loadOrDefault(avoidingProxyPort: 58_433).port, 58_434)
+        XCTAssertEqual(try store.loadOrDefault(avoidingProxyPort: 58_432).port, 58_433)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testLegacyCollisionShiftsPortAndPreservesOtherSettings() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("gateway-settings.json")
+        let store = GatewaySettingsStore(url: file)
+        for engine in ["", #""engine":"legacy","#] {
+            let raw = Data("""
+                {\(engine)"embeddedGatewayEnabled":false,"port":58433,"pollSeconds":45,
+                "routing":{"strategy":"weighted-round-robin","sessionAffinity":true},
+                "network":{"streamBootstrapRetries":2},"providers":{"codexEnableApplyPatch":true}}
+                """.utf8)
+            try raw.write(to: file)
+            var expected = try store.loadOrDefault()
+            XCTAssertTrue(expected.embeddedGatewayEnabled)
+            XCTAssertEqual(expected.routing.strategy, .weightedRoundRobin)
+            XCTAssertTrue(expected.routing.sessionAffinity)
+            XCTAssertEqual(expected.network.streamBootstrapRetries, 2)
+            XCTAssertTrue(expected.providers.codexEnableApplyPatch)
+            XCTAssertEqual(expected.pollSeconds, 45)
+            expected.port = 58_434
+            XCTAssertEqual(try store.loadOrDefault(avoidingProxyPort: 58_433), expected)
+            XCTAssertEqual(try Data(contentsOf: file), raw)
+        }
+    }
+
+    func testExplicitGatewayPortReportsConflictWithoutBeingRewritten() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let store = GatewaySettingsStore(url: directory.appendingPathComponent("gateway-settings.json"))
+        let explicit = EmbeddedGatewaySettings(port: 58_433)
+        XCTAssertTrue(explicit.conflictsWithProxyPort(58_433))
+        XCTAssertFalse(explicit.conflictsWithProxyPort(58_434))
+        try store.save(explicit)
+        XCTAssertEqual(try store.loadOrDefault(avoidingProxyPort: 58_433), explicit)
+    }
+
+    func testOmittedPortInV2OrGatewaySettingsMovesOffCollidingFrontDoorPort() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("gateway-settings.json")
+        let store = GatewaySettingsStore(url: file)
+
+        for payload in [
+            #"{"schemaVersion":2,"embeddedGatewayEnabled":true}"#,
+            #"{"engine":"gateway","embeddedGatewayEnabled":true}"#,
+        ] {
+            try Data(payload.utf8).write(to: file)
+            let loaded = try store.loadOrDefault(avoidingProxyPort: 58_433)
+            XCTAssertTrue(loaded.embeddedGatewayEnabled)
+            XCTAssertEqual(loaded.port, 58_434)
+        }
     }
 
     func testRoutingNewFieldsClampSanitizeDeduplicateAndFallback() throws {
@@ -243,7 +363,6 @@ final class GatewayConfigurationTests: XCTestCase {
             embeddedGatewayEnabled: true,
             port: 59_222,
             pollSeconds: 45,
-            engine: .gateway,
             routing: GatewayRoutingOptions(
                 strategy: .weightedRoundRobin,
                 sessionAffinity: true,

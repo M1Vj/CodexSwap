@@ -49,14 +49,12 @@ final class QuotaHubBridgeTests: XCTestCase {
     }
 
     private func withStartedProxyServer(
-        store: AccountStore,
         config: ProxyServer.Config,
         routingEnabledProvider: @escaping @Sendable () async -> Bool = { true },
         quotaHubBridge: QuotaHubBridge? = nil,
         body: (ProxyServer, Int) async throws -> Void
     ) async throws {
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { .default },
             routingEnabledProvider: routingEnabledProvider,
@@ -1223,7 +1221,7 @@ final class QuotaHubBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: authDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: dir) }
         try GatewaySettingsStore(url: dir.appendingPathComponent("gateway-settings.json"))
-            .save(.init(embeddedGatewayEnabled: true, engine: .gateway))
+            .save(.init(embeddedGatewayEnabled: true))
 
         let token = makeJWT(email: "gw@example.test", accountID: "ws-gw", planType: "plus")
         let credURL = authDir.appendingPathComponent("codex-gw.json")
@@ -1383,46 +1381,6 @@ final class QuotaHubBridgeTests: XCTestCase {
         XCTAssertEqual(symlinkDirResult, [], "Symlinked Gateway directory must be rejected")
     }
 
-    func testAppEngineLegacyRefreshUsageMapsUnavailableRenewalToFailedNotUnauthorized() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let store = AccountStore(url: dir.appendingPathComponent("accounts.json"))
-        let id = UUID()
-        let expiredToken = makeJWT(email: "legacy@example.test", accountID: "ws-leg", planType: "plus", exp: 1_000)
-        await store.upsert(Account(
-            alias: "legacy-acct",
-            email: "legacy@example.test",
-            accountID: "ws-leg",
-            planType: "plus",
-            accessToken: expiredToken,
-            telemetryID: id
-        ))
-
-        let renewal = CredentialRenewalCoordinator(
-            store: store,
-            standaloneRenew: { _, _, _, _ in .unavailable },
-            ownerRefresh: { _ in false }
-        )
-        await renewal.closeAdmission() // forces `.unavailable`
-
-        let engine = AppEngine(
-            store: store,
-            settingsStore: SettingsStore(url: dir.appendingPathComponent("settings.json")),
-            usage: StubUsageFetcher(result: .success([])),
-            taskRunning: NoopTaskRunner(),
-            supportDir: dir,
-            credentialRenewalCoordinator: renewal
-        )
-
-        let usageResult = await engine.refreshUsageForQuotaHub(telemetryID: id)
-        XCTAssertEqual(usageResult, QuotaHubUsageFetchResult.failed, "Transient .unavailable renewal must map to .failed (502), not .unauthorized (401)")
-
-        let credResult = await engine.prepareCredentialForQuotaHub(telemetryID: id, forceRefresh: false)
-        XCTAssertEqual(credResult, QuotaHubCredentialResult.failed)
-    }
-
     // MARK: - Live ProxyServer Transport Framing, Keep-Alive, HEAD, Chunked 413 & Shutdown
 
     func testProxyServerManagementTransportKeepAliveHeadChunked413RoutingDisabledAndStop() async throws {
@@ -1454,12 +1412,10 @@ final class QuotaHubBridgeTests: XCTestCase {
         cfg.host = "127.0.0.1"
         cfg.port = 0
         cfg.upstream = URL(string: "http://127.0.0.1:1")!
-        cfg.apiUpstream = URL(string: "http://127.0.0.1:1")!
         // Simulate Gateway mode (`withPipeliningAssistance = false`) with routing disabled.
         cfg.gatewayRoute = { .unavailable }
 
         try await withStartedProxyServer(
-            store: store,
             config: cfg,
             routingEnabledProvider: { false },
             quotaHubBridge: bridge
@@ -1551,9 +1507,8 @@ final class QuotaHubBridgeTests: XCTestCase {
         cfg.host = "127.0.0.1"
         cfg.port = 0
         cfg.upstream = URL(string: "http://127.0.0.1:1")!
-        cfg.apiUpstream = URL(string: "http://127.0.0.1:1")!
 
-        let server = ProxyServer(store: store, config: cfg, settingsProvider: { .default }, quotaHubBridge: bridge)
+        let server = ProxyServer(config: cfg, settingsProvider: { .default }, quotaHubBridge: bridge)
         try await server.start()
         let inFlightClient: Task<(Data, URLResponse)?, Never>
         do {
@@ -1586,7 +1541,7 @@ final class QuotaHubBridgeTests: XCTestCase {
         _ = await inFlightClient.value
 
         // Nil bridge returns 404 locally without touching unreachable upstream.
-        try await withStartedProxyServer(store: store, config: cfg, quotaHubBridge: nil) { _, nilPort in
+        try await withStartedProxyServer(config: cfg, quotaHubBridge: nil) { _, nilPort in
             let (_, resp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(nilPort)/v0/management/auth-files")!)
             XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 404)
         }
@@ -1629,7 +1584,7 @@ final class QuotaHubBridgeTests: XCTestCase {
 
 // MARK: - Test Doubles
 
-private final class InMemoryQuotaHubKeyStore: QuotaHubKeyStore, @unchecked Sendable {
+final class InMemoryQuotaHubKeyStore: QuotaHubKeyStore, @unchecked Sendable {
     private let lock = NSLock()
     private var storedKey: String?
     private var shouldThrow = false

@@ -29,15 +29,17 @@ final class RoutingContractProbeTests: XCTestCase {
         let upstreamURL = try await upstream.start()
         defer { Task { await upstream.stop() } }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "probe", accountID: "account-probe", accessToken: "token-probe"))
-
         var proxyConfig = ProxyServer.Config()
         proxyConfig.port = 0
-        proxyConfig.upstream = upstreamURL
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        proxyConfig.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
+        proxyConfig.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "invalid"),
+            codexSlugs: CodexCatalogSlugCache(loader: { [] })
+        )
         let settingsCalls = RoutingProbeCounter()
         let server = ProxyServer(
-            store: store,
             config: proxyConfig,
             settingsProvider: {
                 await settingsCalls.increment()
@@ -90,8 +92,10 @@ final class RoutingContractProbeTests: XCTestCase {
         let finalUpstreamRequests = await upstream.requests()
         XCTAssertEqual(finalSettingsCalls, 1)
         XCTAssertEqual(finalUpstreamRequests, [.init(method: "POST", path: "/backend-api/codex/responses")])
-        let routedAt = await store.account("probe")?.lastServedByUs
-        XCTAssertNotNil(routedAt, "real upstream dispatches must stamp routed-use time for drain attribution")
+        let activity = await server.activity()
+        XCTAssertEqual(activity.servedCount, 1)
+        XCTAssertEqual(activity.lastAlias, ProxyServer.gatewayActivityAlias)
+        XCTAssertNotNil(activity.lastAt)
 
         await server.stop()
         await upstream.stop()

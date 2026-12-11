@@ -1,6 +1,11 @@
 import Foundation
 import SwapKit
 
+/// Fallback copy when gateway settings are locked without a more specific reason.
+enum GatewayEditLock {
+    static let fallbackReason = "Gateway settings are locked while the embedded gateway is busy."
+}
+
 enum GatewayRoutingSaveStatus: Equatable {
     case idle
     case pending
@@ -93,8 +98,8 @@ enum GatewayRoutingPresentation {
         options.normalized() == GatewayRoutingOptions()
     }
 
-    static func canEditRouting(settingsLocked: Bool, cutoverOperation: CutoverOperation?) -> Bool {
-        !settingsLocked && cutoverOperation == nil
+    static func canEditRouting(settingsLocked: Bool) -> Bool {
+        !settingsLocked
     }
 
     // MARK: Retries

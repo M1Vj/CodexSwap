@@ -349,12 +349,12 @@ final class GatewayCodexAccountsTests: XCTestCase {
         XCTAssertEqual(pinned, "alpha")
 
         // Gateway temporarily disabled -> empty roster must NOT prune gateway-pin.json.
-        try settingsStore.save(.init(embeddedGatewayEnabled: false, engine: .gateway))
+        try settingsStore.save(.init(embeddedGatewayEnabled: false))
         pinned = await source.pinnedAlias()
         XCTAssertNil(pinned)
         XCTAssertTrue(FileManager.default.fileExists(atPath: pinURL.path))
 
-        try settingsStore.save(.init(embeddedGatewayEnabled: true, engine: .gateway))
+        try settingsStore.save(.init(embeddedGatewayEnabled: true))
         pinned = await source.pinnedAlias()
         XCTAssertEqual(pinned, "alpha")
 
@@ -555,7 +555,8 @@ final class GatewayCodexAccountsTests: XCTestCase {
         )
 
         let initial = await engine.snapshot()
-        XCTAssertEqual(initial.routingEngine, .gateway)
+        let usesGatewayRouting = await engine.usesGatewayRouting
+        XCTAssertTrue(usesGatewayRouting)
         XCTAssertNil(initial.activeAlias)
         XCTAssertNil(initial.stickyAlias)
 
@@ -978,7 +979,7 @@ final class GatewayCodexAccountsTests: XCTestCase {
         XCTAssertEqual(betaAfterSymlinkFail?.priority, 0)
     }
 
-    func testAppEngineRedactsUnexpectedErrorsEnforcesExpectedEngineAndSurfacesRoutingErrors() async throws {
+    func testAppEngineRedactsUnexpectedGatewayPinAndRoutingErrors() async throws {
         struct LeakyError: LocalizedError {
             var errorDescription: String? { "token=secret-abc path=/Users/private/alpha.json email=leak@example.test" }
         }
@@ -1003,25 +1004,15 @@ final class GatewayCodexAccountsTests: XCTestCase {
 
         // 1. Unexpected non-GatewayError is redacted and emits .snapshotChanged.
         await mock.setProviderError(LeakyError())
-        let redacted = await engine.toggleStickyAccount("alpha", expectedEngine: .gateway)
+        let redacted = await engine.toggleStickyAccount("alpha")
         XCTAssertEqual(redacted, "The gateway request failed.")
         XCTAssertFalse(redacted?.contains("secret-abc") ?? true)
         XCTAssertFalse(redacted?.contains("alpha.json") ?? true)
         XCTAssertFalse(redacted?.contains("leak@example.test") ?? true)
 
         // 2. setAccountRouting surfaces sanitized error on gateway failure.
-        let routingError = await engine.setAccountRouting("alpha", enabled: false, expectedEngine: .gateway)
+        let routingError = await engine.setAccountRouting("alpha", enabled: false)
         XCTAssertEqual(routingError, "The gateway request failed.")
-
-        // 3. Mismatched expectedEngine returns nil quietly without calling management.
-        await mock.setProviderError(nil)
-        await mock.resetLogs()
-        let mismatchedPin = await engine.toggleStickyAccount("alpha", expectedEngine: .legacy)
-        XCTAssertNil(mismatchedPin)
-        let mismatchedRouting = await engine.setAccountRouting("alpha", enabled: false, expectedEngine: .legacy)
-        XCTAssertNil(mismatchedRouting)
-        let callsAfterMismatch = await mock.setPriorityCalls
-        XCTAssertTrue(callsAfterMismatch.isEmpty)
 
         // Wait briefly for event handler task to flush.
         for _ in 0..<10 { await Task.yield() }
@@ -1920,7 +1911,6 @@ final class GatewayCodexAccountsTests: XCTestCase {
         )
         let warmupReport = await HeadlessWarmup.run(
             proxyURL: nil,
-            store: store,
             settings: .default,
             warmupService: warmupService,
             gatewayAccounts: source
@@ -3011,7 +3001,7 @@ final class GatewayCodexAccountsTests: XCTestCase {
                                                 attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let settings = GatewaySettingsStore(url: root.appendingPathComponent("gateway-settings.json"))
-        try settings.save(.init(embeddedGatewayEnabled: true, engine: .gateway))
+        try settings.save(.init(embeddedGatewayEnabled: true))
         return (root, auth, AccountStore(url: root.appendingPathComponent("accounts.json")))
     }
 

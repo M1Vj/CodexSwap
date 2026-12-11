@@ -1,31 +1,30 @@
 # Embedded CLIProxyAPI gateway
 
-CodexSwap bundles and supervises `codexswap-gateway`, a Go executable built against the CLIProxyAPI SDK. The preview starts disabled. Enable it in **Settings → Gateway** to start the bundled engine on `127.0.0.1:58433`. The existing CodexSwap proxy keeps its own port and routing during this preview.
+CodexSwap bundles and supervises `codexswap-gateway`, a Go executable built against the CLIProxyAPI SDK. It starts by default on `127.0.0.1:58433`. **Settings → Gateway** controls the bundled process. The Swift front door listens on `127.0.0.1:58432` by default.
 
-The **Gateway** pane shows the port, process state, last error, the bundled upstream version, the version reported by the running engine, the **Cutover** section for switching Codex routing to the embedded engine or rolling back, and the **Routing Policy (CLIProxyAPI)** controls (`round-robin`, `fill-first`, or `weighted-round-robin`, session affinity with TTL/subagent inheritance/rebind policy, retry rounds, retry wait interval, and cooldown toggle). Use **Restart** to replace the process or **Reveal Data Folder** to open its data directory at `~/Library/Application Support/CodexSwap/Gateway`. The **Accounts** pane manages Codex and multi-provider gateway credentials (add via OAuth, enable/disable, priority, weight, refresh, remove), and the **Models** pane exposes the live `/v1/models` catalog, loopback client endpoints with a concealed-copy API key and `$CODEXSWAP_API_KEY` quick-setup snippets, subagent policies, and bridged models. The menu bar reflects the active routing engine and gateway health directly.
+The **Gateway** pane shows the port, process state, last error, bundled upstream version, and **Routing Policy (CLIProxyAPI)** controls. Use **Restart** to replace the process or **Reveal Data Folder** to open `~/Library/Application Support/CodexSwap/Gateway`. The **Accounts** pane manages Codex and multi-provider credentials. The **Models** pane shows the live `/v1/models` catalog, loopback client endpoints, subagent policies, and bridged models.
 
 The **Providers** menu and `swapd agent gateway status|accounts --json` read the supervised instance using the management API. The credential view projects selected account metadata.
 
-CLIProxyAPI provides the standard routes on the SDK listener. CodexSwap adds `GET /backend-api/codex/models` on that listener. The app copies the local Codex catalog to `models.json` when the preview starts or restarts. The route returns a JSON 404 while the file is absent.
+CLIProxyAPI provides the standard routes on the SDK listener. CodexSwap adds `GET /backend-api/codex/models` on that listener. The app copies the local Codex catalog to `models.json` when the gateway starts or restarts. The route returns a JSON 404 while the file is absent.
 
-## Codex routing engine
+## Codex routing
 
-`gateway-settings.json` stores the `engine` value. Missing values default to `legacy`, so enabling the embedded preview alone leaves inference on the existing Swift engine. The [credential-transfer cutover](CUTOVER.md) selects `gateway` and restarts the Swift listener in the running app. The Swift proxy still owns the native Codex port, `127.0.0.1:58432` by default.
+`gateway-settings.json` saves `schemaVersion: 2`. Missing settings and settings from the old Swift engine enable the gateway by default. Settings written for the gateway and schema version 2 or later honor an explicit `embeddedGatewayEnabled: false`. Upgrading settings preserves the port, poll interval, routing policy, network settings, providers, and model rules.
 
 - The existing Alpha and dispatcher branches resolve free models first. Ambiguous selections keep their existing error. Native Codex HTTP Responses, compact, search and models go to the embedded port. The supported `/v1` equivalents also go through the embedded listener. The Swift listener still returns 426 for Responses WebSocket upgrades so Codex can use HTTP fallback.
-- The native proxy already replaced caller authorization with the selected account bearer in legacy mode. In gateway mode it supplies the gateway client bearer and the gateway's loopback Host. It removes caller credentials, the caller's ChatGPT account ID, hop-by-hop headers and the local task/warm-up headers. CLIProxyAPI selects and authenticates the inference account. The relay checks cancellation before starting upstream work, streams responses as they arrive, closes the upstream request when the client disconnects, records served activity (excluding 401/429/5xx) and `RoutingDecisionLog` parity, and returns 502 before response headers if the gateway is unavailable. Alpha model detection still uses the existing bounded request aggregation.
-- The native models route reads the published catalog from the gateway and adds the same routable dispatcher slugs as legacy. When there are no dispatcher entries to add, the gateway response streams through as published.
+- The front door supplies the gateway client bearer and loopback Host. It removes caller credentials, the caller's ChatGPT account ID, hop-by-hop headers, and local task and warm-up headers. CLIProxyAPI selects and authenticates the inference account. The relay streams responses, cancels upstream work when the client disconnects, and logs terminal outcomes. Gateway routes return HTTP 502 when the gateway is unavailable. Quota Hub and Alpha and dispatcher routes are handled before the relay.
+- The native models route reads the gateway catalog and merges routable dispatcher models.
 - Codex usage windows and reset credits use the access token from the current owner-only Codex credential file under `Gateway/auth`. The Swift adapter reads those files without refreshing or writing them. Account-targeted warm-up uses the same file and sends the existing warm-up request directly to ChatGPT so it spends quota for the selected account. The process retains its existing loopback URL and sends its existing placeholder bearer. Ordinary inference always uses the gateway.
 
 | Account control | Gateway mode |
 | --- | --- |
 | Set priority | Signed `PATCH /v8/management/credentials/fields`. Providers offers **Set Priority…** and `swapd priority <alias> <integer>` uses the same operation. |
 | Enable or disable | Signed `PATCH /v8/management/credentials/status`. Available from Providers, account settings and `swapd agent account routing`. |
-| Sticky lock, manual active account, drag-and-drop rank | CLIProxyAPI has no equivalent hard account pin or atomic ordered-roster update. Its configured routing strategy (`round-robin`, `fill-first`, or `weighted-round-robin`) applies within the available priority tier. |
-| Local usage caps, Smart Switch, task-scoped account reservations | These apply to Swift account selection. Gateway mode suspends account-scoped Task Board admission. |
-| Local archive and credential-owner actions | Use the gateway's Providers controls for gateway credentials. |
+| Pin or change rank | CodexSwap updates gateway priorities. The configured strategy applies within the available priority tier. |
+| Task Board | Create, edit, archive, and restore tasks and review historical runs. Manual and automatic account-scoped launches are disabled. |
 
-`swapd agent` keeps the status, account, quota, warm-up and reset envelopes. The gateway owns selection, so active/sticky references are empty. Gateway account rows use the existing `credentialOwner` field and stable opaque references. Quota reports fetch usage and credits for the gateway roster. Standalone `swapd proxy` and `swapd run` require legacy routing. In gateway mode the running menu-bar app owns the proxy and the embedded process.
+`swapd agent` provides status, account, quota, warm-up, and reset envelopes for the gateway roster. Account rows use the `credentialOwner` field and stable opaque references. The menu-bar app owns both listeners.
 
 ## Security
 
@@ -61,7 +60,15 @@ The version 1 agent envelope contains a `data` object with `schemaVersion: 1`, `
 
 The CodexSwap source reads the saved ISO-8601 account roster directly and maps eligible OAuth credentials into the flat Codex auth-file schema, preserving CodexBar-selected workspace `account_id` values and rejecting intra-source duplicate Codex account IDs. It reads the recorded owner’s credential file when one is required and checks the credential account ID. Archived accounts, accounts awaiting login, and missing or mismatched credentials are skipped. The external source defaults to `~/.cli-proxy-api` and reads top-level provider JSON files (matching `"codex"` case-insensitively). It retains the original bytes for eligible files. Provider validation accepts built-ins and the SDK’s `gemini-cli`, `vertex`, and `anthropic` file types; legacy `type: "gemini"` files are skipped as `unsupportedGatewayProvider` because CLIProxyAPI v8 ignores them on load. A caller can supply registered plugin provider IDs to the importer.
 
-Refresh tokens rotate. Only one process should refresh a credential. The dry-run command performs no writes. The [cutover](CUTOVER.md) stops the configured source jobs and the embedded gateway before applying a fresh import plan. Apply revalidates the plan and publishes each file atomically at mode `0600`. Existing files are preserved. Resume the cutover through its journal after an interruption.
+Refresh tokens rotate. Keep one refresh owner per credential. The import command is a read-only preview. Use **Providers → Add Account** to sign in to the embedded gateway.
+
+### Recover an interrupted migration
+
+Earlier versions recorded credential and launch-agent transfers in the private `~/Library/Application Support/CodexSwap/Cutover/journal.json` file. An `applied` or `rolledBack` journal permits gateway startup. An `applying`, `rollingBack`, `rollbackFailed`, or unreadable journal blocks it. Keep the journal and its private `Cutover/retired-…` credential archives in place.
+
+To finish an interrupted migration, quit the current app and reopen the previous CodexSwap build with Cutover support. Inspect **Settings → Gateway → Cutover** or run `swapd agent cutover plan` from that build while it is open. Resume an interrupted apply with the original local configuration or use its rollback action. For a failed rollback, resolve the reported port, launch-agent, or credential problem before retrying rollback. Match any occupied port to its owner before changing a process. Once the previous build reports `applied` or `rolledBack`, quit it and reopen the current build.
+
+Rollback can restore launch agents and retain retired credentials for recovery. A provider can invalidate a refresh token after the embedded gateway rotates it. Sign in again wherever the restored owner reports an expired or invalid login. An applied journal with a bundled local proxy is restored at app launch. [Bundled local proxy](OPENCODE-PROXY-BUNDLE.md)
 
 ### Startup network requests
 

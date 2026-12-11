@@ -262,7 +262,7 @@ final class SameOrgMultiUserAccountTests: XCTestCase {
         for acc in imported {
             await store.upsert(acc)
         }
-        let engine = AppEngine(store: store, supportDir: support)
+        let engine = AppEngine(store: store, taskRunning: TaskRunner(), supportDir: support)
 
         let aliceAccount = try XCTUnwrap(imported.first(where: { $0.userID == "user-alice" }))
         let bobAccount = try XCTUnwrap(imported.first(where: { $0.userID == "user-bob" }))

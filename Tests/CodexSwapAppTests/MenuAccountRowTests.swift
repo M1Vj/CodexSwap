@@ -405,9 +405,9 @@ final class MenuAccountRowTests: XCTestCase {
         XCTAssertTrue(unavailable.accessibilitySummary.contains(unavailable.emptyUsageCaption))
         XCTAssertTrue(unavailable.tooltipSummary.hasSuffix("Unavailable"))
         XCTAssertTrue(unavailable.accessibilitySummary.hasSuffix("Unavailable"))
-        unavailable.disabledReason = CutoverPresentation.switchingLockReason
-        XCTAssertTrue(unavailable.tooltipSummary.hasSuffix(CutoverPresentation.switchingLockReason))
-        XCTAssertTrue(unavailable.accessibilitySummary.hasSuffix(CutoverPresentation.switchingLockReason))
+        unavailable.disabledReason = GatewayEditLock.fallbackReason
+        XCTAssertTrue(unavailable.tooltipSummary.hasSuffix(GatewayEditLock.fallbackReason))
+        XCTAssertTrue(unavailable.accessibilitySummary.hasSuffix(GatewayEditLock.fallbackReason))
         XCTAssertFalse(unavailable.tooltipSummary.contains("Click to enable routing"))
         XCTAssertFalse(unavailable.accessibilitySummary.contains("Click to enable routing"))
     }
@@ -916,7 +916,7 @@ final class MenuAccountRowTests: XCTestCase {
             costEstimate: nil,
             selectionLabel: "Pinned",
             allowsSingleClick: false,
-            disabledReason: CutoverPresentation.switchingLockReason
+            disabledReason: GatewayEditLock.fallbackReason
         )
         var lockedSingleClicks = 0
         var lockedDoubleClicks = 0
@@ -950,7 +950,7 @@ final class MenuAccountRowTests: XCTestCase {
         XCTAssertTrue(lockedPinnedContainer.accessibilityCustomActions()?.isEmpty ?? true)
         XCTAssertFalse(lockedPinnedContainer.validateMenuItem(dummyItem))
         XCTAssertTrue(lockedPinnedRow.accessibilitySummary.contains("Pinned"))
-        XCTAssertTrue(lockedPinnedRow.accessibilitySummary.contains(CutoverPresentation.switchingLockReason))
+        XCTAssertTrue(lockedPinnedRow.accessibilitySummary.contains(GatewayEditLock.fallbackReason))
         XCTAssertTrue(lockedPinnedRow.accessibilitySummary.contains("manual override"))
         XCTAssertFalse(lockedPinnedRow.accessibilitySummary.contains("double-click to release"))
         XCTAssertFalse(lockedPinnedRow.accessibilitySummary.contains("Not selected"))
@@ -972,7 +972,7 @@ final class MenuAccountRowTests: XCTestCase {
             costEstimate: nil,
             usageLimitSettings: capSettings,
             allowsSingleClick: true,
-            disabledReason: CutoverPresentation.switchingLockReason
+            disabledReason: GatewayEditLock.fallbackReason
         )
         let disabledCappedContainer = MenuRowContainer(
             row: disabledCappedLegacy,
@@ -1000,7 +1000,7 @@ final class MenuAccountRowTests: XCTestCase {
             usageLimitSettings: capSettings,
             selectionLabel: "Pinned",
             allowsSingleClick: false,
-            disabledReason: CutoverPresentation.switchingLockReason
+            disabledReason: GatewayEditLock.fallbackReason
         )
         XCTAssertTrue(disabledStickyCappedEmbedded.accessibilitySummary.contains("paused by usage cap"))
         XCTAssertFalse(disabledStickyCappedEmbedded.accessibilitySummary.contains("double-click to release"))
@@ -1142,7 +1142,7 @@ final class MenuAccountRowTests: XCTestCase {
         let collapsedSnapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: collapsedAccounts)
         let collapsedModel = GatewayViewModel(runtime: GatewayRuntime(.running, connection: collapsedSnapshot))
         let collapsedMenu = NSMenu()
-        GatewayMenuPresentation(collapsedSnapshot, phase: .running, engine: .gateway)
+        GatewayMenuPresentation(collapsedSnapshot, phase: .running)
             .append(to: collapsedMenu, model: collapsedModel)
         MenuAccountPresentation.synchronizeCustomViewWidths(in: collapsedMenu)
         let providersSubmenu = try XCTUnwrap(collapsedMenu.items.first?.submenu)

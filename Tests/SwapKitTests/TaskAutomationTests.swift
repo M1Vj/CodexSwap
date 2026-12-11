@@ -296,50 +296,6 @@ final class TaskAutomationTests: XCTestCase {
         XCTAssertEqual(ProxyRequestMode(headers: headers), .warmup(alias: "warmup-account"))
     }
 
-    func testSelectProxyAccountTaskModePicksHighestPriorityEligibleAllowedAccount() async throws {
-        let root = try temporaryDirectory(named: "task-proxy-selection")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let future = now.addingTimeInterval(3_600)
-        await store.upsert(Account(alias: "interactive", accessToken: "interactive-token"))
-        await store.upsert(Account(alias: "needs-login", accessToken: "token", priority: 100, needsLogin: true))
-        await store.upsert(Account(alias: "cooldown", accessToken: "token", priority: 90, disabledUntil: ["5h": future]))
-        await store.upsert(Account(alias: "eligible", accessToken: "token", priority: 50))
-        await store.upsert(Account(alias: "lower-priority", accessToken: "token", priority: 10))
-        _ = await store.setActive("interactive", now: now.addingTimeInterval(-60))
-
-        let selected = await selectProxyAccount(
-            store: store,
-            mode: .task(allowed: ["needs-login", "cooldown", "lower-priority", "eligible"]),
-            now: now
-        )
-        let activeAlias = await store.activeAlias()
-        let persistedSelection = await store.account("eligible")
-
-        XCTAssertEqual(selected?.alias, "eligible")
-        XCTAssertEqual(activeAlias, "interactive")
-        XCTAssertEqual(persistedSelection?.lastUsedAt, now)
-    }
-
-    func testSelectProxyAccountTaskModeReturnsNilWhenNoAllowedAccountIsEligible() async throws {
-        let root = try temporaryDirectory(named: "task-proxy-none")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        await store.upsert(Account(alias: "eligible-but-not-allowed", accessToken: "token"))
-        await store.upsert(Account(alias: "needs-login", accessToken: "token", needsLogin: true))
-        await store.upsert(Account(alias: "cooldown", accessToken: "token", disabledUntil: ["5h": now.addingTimeInterval(3_600)]))
-
-        let selected = await selectProxyAccount(
-            store: store,
-            mode: .task(allowed: ["needs-login", "cooldown", "missing"]),
-            now: now
-        )
-
-        XCTAssertNil(selected)
-    }
-
     func testTaskBoardInitialSelectionPrefersDrainingEligibleAccount() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         var settings = Settings.default
@@ -673,27 +629,6 @@ final class TaskAutomationTests: XCTestCase {
         let enabled = Account(alias: "enabled", accessToken: "t", priority: 1, usage: usage)
 
         XCTAssertEqual(AppEngine.automationAccount(from: [paused, enabled], settings: .default, now: now)?.alias, "enabled")
-    }
-
-    func testSelectProxyAccountTaskModeStickyPreferredLosesTurnOverThreshold() async throws {
-        let root = try temporaryDirectory(named: "task-sticky-selection")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
-        let weekly = { (used: Int) in UsageWindow(label: "Weekly", usedPercent: used, windowSeconds: 604_800, resetAt: nil) }
-        await store.upsert(Account(alias: "first", accessToken: "t", priority: 10, usage: [weekly(20)]))
-        await store.upsert(Account(alias: "second", accessToken: "t", priority: 5, usage: [weekly(10)]))
-        let mode = ProxyRequestMode.task(allowed: ["first", "second"])
-
-        let sticky = await selectProxyAccount(store: store, mode: mode, primaryThreshold: 95, secondaryThreshold: 98, preferredTaskAlias: "second", now: now)
-        XCTAssertEqual(sticky?.alias, "second", "an eligible under-threshold preferred account keeps the turn")
-
-        let outsider = await selectProxyAccount(store: store, mode: mode, primaryThreshold: 95, secondaryThreshold: 98, preferredTaskAlias: "not-allowed", now: now)
-        XCTAssertEqual(outsider?.alias, "first", "a preferred alias outside the allowed subset is ignored")
-
-        await store.updateUsage("second", windows: [weekly(99)])
-        let reselected = await selectProxyAccount(store: store, mode: mode, primaryThreshold: 95, secondaryThreshold: 98, preferredTaskAlias: "second", now: now)
-        XCTAssertEqual(reselected?.alias, "first", "crossing the threshold mid-turn must drop stickiness")
     }
 
     func testPromptsMandateBatchingAndCommitAwareVerification() {

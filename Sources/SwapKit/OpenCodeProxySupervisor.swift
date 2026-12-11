@@ -12,32 +12,11 @@ public struct OpenCodeProxySettings: Sendable {
 }
 
 public enum OpenCodeProxyError: Error, Equatable, Sendable {
-    case disabled, invalidPort, cutoverRequired, alreadyStarted, launcherUnavailable, unsafeDataDirectory
+    case disabled, invalidPort, startContextRequired, alreadyStarted, launcherUnavailable, unsafeDataDirectory
     case portUnavailable
 }
 
 public actor OpenCodeProxySupervisor {
-    /// G4 supplies this after disabling the old supervisor and stopping its instance.
-    /// The caller keeps that instance stopped until this supervisor has fully stopped.
-    public struct CutoverContext: Sendable {
-        let liveInstanceStopped: Bool
-        let dataDirectory: URL
-        let port: Int
-        let usesExistingStateDirectory: Bool
-
-        public init(liveInstanceStopped: Bool, dataDirectory: URL, port: Int) {
-            self.init(liveInstanceStopped: liveInstanceStopped, dataDirectory: dataDirectory, port: port,
-                      usesExistingStateDirectory: false)
-        }
-
-        init(liveInstanceStopped: Bool, dataDirectory: URL, port: Int, usesExistingStateDirectory: Bool) {
-            self.liveInstanceStopped = liveInstanceStopped
-            self.dataDirectory = dataDirectory.standardizedFileURL
-            self.port = port
-            self.usesExistingStateDirectory = usesExistingStateDirectory
-        }
-    }
-
     public enum Phase: String, Sendable {
         case stopped, starting, listening, ready, retrying
     }
@@ -143,18 +122,18 @@ public actor OpenCodeProxySupervisor {
         session = URLSession(configuration: configuration, delegate: LoopbackHealthDelegate(), delegateQueue: nil)
     }
 
-    public func start(_ settings: OpenCodeProxySettings, cutover: CutoverContext? = nil) throws {
+    public func start(_ settings: OpenCodeProxySettings, context: LocalProxyStartContext? = nil) throws {
         guard settings.bundledOpenCodeProxyEnabled else { throw OpenCodeProxyError.disabled }
         guard (0...65_535).contains(settings.port) else { throw OpenCodeProxyError.invalidPort }
-        guard let cutover, cutover.liveInstanceStopped, cutover.dataDirectory == dataDirectory,
-              settings.port == 0 || cutover.port == settings.port else { throw OpenCodeProxyError.cutoverRequired }
+        guard let context, context.priorOwnerStopped, context.dataDirectory == dataDirectory,
+              settings.port == 0 || context.port == settings.port else { throw OpenCodeProxyError.startContextRequired }
         guard lifecycle == nil else { throw OpenCodeProxyError.alreadyStarted }
         guard let launch else { throw OpenCodeProxyError.launcherUnavailable }
-        let port = cutover.port
+        let port = context.port
         guard (1...65_535).contains(port), launch.productionPort == nil || launch.productionPort == port
         else { throw OpenCodeProxyError.invalidPort }
         try Self.requireAvailablePort(port)
-        try prepareDataDirectory(usesExistingStateDirectory: cutover.usesExistingStateDirectory)
+        try prepareDataDirectory(usesExistingStateDirectory: context.usesExistingStateDirectory)
         generation += 1
         publish(.starting)
         lifecycle = Task { await supervise(launch, port: port) }

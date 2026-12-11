@@ -33,11 +33,11 @@ struct ModelCatalogSection: View {
                     }
                     switch gateway.modelCatalog {
                     case .idle, .loading:
-                        if gateway.cutoverSettingsLocked {
+                        if gateway.isGatewayEditLocked {
                             ContentUnavailableView {
                                 Label("Models Unavailable", systemImage: "lock.fill")
                             } description: {
-                                Text(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+                                Text(gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason)
                             }
                         } else {
                             ProgressView("Loading models…")
@@ -50,7 +50,7 @@ struct ModelCatalogSection: View {
                             Text(message)
                         } actions: {
                             Button("Retry", action: gateway.refreshModelCatalog)
-                                .disabled(gateway.cutoverSettingsLocked)
+                                .disabled(gateway.isGatewayEditLocked)
                         }
                     case let .loaded(models, updatedAt):
                         catalog(models, updatedAt: updatedAt)
@@ -59,8 +59,8 @@ struct ModelCatalogSection: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .task(id: CatalogLoadKey(serving: gateway.gatewayIsServing, locked: gateway.cutoverSettingsLocked)) {
-            if gateway.gatewayIsServing, !gateway.cutoverSettingsLocked, gateway.modelCatalog == .idle {
+        .task(id: CatalogLoadKey(serving: gateway.gatewayIsServing, locked: gateway.isGatewayEditLocked)) {
+            if gateway.gatewayIsServing, !gateway.isGatewayEditLocked, gateway.modelCatalog == .idle {
                 gateway.refreshModelCatalog()
             }
         }
@@ -133,7 +133,7 @@ struct ModelCatalogSection: View {
                 .disabled(!gateway.canReloadModelDefinitions)
                 .help(gateway.canEditRouting
                       ? "Ask the gateway to re-read its model definitions, then refresh the catalog"
-                      : (gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason))
+                      : (gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason))
                 .accessibilityLabel(gateway.modelDefinitionsRefreshing
                                     ? "Reloading model definitions" : "Reload model definitions")
                 Button {
@@ -142,9 +142,9 @@ struct ModelCatalogSection: View {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .fixedSize()
-                .disabled(gateway.cutoverSettingsLocked)
-                .help(gateway.cutoverSettingsLocked
-                      ? (gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+                .disabled(gateway.isGatewayEditLocked)
+                .help(gateway.isGatewayEditLocked
+                      ? (gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason)
                       : "Refresh model catalog")
                 .accessibilityLabel("Refresh model catalog")
             }

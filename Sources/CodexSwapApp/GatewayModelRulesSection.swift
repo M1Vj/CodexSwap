@@ -20,7 +20,7 @@ struct GatewayModelRulesSection: View {
 
     private var rules: GatewayModelRulesOptions { gateway.configuration.modelRules }
     private var lockReason: String? {
-        gateway.canEditRouting ? nil : (gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+        gateway.canEditRouting ? nil : (gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason)
     }
 
     var body: some View {

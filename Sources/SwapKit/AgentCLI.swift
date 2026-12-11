@@ -672,7 +672,6 @@ public enum AgentSanitizer {
 /// quota reset and warm-up work all stay in AccountStore/AppEngine/services;
 /// this type only parses inputs and projects their results into a safe envelope.
 public struct AgentCLI: Sendable {
-    private let store: AccountStore
     private let settingsStore: SettingsStore
     private let usageService: any UsageFetching
     private let resetService: any QuotaResetServing
@@ -680,13 +679,8 @@ public struct AgentCLI: Sendable {
     private let configManager: CodexConfigManager
     private let supportDir: URL
     private let engine: AppEngine
-    private let gatewayAccounts: GatewayCodexAccounts?
+    private let gatewayAccounts: GatewayCodexAccounts
     private let runtimeURLProvider: @Sendable () -> URL?
-    private let managedRosterURLProvider: @Sendable () -> URL
-    /// Test-only interleaving seam used to model another store/process changing
-    /// state after the initial CLI projection but before the write-time check.
-    private let beforeUsageLimitWrite: (@Sendable () async -> Void)?
-
     public init(
         store: AccountStore = AccountStore(),
         settingsStore: SettingsStore = SettingsStore(),
@@ -695,38 +689,8 @@ public struct AgentCLI: Sendable {
         warmupService: QuotaWarmupService = QuotaWarmupService(),
         configManager: CodexConfigManager = CodexConfigManager(),
         supportDir: URL = AppPaths.supportDir(),
-        runtimeURLProvider: @escaping @Sendable () -> URL? = RuntimeHandoff.readProxyURL,
-        managedRosterURLProvider: @escaping @Sendable () -> URL = CodexBarBridge.accountsFile
+        runtimeURLProvider: @escaping @Sendable () -> URL? = RuntimeHandoff.readProxyURL
     ) {
-        self.init(
-            store: store,
-            settingsStore: settingsStore,
-            usageService: usageService,
-            resetService: resetService,
-            warmupService: warmupService,
-            configManager: configManager,
-            supportDir: supportDir,
-            runtimeURLProvider: runtimeURLProvider,
-            managedRosterURLProvider: managedRosterURLProvider,
-            beforeUsageLimitWrite: nil
-        )
-    }
-
-    /// Internal initializer reserved for deterministic interleaving tests.
-    /// Production callers use the public initializer above, which has no hook.
-    init(
-        store: AccountStore = AccountStore(),
-        settingsStore: SettingsStore = SettingsStore(),
-        usageService: any UsageFetching = UsageClient(),
-        resetService: any QuotaResetServing = QuotaResetClient(),
-        warmupService: QuotaWarmupService = QuotaWarmupService(),
-        configManager: CodexConfigManager = CodexConfigManager(),
-        supportDir: URL = AppPaths.supportDir(),
-        runtimeURLProvider: @escaping @Sendable () -> URL? = RuntimeHandoff.readProxyURL,
-        managedRosterURLProvider: @escaping @Sendable () -> URL = CodexBarBridge.accountsFile,
-        beforeUsageLimitWrite: (@Sendable () async -> Void)?
-    ) {
-        self.store = store
         self.settingsStore = settingsStore
         self.usageService = usageService
         self.resetService = resetService
@@ -734,10 +698,8 @@ public struct AgentCLI: Sendable {
         self.configManager = configManager
         self.supportDir = supportDir
         self.runtimeURLProvider = runtimeURLProvider
-        self.managedRosterURLProvider = managedRosterURLProvider
-        self.beforeUsageLimitWrite = beforeUsageLimitWrite
         let gatewaySource = GatewayCodexAccounts(supportDirectory: supportDir, legacyStore: store)
-        self.gatewayAccounts = gatewaySource.isSelected ? gatewaySource : nil
+        self.gatewayAccounts = gatewaySource
         let coordinator = QuotaResetCoordinator(
             accountStore: store,
             settings: { await settingsStore.get() },
@@ -802,10 +764,9 @@ public struct AgentCLI: Sendable {
       status --json
       gateway status|accounts --json
       gateway import --dry-run --source codexswap|external[:PATH] --json
-      accounts list|show <alias-or-ref>|import|reconcile --json
-      account switch|sticky|routing|usage-limit|rank|archive|restore|remove ... [--json]
+      accounts list|show <alias-or-ref> --json
+      account routing <alias-or-ref> enable|disable [--dry-run] --json
       account usage-limit show <alias-or-ref> --json
-      account usage-limit set <alias-or-ref> --five-hour N --weekly N [--enable|--disable] [--confirm|--dry-run] --json
       quota report --json
       diagnostics --json
       warmup all --json --confirm
@@ -816,17 +777,6 @@ public struct AgentCLI: Sendable {
     """
 
     private func execute(_ command: AgentCLICommand) async throws -> AgentCLIResult {
-        if gatewayAccounts != nil {
-            switch command.operation {
-            case .accountsImport, .accountsReconcile, .accountSwitch, .accountSticky,
-                 .accountUsageLimitSet, .accountRank, .accountArchive, .accountRestore, .accountRemove:
-                return AgentCLIResult(envelope: .failure(command: command.canonicalName,
-                    code: "gateway_control_unsupported", message: "This control requires legacy account routing"),
-                    exitCode: .unavailable)
-            default:
-                break
-            }
-        }
         switch command.operation {
         case .help:
             return AgentCLIResult(envelope: .success(command: command.canonicalName), exitCode: .ok)
@@ -842,34 +792,17 @@ public struct AgentCLI: Sendable {
             return await accountsList(command)
         case .accountsShow(let target):
             return await accountsShow(target: target, command: command)
-        case .accountsImport:
-            return await accountsImport(command)
-        case .accountsReconcile:
-            return await accountsReconcile(command)
-        case .accountSwitch(let target):
-            return await accountSwitch(target: target, command: command)
-        case .accountSticky(let target, let desired):
-            return await accountSticky(target: target, desired: desired, command: command)
+        case .accountsImport, .accountsReconcile, .accountSwitch, .accountSticky,
+             .accountUsageLimitSet, .accountRank, .accountArchive, .accountRestore, .accountRemove:
+            return AgentCLIResult(
+                envelope: .failure(command: command.canonicalName, code: "gateway_control_unsupported",
+                                   message: "This account control is unavailable with the embedded gateway"),
+                exitCode: .unavailable
+            )
         case .accountRouting(let target, let enabled):
             return await accountRouting(target: target, enabled: enabled, command: command)
         case .accountUsageLimitShow(let target):
             return await accountUsageLimitShow(target: target, command: command)
-        case .accountUsageLimitSet(let target, let fiveHour, let weekly, let enabled):
-            return await accountUsageLimitSet(
-                target: target,
-                fiveHour: fiveHour,
-                weekly: weekly,
-                enabled: enabled,
-                command: command
-            )
-        case .accountRank(let target, let rank):
-            return await accountRank(target: target, rank: rank, command: command)
-        case .accountArchive(let target):
-            return await accountArchive(target: target, command: command)
-        case .accountRestore(let target):
-            return await accountRestore(target: target, command: command)
-        case .accountRemove(let target):
-            return await accountRemove(target: target, command: command)
         case .quotaReport:
             return try await quotaReport(command)
         case .warmupAll:
@@ -903,12 +836,7 @@ public struct AgentCLI: Sendable {
     }
 
     private func roster() async -> AgentAccountRoster {
-        let accounts: [Account]
-        if let gatewayAccounts {
-            accounts = await gatewayAccounts.all()
-        } else {
-            accounts = await store.activeAccounts() + store.archivedAccounts()
-        }
+        let accounts = await gatewayAccounts.all()
         let privateValues = Set(accounts.flatMap { [$0.email, $0.accountID, $0.accessToken, $0.refreshToken, $0.idToken] })
         var usedAliases = Set<String>()
         var entries: [AgentAccountEntry] = []
@@ -954,27 +882,18 @@ public struct AgentCLI: Sendable {
         return parts.count == 2 && parts[0].lowercased() == "account" && Int(parts[1]) != nil
     }
 
-    private func accountView(_ entry: AgentAccountEntry, activeAlias: String? = nil, stickyAlias: String? = nil, draining: Set<String> = []) -> AgentCLIJSONValue {
+    private func accountView(_ entry: AgentAccountEntry) -> AgentCLIJSONValue {
         let privateValues = Set([entry.account.email, entry.account.accountID, entry.account.accessToken, entry.account.refreshToken, entry.account.idToken])
         var object: [String: AgentCLIJSONValue] = [
             "ref": .string(entry.reference),
             "number": .integer(entry.number),
             "rank": .integer(max(0, entry.account.priority)),
-            "active": .bool(entry.account.alias == activeAlias),
+            "active": .bool(false),
             "archived": .bool(entry.account.isArchived),
             "routingEnabled": .bool(entry.account.routingEnabled),
             "needsLogin": .bool(entry.account.needsLogin),
-            "draining": .bool(draining.contains(entry.account.alias)),
+            "draining": .bool(false),
         ]
-        let credentialOwner: String
-        switch (gatewayAccounts != nil, entry.account.credentialSource?.kind) {
-        case (true, _): credentialOwner = "gateway"
-        case (_, .managedHome): credentialOwner = "codexbar_managed"
-        case (_, .standaloneHome): credentialOwner = "codexswap_standalone"
-        case (_, .nativeAuth): credentialOwner = "external_native"
-        case (_, .legacySnapshot): credentialOwner = "legacy_snapshot"
-        case (_, .unknown), (_, nil): credentialOwner = "unknown"
-        }
         let logicalAccountID = entry.account.accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         let credentialAccountID = entry.account.credentialAccountID?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -988,15 +907,8 @@ public struct AgentCLI: Sendable {
         } else {
             accountIdentityRelation = "distinct"
         }
-        object["credentialOwner"] = .string(credentialOwner)
+        object["credentialOwner"] = .string("gateway")
         object["accountIdentityRelation"] = .string(accountIdentityRelation)
-        if entry.account.credentialSource?.kind == .managedHome {
-            let diagnostics = managedCredentialDiagnostics(for: entry.account)
-            object["managedCredentialState"] = .string(diagnostics.credentialState)
-            object["managedCredentialIssue"] = .string(diagnostics.credentialIssue)
-            object["managedCredentialRelation"] = .string(diagnostics.credentialRelation)
-            object["managedRosterSource"] = .string(diagnostics.rosterSource)
-        }
         // Unsafe aliases are intentionally replaced with a numbered display
         // label. The label is presentation-only; mutations resolve only the
         // opaque `ref` (or an exact safe alias), never `Account N`.
@@ -1014,82 +926,8 @@ public struct AgentCLI: Sendable {
             return .object(value)
         }
         object["usage"] = .array(windows)
-        object["sticky"] = .bool(entry.account.alias == stickyAlias)
+        object["sticky"] = .bool(false)
         return .object(object)
-    }
-
-    private func managedCredentialDiagnostics(for account: Account) -> (
-        credentialState: String,
-        credentialIssue: String,
-        credentialRelation: String,
-        rosterSource: String
-    ) {
-        guard let sourcePath = account.credentialSource?.path ?? account.managedHomePath else {
-            return ("unreadable", "source_unreadable", "unknown", "unavailable")
-        }
-        let homePath = URL(fileURLWithPath: sourcePath).lastPathComponent == "auth.json"
-            ? URL(fileURLWithPath: sourcePath).deletingLastPathComponent().path
-            : sourcePath
-        let tokens = CodexBarBridge.readTokens(home: homePath)
-        let credentialState: String
-        let credentialIssue: String
-        let credentialRelation: String
-        if let tokens {
-            let claimedID = JWT.identity(fromAccessToken: tokens.accessToken).accountID
-            let sourceOwner = claimedID ?? (tokens.accountId.isEmpty ? nil : tokens.accountId)
-            let canonicalOwner = account.credentialAccountID
-                ?? JWT.identity(fromAccessToken: account.accessToken).accountID
-                ?? (account.accountID.isEmpty ? nil : account.accountID)
-            let bundleValid = AccountImporter.managedCredentialBundleIsValid(tokens)
-            let ownerMatches = sourceOwner != nil && canonicalOwner != nil && sourceOwner == canonicalOwner
-            credentialState = bundleValid && ownerMatches ? "valid" : "invalid"
-            if tokens.accessToken.isEmpty {
-                credentialIssue = "access_missing"
-            } else if tokens.refreshToken.isEmpty {
-                credentialIssue = "refresh_missing"
-            } else if let expiry = JWT.expiry(tokens.accessToken), expiry <= Date() {
-                credentialIssue = "access_expired"
-            } else if JWT.expiry(tokens.accessToken) == nil {
-                credentialIssue = "access_expiry_missing"
-            } else if sourceOwner == nil {
-                credentialIssue = "credential_identity_missing"
-            } else if canonicalOwner == nil {
-                credentialIssue = "credential_owner_missing"
-            } else if !ownerMatches {
-                credentialIssue = "credential_owner_mismatch"
-            } else {
-                if !tokens.accountId.isEmpty, tokens.accountId != sourceOwner {
-                    credentialIssue = "credential_identity_mismatch"
-                } else {
-                    credentialIssue = "none"
-                }
-            }
-            credentialRelation = tokens.accessToken == account.accessToken
-                && tokens.refreshToken == account.refreshToken
-                && tokens.idToken == account.idToken ? "matching" : "different"
-        } else {
-            credentialState = "unreadable"
-            credentialIssue = "source_unreadable"
-            credentialRelation = "unknown"
-        }
-
-        let rosterSource: String
-        switch CodexBarBridge.readManagedAccountsSnapshot(from: managedRosterURLProvider()) {
-        case .failure:
-            rosterSource = "unavailable"
-        case .success(let snapshot):
-            let sameLogicalAccount = snapshot.accounts.filter { $0.accountID == account.accountID }
-            if sameLogicalAccount.contains(where: { $0.managedHomePath == homePath }) {
-                rosterSource = "current"
-            } else if sameLogicalAccount.isEmpty {
-                rosterSource = "missing"
-            } else if sameLogicalAccount.count == 1 {
-                rosterSource = "different"
-            } else {
-                rosterSource = "ambiguous"
-            }
-        }
-        return (credentialState, credentialIssue, credentialRelation, rosterSource)
     }
 
     private static func safeWindowLabel(_ raw: String, fallbackIndex: Int, privateValues: Set<String> = []) -> String {
@@ -1197,8 +1035,6 @@ public struct AgentCLI: Sendable {
     }
 
     private func status(_ command: AgentCLICommand) async -> AgentCLIResult {
-        let settings = await settingsStore.get()
-        if gatewayAccounts == nil { await store.setStrategy(settings.rotationStrategy) }
         let snapshot = await engine.snapshot()
         let accountRoster = await roster()
         let activeCount = accountRoster.entries.filter { !$0.account.isArchived }.count
@@ -1214,7 +1050,7 @@ public struct AgentCLI: Sendable {
                 "port": .integer(runtimeURL?.port ?? 0),
             ]),
             "routing": Self.routingValue(snapshot.routingState),
-            "strategy": .string((gatewayAccounts == nil ? snapshot.strategy : .roundRobin).rawValue),
+            "strategy": .string(snapshot.strategy.rawValue),
             "activeRef": activeRef.map(AgentCLIJSONValue.string) ?? .null,
             "stickyRef": stickyRef.map(AgentCLIJSONValue.string) ?? .null,
             "drainingRefs": .array(drainingRefs.map(AgentCLIJSONValue.string)),
@@ -1241,10 +1077,7 @@ public struct AgentCLI: Sendable {
 
     private func accountsList(_ command: AgentCLICommand) async -> AgentCLIResult {
         let accountRoster = await roster()
-        let active = gatewayAccounts == nil ? await store.activeAlias() : nil
-        let sticky = gatewayAccounts == nil ? await store.stickyAlias() : nil
-        let draining = gatewayAccounts == nil ? await store.currentDrainingAliases() : []
-        let accounts = accountRoster.entries.map { accountView($0, activeAlias: active, stickyAlias: sticky, draining: draining) }
+        let accounts = accountRoster.entries.map { accountView($0) }
         let data: AgentCLIJSONValue = .object([
             "accounts": .array(accounts),
             "count": .integer(accounts.count),
@@ -1255,102 +1088,7 @@ public struct AgentCLI: Sendable {
     private func accountsShow(target: String, command: AgentCLICommand) async -> AgentCLIResult {
         let accountRoster = await roster()
         guard let entry = accountRoster.resolve(target) else { return missingAccount(command: command.canonicalName) }
-        let data: AgentCLIJSONValue
-        if gatewayAccounts != nil {
-            data = accountView(entry)
-        } else {
-            data = accountView(entry, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(),
-                               draining: await store.currentDrainingAliases())
-        }
-        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
-    }
-
-    private func accountsImport(_ command: AgentCLICommand) async -> AgentCLIResult {
-        let before = (await store.all()).count
-        await engine.importAccounts()
-        let after = (await store.all()).count
-        let data: AgentCLIJSONValue = .object([
-            "before": .integer(before),
-            "after": .integer(after),
-            "added": .integer(max(0, after - before)),
-        ])
-        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
-    }
-
-    private func accountsReconcile(_ command: AgentCLICommand) async -> AgentCLIResult {
-        let beforeRoster = await roster()
-        let before = beforeRoster.entries.count
-        let source = CodexBarBridge.readManagedAccountsSnapshot()
-        let snapshot: CodexBarBridge.ManagedAccountsSnapshot?
-        let sourceWarnings: [String]
-        switch source {
-        case .success(let verified):
-            snapshot = verified
-            sourceWarnings = []
-        case .failure(.absent):
-            snapshot = nil
-            sourceWarnings = ["codexbar_unavailable"]
-        case .failure:
-            snapshot = nil
-            sourceWarnings = ["codexbar_roster_unreadable"]
-        }
-        if !command.options.confirm && !command.options.dryRun {
-            return confirmationRequired(command: command.canonicalName, action: "reconcile managed accounts")
-        }
-        if command.options.dryRun {
-            var warnings = sourceWarnings
-            var affectedRefs: [String] = []
-            var projectedAfter = before
-            var impactKnown = true
-            if let snapshot {
-                // Reconcile only removes managed records whose provider ID has
-                // disappeared. Those refs are already stable and safe to show.
-                let presentIDs = snapshot.accountIDs
-                let removed = beforeRoster.entries.filter { entry in
-                    entry.account.managedHomePath != nil && !presentIDs.contains(entry.account.accountID)
-                }
-                affectedRefs = removed.map(\.reference).sorted()
-                projectedAfter -= removed.count
-
-                // New managed records receive a fresh telemetry UUID during
-                // the real upsert, so their eventual opaque refs cannot be
-                // predicted without mutating the store. Do not claim an empty
-                // impact list in that case; require confirmation on apply.
-                let knownAccountIDs = Set(beforeRoster.entries.map(\.account.accountID).filter { !$0.isEmpty })
-                let imported = AccountImporter.codexBarAccounts(snapshot.accounts)
-                let unknownAdds = imported.filter { account in
-                    account.accountID.isEmpty || !knownAccountIDs.contains(account.accountID)
-                }
-                projectedAfter += unknownAdds.count
-                if !unknownAdds.isEmpty {
-                    impactKnown = false
-                    warnings.append("reconcile_impact_unknown")
-                }
-            }
-            let data: AgentCLIJSONValue = .object([
-                "before": .integer(before),
-                "after": .integer(max(0, projectedAfter)),
-                "removedOrAdded": .integer(projectedAfter - before),
-                "dryRun": .bool(true),
-                "impactKnown": .bool(impactKnown),
-                "affectedRefs": .array(affectedRefs.map(AgentCLIJSONValue.string)),
-                "confirmationRequired": .bool(!impactKnown),
-            ])
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data, warnings: warnings), exitCode: .ok)
-        }
-        await engine.syncCodexBar(snapshot: source)
-        let after = (await store.all()).count
-        let afterRefs = Set((await roster()).entries.map(\.reference))
-        let beforeRefs = Set(beforeRoster.entries.map(\.reference))
-        let affectedRefs = (beforeRefs.symmetricDifference(afterRefs)).sorted()
-        let warnings = sourceWarnings
-        let data: AgentCLIJSONValue = .object([
-            "before": .integer(before),
-            "after": .integer(after),
-            "removedOrAdded": .integer(after - before),
-            "affectedRefs": .array(affectedRefs.map(AgentCLIJSONValue.string)),
-        ])
-        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data, warnings: warnings), exitCode: .ok)
+        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(entry)), exitCode: .ok)
     }
 
     private func missingAccount(command: String) -> AgentCLIResult {
@@ -1360,48 +1098,6 @@ public struct AgentCLI: Sendable {
         )
     }
 
-    private func accountSwitch(target: String, command: AgentCLICommand) async -> AgentCLIResult {
-        let accountRoster = await roster()
-        guard let entry = accountRoster.resolve(target), !entry.account.isArchived, entry.account.routingEnabled else { return missingAccount(command: command.canonicalName) }
-        guard !entry.account.isUsageLimitReached else {
-            return AgentCLIResult(
-                envelope: .failure(
-                    command: command.canonicalName,
-                    code: "usage_limit_reached",
-                    message: "account usage limit reached"
-                ),
-                exitCode: .data
-            )
-        }
-        if command.options.dryRun {
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object(["wouldSwitchTo": .string(entry.reference)])), exitCode: .ok)
-        }
-        await engine.switchTo(entry.account.alias)
-        guard await store.activeAlias() == entry.account.alias else {
-            let latest = await store.account(entry.account.alias)
-            if latest?.isUsageLimitReached == true {
-                return AgentCLIResult(
-                    envelope: .failure(
-                        command: command.canonicalName,
-                        code: "usage_limit_reached",
-                        message: "account usage limit reached"
-                    ),
-                    exitCode: .data
-                )
-            }
-            return AgentCLIResult(
-                envelope: .failure(
-                    command: command.canonicalName,
-                    code: "account_not_eligible",
-                    message: "account could not become active"
-                ),
-                exitCode: .data
-            )
-        }
-        let data = accountView((await roster()).entries.first(where: { $0.account.alias == entry.account.alias }) ?? entry, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(), draining: await store.currentDrainingAliases())
-        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
-    }
-
     private func accountUsageLimitShow(target: String, command: AgentCLICommand) async -> AgentCLIResult {
         let accountRoster = await roster()
         guard let entry = accountRoster.resolve(target) else { return missingAccount(command: command.canonicalName) }
@@ -1409,123 +1105,9 @@ public struct AgentCLI: Sendable {
         return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
     }
 
-    private func accountUsageLimitSet(
-        target: String,
-        fiveHour: Int?,
-        weekly: Int?,
-        enabled: Bool?,
-        command: AgentCLICommand
-    ) async -> AgentCLIResult {
-        let accountRoster = await roster()
-        guard let entry = accountRoster.resolve(target), !entry.account.isArchived else {
-            return missingAccount(command: command.canonicalName)
-        }
-
-        let existing = entry.account.usageLimitSettings
-        let proposedEnabled = enabled ?? existing.enabled
-        let isNewSet = !existing.enabled && (fiveHour != nil || weekly != nil)
-        if (enabled == true || isNewSet) && (fiveHour == nil || weekly == nil) {
-            return AgentCLIResult(
-                envelope: .failure(
-                    command: command.canonicalName,
-                    code: "usage_limit_values_required",
-                    message: "both --five-hour and --weekly are required when enabling a usage limit"
-                ),
-                exitCode: .usage
-            )
-        }
-
-        let proposed = AccountUsageLimitSettings(
-            enabled: proposedEnabled,
-            fiveHourPercent: fiveHour ?? existing.fiveHourPercent,
-            weeklyPercent: weekly ?? existing.weeklyPercent
-        )
-        var projected = entry.account
-        projected.usageLimitSettings = proposed
-        let stickyAlias = await store.stickyAlias()
-        let stickyLimitOverride = await store.stickyUsageLimitOverride()
-        let stickyOverride = stickyAlias == entry.account.alias && stickyLimitOverride
-        let activeAlias = await store.activeAlias()
-        let immediatelyPausesCurrent = activeAlias == entry.account.alias
-            && !stickyOverride
-            && !entry.account.isUsageLimitReached
-            && projected.isUsageLimitReached
-
-        if command.options.dryRun {
-            return AgentCLIResult(
-                envelope: .success(
-                    command: command.canonicalName,
-                    data: usageLimitView(
-                        for: projected,
-                        reference: entry.reference,
-                        persisted: false,
-                        dryRun: true,
-                        confirmationRequired: immediatelyPausesCurrent
-                    )
-                ),
-                exitCode: .ok
-            )
-        }
-        if immediatelyPausesCurrent && !command.options.confirm {
-            return AgentCLIResult(
-                envelope: .failure(
-                    command: command.canonicalName,
-                    code: "confirmation_required",
-                    message: "--confirm is required to apply a usage limit that pauses the active account"
-                ),
-                exitCode: .usage
-            )
-        }
-
-        await beforeUsageLimitWrite?()
-        switch await store.setUsageLimitSettingsAtomically(
-            entry.account.alias,
-            settings: proposed,
-            confirming: command.options.confirm
-        ) {
-        case .updated(let updated):
-            return AgentCLIResult(
-                envelope: .success(
-                    command: command.canonicalName,
-                    data: usageLimitView(
-                        for: updated,
-                        reference: entry.reference,
-                        persisted: true,
-                        dryRun: false,
-                        confirmationRequired: false
-                    )
-                ),
-                exitCode: .ok
-            )
-        case .confirmationRequired:
-            return AgentCLIResult(
-                envelope: .failure(
-                    command: command.canonicalName,
-                    code: "confirmation_required",
-                    message: "--confirm is required to apply a usage limit that pauses the active account"
-                ),
-                exitCode: .usage
-            )
-        case .accountNotFound:
-            return missingAccount(command: command.canonicalName)
-        case .persistenceFailed:
-            return AgentCLIResult(
-                envelope: .failure(
-                    command: command.canonicalName,
-                    code: "account_write_failed",
-                    message: "account usage limit could not be persisted"
-                ),
-                exitCode: .software
-            )
-        }
-    }
-
     private func usageLimitView(
         for account: Account,
-        reference: String,
-        persisted: Bool? = nil,
-        dryRun: Bool? = nil,
-        confirmationRequired: Bool? = nil
+        reference: String
     ) -> AgentCLIJSONValue {
         var value: [String: AgentCLIJSONValue] = [
             "ref": .string(reference),
@@ -1540,33 +1122,7 @@ public struct AgentCLI: Sendable {
         }
         value["pausedWindows"] = .array(reached.map { .string($0.rawValue) })
         value["pausedReason"] = reached.isEmpty ? .null : .string("usage_limit_reached")
-        if let persisted { value["persisted"] = .bool(persisted) }
-        if let dryRun { value["dryRun"] = .bool(dryRun) }
-        if let confirmationRequired { value["confirmationRequired"] = .bool(confirmationRequired) }
         return .object(value)
-    }
-
-    private func accountSticky(target: String, desired: Bool?, command: AgentCLICommand) async -> AgentCLIResult {
-        let accountRoster = await roster()
-        guard let entry = accountRoster.resolve(target) else { return missingAccount(command: command.canonicalName) }
-        if command.options.dryRun {
-            let currentlySticky = await store.stickyAlias() == entry.account.alias
-            let next = desired ?? !currentlySticky
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object(["wouldSetSticky": .bool(next), "ref": .string(entry.reference)])), exitCode: .ok)
-        }
-        let wasSticky = await store.stickyAlias() == entry.account.alias
-        if let desired {
-            if desired != wasSticky {
-                await engine.toggleStickyAccount(entry.account.alias)
-            }
-        } else {
-            await engine.toggleStickyAccount(entry.account.alias)
-        }
-        let isSticky = await store.stickyAlias() == entry.account.alias
-        guard wasSticky != isSticky || wasSticky else {
-            return AgentCLIResult(envelope: .failure(command: command.canonicalName, code: "account_not_eligible", message: "account is not eligible for sticky routing"), exitCode: .data)
-        }
-        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object(["ref": .string(entry.reference), "sticky": .bool(isSticky)])), exitCode: .ok)
     }
 
     private func accountRouting(target: String, enabled: Bool, command: AgentCLICommand) async -> AgentCLIResult {
@@ -1575,117 +1131,15 @@ public struct AgentCLI: Sendable {
         if command.options.dryRun {
             return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object(["ref": .string(entry.reference), "wouldEnable": .bool(enabled)])), exitCode: .ok)
         }
-        if let gatewayAccounts {
-            do {
-                try await gatewayAccounts.setDisabled(!enabled, alias: entry.account.alias)
-                let refreshed = (await roster()).entries.first { $0.reference == entry.reference }
-                guard let refreshed, refreshed.account.routingEnabled == enabled else { throw GatewayError.invalidResponse }
-                return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(refreshed)), exitCode: .ok)
-            } catch {
-                return AgentCLIResult(envelope: .failure(command: command.canonicalName,
-                    code: "gateway_control_unavailable", message: "Gateway routing change could not be verified"),
-                    exitCode: .unavailable)
-            }
-        }
-        await engine.setAccountRouting(entry.account.alias, enabled: enabled)
-        let refreshed = (await roster()).entries.first(where: { $0.account.alias == entry.account.alias }) ?? entry
-        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(refreshed, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(), draining: await store.currentDrainingAliases())), exitCode: .ok)
-    }
-
-    private func accountRank(target: String, rank: Int, command: AgentCLICommand) async -> AgentCLIResult {
-        let accountRoster = await roster()
-        guard let entry = accountRoster.resolve(target), !entry.account.isArchived else { return missingAccount(command: command.canonicalName) }
-        let active = accountRoster.entries.filter { !$0.account.isArchived }
-        guard rank <= active.count else {
-            return AgentCLIResult(envelope: .failure(command: command.canonicalName, code: "invalid_rank", message: "rank is outside the active account range"), exitCode: .data)
-        }
-        if command.options.dryRun {
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object(["ref": .string(entry.reference), "currentRank": .integer(entry.account.priority), "wouldRank": .integer(rank)])), exitCode: .ok)
-        }
-        await engine.reorderRank(entry.account.alias, toIndex: rank - 1)
-        let refreshed = (await roster()).entries.first(where: { $0.account.alias == entry.account.alias }) ?? entry
-        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(refreshed, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(), draining: await store.currentDrainingAliases())), exitCode: .ok)
-    }
-
-    private func accountArchive(target: String, command: AgentCLICommand) async -> AgentCLIResult {
-        let accountRoster = await roster()
-        guard let entry = accountRoster.resolve(target) else { return missingAccount(command: command.canonicalName) }
-        if !command.options.confirm && !command.options.dryRun {
-            return confirmationRequired(command: command.canonicalName, action: "archive")
-        }
-        if command.options.dryRun {
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object(["ref": .string(entry.reference), "wouldArchive": .bool(!entry.account.isArchived)])), exitCode: .ok)
-        }
-        switch await engine.archiveAccount(alias: entry.account.alias, confirmed: command.options.confirm) {
-        case .archived(let archived):
-            let refreshed = (await roster()).entries.first(where: { $0.account.alias == archived.alias }) ?? entry
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(refreshed, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(), draining: await store.currentDrainingAliases())), exitCode: .ok)
-        case .confirmationRequired:
-            return confirmationRequired(command: command.canonicalName, action: "archive")
-        case .accountUnavailable:
-            return missingAccount(command: command.canonicalName)
-        }
-    }
-
-    private func accountRestore(target: String, command: AgentCLICommand) async -> AgentCLIResult {
-        let accountRoster = await roster()
-        guard let entry = accountRoster.resolve(target) else { return missingAccount(command: command.canonicalName) }
-        if command.options.dryRun {
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object(["ref": .string(entry.reference), "wouldRestore": .bool(entry.account.isArchived)])), exitCode: .ok)
-        }
-        guard let restored = await engine.restoreAccount(alias: entry.account.alias) else { return missingAccount(command: command.canonicalName) }
-        let refreshed = (await roster()).entries.first(where: { $0.account.alias == restored.alias }) ?? entry
-        return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(refreshed, activeAlias: await store.activeAlias(), stickyAlias: await store.stickyAlias(), draining: await store.currentDrainingAliases())), exitCode: .ok)
-    }
-
-    private func accountRemove(target: String, command: AgentCLICommand) async -> AgentCLIResult {
-        let accountRoster = await roster()
-        guard let entry = accountRoster.resolve(target) else { return missingAccount(command: command.canonicalName) }
-        if !command.options.confirm && !command.options.dryRun {
-            return confirmationRequired(command: command.canonicalName, action: "remove")
-        }
-        if command.options.dryRun {
-            let removable = StandaloneAccountRemoval.ownsCredentialSource(
-                entry.account,
-                supportDirectory: supportDir
-            )
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object([
-                "ref": .string(entry.reference),
-                "wouldRemove": .bool(false),
-                "wouldAttemptRemove": .bool(removable),
-                "externalCredentialOwner": .bool(!removable),
-                "impactKnown": .bool(false),
-            ])), exitCode: .ok)
-        }
-        switch await engine.removeStandaloneAccount(alias: entry.account.alias) {
-        case .removed(let homeCount):
-            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: .object([
-                "ref": .string(entry.reference),
-                "removed": .bool(true),
-                "retiredStandaloneLogins": .integer(homeCount),
-            ])), exitCode: .ok)
-        case .accountUnavailable:
-            return missingAccount(command: command.canonicalName)
-        case .externalCredentialOwner:
-            return AgentCLIResult(
-                envelope: .failure(
-                    command: command.canonicalName,
-                    code: "external_credential_owner",
-                    message: "account credentials are external or their owner is unverified; archive it locally or remove it through the owning login"
-                ),
-                exitCode: .data
-            )
-        case .sourceUnavailable:
-            return AgentCLIResult(
-                envelope: .failure(
-                    command: command.canonicalName,
-                    code: "source_unavailable",
-                    message: "standalone credential source could not be verified; nothing was removed"
-                ),
-                exitCode: .data
-            )
-        case .failed:
-            return AgentCLIResult(envelope: .failure(command: command.canonicalName, code: "remove_failed", message: "account could not be removed"), exitCode: .software)
+        do {
+            try await gatewayAccounts.setDisabled(!enabled, alias: entry.account.alias)
+            let refreshed = (await roster()).entries.first { $0.reference == entry.reference }
+            guard let refreshed, refreshed.account.routingEnabled == enabled else { throw GatewayError.invalidResponse }
+            return AgentCLIResult(envelope: .success(command: command.canonicalName, data: accountView(refreshed)), exitCode: .ok)
+        } catch {
+            return AgentCLIResult(envelope: .failure(command: command.canonicalName,
+                code: "gateway_control_unavailable", message: "Gateway routing change could not be verified"),
+                exitCode: .unavailable)
         }
     }
 
@@ -1697,16 +1151,10 @@ public struct AgentCLI: Sendable {
     }
 
     private func quotaReport(_ command: AgentCLICommand) async throws -> AgentCLIResult {
-        let accounts = gatewayAccounts == nil
-            ? await hydratedManagedAccounts(await store.activeAccounts())
-            : await gatewayAccounts?.all() ?? []
+        let accounts = await gatewayAccounts.all()
         let service = QuotaReportService(usageService: usageService, resetService: resetService)
-        let activeAlias = gatewayAccounts == nil ? await store.activeAlias() : nil
-        let report = try await service.fetch(accounts: accounts, activeAlias: activeAlias)
+        let report = try await service.fetch(accounts: accounts, activeAlias: nil)
         let reportOrder = accounts.sorted { lhs, rhs in
-            let lhsActive = activeAlias.map { lhs.alias.caseInsensitiveCompare($0) == .orderedSame } ?? false
-            let rhsActive = activeAlias.map { rhs.alias.caseInsensitiveCompare($0) == .orderedSame } ?? false
-            if lhsActive != rhsActive { return lhsActive }
             let l = lhs.alias.lowercased(); let r = rhs.alias.lowercased()
             if l != r { return l < r }
             return lhs.alias < rhs.alias
@@ -1714,36 +1162,16 @@ public struct AgentCLI: Sendable {
         let fetchedAt = Date()
         for (account, accountReport) in zip(reportOrder, report.accounts) where accountReport.usageStatus == .ok && !accountReport.windows.isEmpty {
             let usageWindows = accountReport.windows.map(UsageWindow.init)
-            if let gatewayAccounts {
-                await gatewayAccounts.observe(account, windows: usageWindows)
-                var observed = account
-                observed.usage = usageWindows
-                await warmupService.observeUsage(for: observed, now: fetchedAt)
-                continue
-            }
-            await store.updateUsage(account.alias, windows: usageWindows)
-            if let updated = await store.account(account.alias) {
-                await warmupService.observeUsage(for: updated, now: fetchedAt)
-            }
+            await gatewayAccounts.observe(account, windows: usageWindows)
+            var observed = account
+            observed.usage = usageWindows
+            await warmupService.observeUsage(for: observed, now: fetchedAt)
         }
-        if gatewayAccounts == nil { _ = await store.expireCooldowns(now: fetchedAt) }
         let privateValues = Set(accounts.flatMap { [$0.email, $0.accountID, $0.accessToken, $0.refreshToken, $0.idToken] })
         let rosterEntries = await roster().entries
         let reportRefs = reportOrder.compactMap { account in rosterEntries.first(where: { $0.account.alias == account.alias })?.reference }
         let data = sanitizedQuotaData(report, privateValues: privateValues, refs: reportRefs)
         return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
-    }
-
-    private func hydratedManagedAccounts(_ accounts: [Account]) async -> [Account] {
-        var hydratedAccounts = accounts
-        for index in hydratedAccounts.indices {
-            let account = hydratedAccounts[index]
-            guard account.managedHomePath != nil || account.credentialSource?.kind == .managedHome else { continue }
-            if let hydrated = await store.hydrateFromManagedHome(account.alias) {
-                hydratedAccounts[index] = hydrated
-            }
-        }
-        return hydratedAccounts
     }
 
     private func sanitizedQuotaData(_ report: CodexQuotaReport, privateValues: Set<String>, refs: [String]) -> AgentCLIJSONValue {
@@ -1792,13 +1220,14 @@ public struct AgentCLI: Sendable {
     }
 
     private func warmupAll(_ command: AgentCLICommand) async -> AgentCLIResult {
-        let accountRoster = await roster()
-        let activeEntries = accountRoster.entries.filter { !$0.account.isArchived }
-        let settings = await settingsStore.get()
-        let runtimeURL = await runtimeURLCandidate(settings: settings)
         if !command.options.confirm && !command.options.dryRun {
             return confirmationRequired(command: command.canonicalName, action: "run warm-up")
         }
+        let accountRoster = await roster()
+        guard gatewayAccounts.isRosterAvailable else { return warmupRosterUnavailable(command) }
+        let activeEntries = accountRoster.entries.filter { !$0.account.isArchived }
+        let settings = await settingsStore.get()
+        let runtimeURL = await runtimeURLCandidate(settings: settings)
         guard Self.isUsableLoopback(runtimeURL) else {
             let reports = activeEntries.map { entry in
                 AgentCLIJSONValue.object(["ref": .string(entry.reference), "status": .string("skippedProxyUnavailable")])
@@ -1816,8 +1245,9 @@ public struct AgentCLI: Sendable {
             return AgentCLIResult(envelope: .failure(command: command.canonicalName, code: "runtime_unavailable", message: "running loopback proxy is required for warm-up", data: data), exitCode: .unavailable)
         }
         if command.options.dryRun {
-            let observed = await gatewayAccounts?.refreshUsage(using: usageService)
-            let observations = Dictionary(uniqueKeysWithValues: (observed ?? []).map { ($0.alias, $0) })
+            let observed = await gatewayAccounts.refreshUsage(using: usageService)
+            guard gatewayAccounts.isRosterAvailable else { return warmupRosterUnavailable(command) }
+            let observations = Dictionary(uniqueKeysWithValues: observed.map { ($0.alias, $0) })
             let eligible = activeEntries.filter {
                 let account = observations[$0.account.alias] ?? $0.account
                 return AppEngine.quotaWarmupEligible(account, settings: settings)
@@ -1843,13 +1273,13 @@ public struct AgentCLI: Sendable {
 
         let report = await HeadlessWarmup.run(
             proxyURL: runtimeURL,
-            store: store,
             settings: settings,
             warmupService: warmupService,
             gatewayAccounts: gatewayAccounts,
             usageService: usageService,
-            gatewayRoster: gatewayAccounts == nil ? nil : activeEntries.map(\.account)
+            gatewayRoster: activeEntries.map(\.account)
         )
+        if report.status == .rosterUnavailable { return warmupRosterUnavailable(command) }
         let statuses = report.accounts
         let reports = activeEntries.enumerated().map { index, entry in
             let status = index < statuses.count ? statuses[index].status.rawValue : "skipped"
@@ -1881,6 +1311,7 @@ public struct AgentCLI: Sendable {
     /// shared interprocess lock.
     private func warmupAccount(target: String, command: AgentCLICommand) async -> AgentCLIResult {
         let accountRoster = await roster()
+        guard gatewayAccounts.isRosterAvailable else { return warmupRosterUnavailable(command) }
         guard let entry = accountRoster.resolve(target), !entry.account.isArchived else {
             return missingAccount(command: command.canonicalName)
         }
@@ -1915,7 +1346,8 @@ public struct AgentCLI: Sendable {
         }
 
         if command.options.dryRun {
-            let observed = await gatewayAccounts?.refreshUsage(using: usageService, aliases: [entry.account.alias]).first
+            let observed = await gatewayAccounts.refreshUsage(using: usageService, aliases: [entry.account.alias]).first
+            guard gatewayAccounts.isRosterAvailable else { return warmupRosterUnavailable(command) }
             let account = observed ?? entry.account
             let eligible = AppEngine.quotaWarmupEligible(account, settings: settings)
                 && QuotaWarmupService.usageAllowsWarmup(account)
@@ -1931,17 +1363,16 @@ public struct AgentCLI: Sendable {
             return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
         }
 
-        if gatewayAccounts == nil { _ = await store.expireCooldowns() }
         let report = await HeadlessWarmup.run(
             proxyURL: runtimeURL,
-            store: store,
             settings: settings,
             warmupService: warmupService,
             targetAliases: [entry.account.alias],
             gatewayAccounts: gatewayAccounts,
             usageService: usageService,
-            gatewayRoster: gatewayAccounts == nil ? nil : [entry.account]
+            gatewayRoster: [entry.account]
         )
+        if report.status == .rosterUnavailable { return warmupRosterUnavailable(command) }
         let accountStatus = report.accounts.first?.status.rawValue ?? "skipped"
         let data: AgentCLIJSONValue = .object([
             "status": .string(report.status.rawValue),
@@ -1968,6 +1399,18 @@ public struct AgentCLI: Sendable {
             )
         }
         return AgentCLIResult(envelope: .success(command: command.canonicalName, data: data), exitCode: .ok)
+    }
+
+    private func warmupRosterUnavailable(_ command: AgentCLICommand) -> AgentCLIResult {
+        AgentCLIResult(
+            envelope: .failure(
+                command: command.canonicalName,
+                code: "gateway_roster_unavailable",
+                message: "The gateway account roster is unavailable. Check whether the gateway is disabled or legacy migration recovery is required.",
+                data: .object(["status": .string(HeadlessWarmupStatus.rosterUnavailable.rawValue)])
+            ),
+            exitCode: .unavailable
+        )
     }
 
     private func resetStatus(_ command: AgentCLICommand) async -> AgentCLIResult {

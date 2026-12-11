@@ -9,16 +9,16 @@ import XCTest
 final class GatewaySupervisorTests: XCTestCase {
     nonisolated private static let fakeHash = "$2a$10$" + String(repeating: "a", count: 53)
 
-    func testLegacyExternalSettingsDefaultToDisabledEmbeddedGateway() throws {
+    func testLegacyExternalSettingsDefaultToEnabledEmbeddedGateway() throws {
         let directory = try temporaryDirectory()
         let file = directory.appendingPathComponent("settings.json")
         try Data(#"{"endpoint":"https://former.example","allowsRemote":true,"pollSeconds":45}"#.utf8).write(to: file)
         let store = GatewaySettingsStore(url: file)
         let migrated = try XCTUnwrap(store.load())
-        XCTAssertFalse(migrated.embeddedGatewayEnabled)
+        XCTAssertTrue(migrated.embeddedGatewayEnabled)
         XCTAssertEqual(migrated.port, 58_433)
         XCTAssertEqual(migrated.pollSeconds, 45)
-        XCTAssertEqual(migrated.engine, .legacy)
+        XCTAssertEqual(migrated.schemaVersion, 2)
         XCTAssertEqual(migrated.routing, GatewayRoutingOptions())
         XCTAssertEqual(migrated.connection.endpoint, "http://127.0.0.1:58433")
     }
@@ -59,7 +59,7 @@ final class GatewaySupervisorTests: XCTestCase {
         )
         customRouting.requestRetry = 42
         customRouting.maxRetryInterval = 999
-        var settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 59_111, pollSeconds: 60, engine: .gateway)
+        var settings = EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 59_111, pollSeconds: 60)
         settings.routing = customRouting
         try store.save(settings)
 
@@ -334,6 +334,49 @@ final class GatewaySupervisorTests: XCTestCase {
         XCTAssertNil(pid)
         XCTAssertEqual(keys.writes, 0)
         XCTAssertEqual(keys.clientWrites, 0)
+    }
+
+    func testConfiguredFrontDoorCollisionFailsBeforeGatewayLaunch() async throws {
+        let directory = try temporaryDirectory()
+        let keys = TestGatewayKeys()
+        let supervisor = try fixtureSupervisor(directory.appendingPathComponent("Gateway"), keys: keys)
+        addTeardownBlock { await supervisor.stop() }
+        let port = try freePort()
+        await supervisor.configure(EmbeddedGatewaySettings(port: port), proxyPort: port)
+
+        try await eventually { await supervisor.runtime.phase == .crashed }
+        let runtime = await supervisor.runtime
+        let pid = await supervisor.processIdentifier
+        XCTAssertTrue(runtime.lastError?.contains("front-door proxy port") == true)
+        XCTAssertNil(pid)
+        XCTAssertEqual(keys.writes, 0)
+    }
+
+    func testUnreadableJournalAppearingDuringBackoffPreventsGatewayRestart() async throws {
+        let directory = try temporaryDirectory()
+        let gateway = directory.appendingPathComponent("Gateway", isDirectory: true)
+        let supervisor = try fixtureSupervisor(gateway, keys: TestGatewayKeys(), backoff: .seconds(1))
+        addTeardownBlock { await supervisor.stop() }
+        await supervisor.configure(EmbeddedGatewaySettings(port: try freePort()))
+        try await eventually { await supervisor.runtime.phase == .running }
+        let firstPID = await supervisor.processIdentifier
+        XCTAssertEqual(kill(try XCTUnwrap(firstPID), SIGKILL), 0)
+        try await eventually { await supervisor.runtime.phase == .crashed }
+
+        let cutover = directory.appendingPathComponent("Cutover", isDirectory: true)
+        try FileManager.default.createDirectory(at: cutover, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let journal = cutover.appendingPathComponent("journal.json")
+        try Data("{".utf8).write(to: journal)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journal.path)
+        XCTAssertEqual(LocalProxyLifecycle.legacyJournalStatus(in: directory), .unreadable)
+
+        try await eventually { await supervisor.runtime.phase == .stopped }
+        let runtime = await supervisor.runtime
+        let pid = await supervisor.processIdentifier
+        XCTAssertNil(pid)
+        XCTAssertEqual(runtime.lastError, LocalProxyLifecycleError.journalUnavailable.localizedDescription)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: GatewayInstance.file(in: gateway).path))
     }
 
     func testConsecutiveUnreachableProbesDisableProxyTargetAndRestartWedgedChild() async throws {
@@ -969,7 +1012,6 @@ final class GatewaySupervisorTests: XCTestCase {
         let settings = EmbeddedGatewaySettings(
             embeddedGatewayEnabled: true,
             port: port,
-            engine: .gateway,
             routing: GatewayRoutingOptions(
                 strategy: .weightedRoundRobin,
                 sessionAffinity: true,
@@ -1056,10 +1098,9 @@ final class GatewaySupervisorTests: XCTestCase {
             upstream: DispatcherUpstream(baseURL: "invalid"),
             codexSlugs: CodexCatalogSlugCache(loader: { ["gpt-5.4"] })
         )
-        let proxy = ProxyServer(store: AccountStore(url: directory.appendingPathComponent("empty-accounts.json")),
-                                config: proxyConfig,
+        let proxy = ProxyServer(config: proxyConfig,
                                 settingsProvider: { .default }, gatewaySupervisor: supervisor,
-                                gatewaySettings: store, gatewaySelected: true)
+                                gatewaySettings: store)
         addTeardownBlock { await proxy.stop() }
         try await proxy.start()
         let boundProxyPort = await proxy.port()
@@ -1090,7 +1131,7 @@ final class GatewaySupervisorTests: XCTestCase {
 
         await proxy.stop()
         XCTAssertFalse(canConnectLoopback(port: proxyPort))
-        print("Gateway cutover smoke: proxy test port closed, catalog 200 byte-for-byte, no-credential Responses \(proxyStatus) byte-for-byte")
+        print("Gateway smoke: proxy test port closed, catalog 200 byte-for-byte, no-credential Responses \(proxyStatus) byte-for-byte")
         session.invalidateAndCancel()
         await supervisor.stop()
         XCTAssertEqual(kill(try XCTUnwrap(pid), 0), -1)
@@ -1258,7 +1299,6 @@ final class GatewaySupervisorTests: XCTestCase {
         var settings = EmbeddedGatewaySettings(
             embeddedGatewayEnabled: true,
             port: port,
-            engine: .gateway,
             routing: GatewayRoutingOptions(
                 strategy: .weightedRoundRobin,
                 sessionAffinity: true,

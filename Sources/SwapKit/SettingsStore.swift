@@ -129,7 +129,7 @@ public actor SettingsStore {
         (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
     }
 
-    private static func readSettings(from url: URL) -> Settings? {
+    static func readSettings(from url: URL) -> Settings? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONDecoder().decode(Settings.self, from: data)
     }

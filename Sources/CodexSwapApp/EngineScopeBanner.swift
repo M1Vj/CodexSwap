@@ -1,38 +1,52 @@
 import SwiftUI
 
-/// Explains which routing engine a control affects without hiding it.
+/// Explains why a gateway-backed surface is inert and links to Gateway settings.
 struct EngineScopeBanner: View {
-    let copy: EngineScopeBannerCopy
-    var onAction: ((EngineScopeAction) -> Void)?
+    let model: EngineScopeBannerModel?
+    let openGateway: () -> Void
+
+    init(surface: EngineScopeSurface, embeddedGatewayEnabled: Bool, openGateway: @escaping () -> Void) {
+        self.init(
+            model: EngineScopePresentation.banner(for: surface, embeddedGatewayEnabled: embeddedGatewayEnabled),
+            openGateway: openGateway
+        )
+    }
+
+    init(model: EngineScopeBannerModel?, openGateway: @escaping () -> Void) {
+        self.model = model
+        self.openGateway = openGateway
+    }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: copy.systemImage)
-                    .foregroundStyle(Color.accentColor)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(copy.title)
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text(copy.message)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+        if let model {
+            HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: model.systemImage)
+                        .foregroundStyle(Color.accentColor)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.title)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(model.message)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+                Spacer(minLength: 8)
+                if let action = model.action {
+                    Button(action.title, action: openGateway)
+                        .controlSize(.small)
                 }
             }
-            .accessibilityElement(children: .combine)
-            Spacer(minLength: 8)
-            if let action = copy.action, let onAction {
-                Button(action.title) { onAction(action) }
-                    .controlSize(.small)
-            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.08)))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(0.3), lineWidth: 1))
+            .accessibilityElement(children: .contain)
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.accentColor.opacity(0.3), lineWidth: 1))
-        .accessibilityElement(children: .contain)
     }
 }
 

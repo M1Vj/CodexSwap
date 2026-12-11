@@ -47,47 +47,6 @@ final class GatewayAccountImporterTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["01-valid.json"])
     }
 
-    func testGivenPlanWhenCutoverIsAbsentOrMismatchedThenApplyRefusesBeforeWriting() throws {
-        let setup = try externalFixture()
-        let plan = try setup.importer.plan(.external(setup.source))
-        XCTAssertThrowsError(try setup.importer.apply(plan)) { XCTAssertEqual($0 as? GatewayImportError, .cutoverRequired) }
-        let bad = GatewayAccountImporter.CutoverContext(stoppedSource: .codexswap, stoppedGatewayDataDirectory: setup.gateway)
-        XCTAssertThrowsError(try setup.importer.apply(plan, cutover: bad)) {
-            XCTAssertEqual($0 as? GatewayImportError, .cutoverRequired)
-        }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: setup.gateway.path))
-    }
-
-    func testGivenCutoverWhenApplyingThenPublishesExactBytesAt0600AndRepeatIsIdempotent() throws {
-        let setup = try externalFixture()
-        let source = GatewayAccountImporter.Source.external(setup.source)
-        let plan = try setup.importer.plan(source)
-        let cutover = GatewayAccountImporter.CutoverContext(stoppedSource: source, stoppedGatewayDataDirectory: setup.gateway)
-        XCTAssertEqual(try setup.importer.apply(plan, cutover: cutover), 1)
-        let directory = setup.gateway.appendingPathComponent("auth")
-        let file = directory.appendingPathComponent("01-valid.json")
-        let original = setup.source.appendingPathComponent("01-valid.json")
-        XCTAssertEqual(try Data(contentsOf: file), try Data(contentsOf: original))
-        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
-        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
-        XCTAssertEqual(try setup.importer.apply(plan, cutover: cutover), 0)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["01-valid.json"])
-        XCTAssertEqual(try setup.importer.plan(source).report.accounts.first?.disposition, .alreadyPresent)
-    }
-
-    func testGivenCredentialRotationWhenApplyingPriorPlanThenRejectsWithoutWriting() throws {
-        let setup = try externalFixture()
-        let source = GatewayAccountImporter.Source.external(setup.source)
-        let plan = try setup.importer.plan(source)
-        try put(credential("updated@example.test"), "01-valid.json", in: setup.source)
-        let cutover = GatewayAccountImporter.CutoverContext(stoppedSource: source, stoppedGatewayDataDirectory: setup.gateway)
-        XCTAssertThrowsError(try setup.importer.apply(plan, cutover: cutover)) {
-            XCTAssertEqual($0 as? GatewayImportError, .planChanged)
-            XCTAssertFalse($0.localizedDescription.contains(secret))
-        }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: setup.gateway.path))
-    }
-
     func testGivenGatewayImportArgumentsWhenDryRunIsExplicitThenCLIEmitsSchemaV1WithoutWrites() async throws {
         let setup = try externalFixture()
         let args = ["agent", "gateway", "import", "--dry-run", "--source", "external:" + setup.source.path, "--json"]
@@ -138,7 +97,7 @@ final class GatewayAccountImporterTests: XCTestCase {
         XCTAssertEqual(plan.report.accounts.first?.email, "dated@example.test")
     }
 
-    func testGivenCodexBarWorkspaceAccountWhenPlanningAndApplyingThenPreservesWorkspaceAccountID() throws {
+    func testGivenCodexBarWorkspaceAccountWhenPlanningThenAcceptsWorkspaceAccountID() throws {
         let directory = try fixtureDirectory()
         let file = directory.appendingPathComponent("accounts.json")
         let gateway = directory.appendingPathComponent("Gateway")
@@ -182,18 +141,7 @@ final class GatewayAccountImporterTests: XCTestCase {
         let plan = try importer.plan(.codexswap)
         XCTAssertEqual(plan.report.accounts.map(\.disposition), [.ready, .skipped])
         XCTAssertEqual(plan.report.accounts.last?.reason, "invalidOAuthCredentials")
-        XCTAssertEqual(plan.cutoverEntries.count, 1)
-        XCTAssertEqual(plan.cutoverEntries.first?.codexID, "acct-personal")
-
-        let cutover = GatewayAccountImporter.CutoverContext(stoppedSource: .codexswap, stoppedGatewayDataDirectory: gateway)
-        XCTAssertEqual(try importer.apply(plan, cutover: cutover), 1)
-        let entryName = try XCTUnwrap(plan.cutoverEntries.first?.name)
-        let written = try Data(contentsOf: gateway.appendingPathComponent("auth").appendingPathComponent(entryName))
-        let record = try XCTUnwrap(JSONSerialization.jsonObject(with: written) as? [String: Any])
-        XCTAssertEqual(record["type"] as? String, "codex")
-        XCTAssertEqual(record["account_id"] as? String, "ws-selected-team")
-        XCTAssertEqual(record["access_token"] as? String, jwt)
-        XCTAssertEqual(record["refresh_token"] as? String, "fixture-refresh")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: gateway.path))
     }
 
     func testGivenExternalAuthDirWithDuplicateCodexIDWhenPlanningThenMarksBothConflictDuplicateAccount() throws {
@@ -224,8 +172,7 @@ final class GatewayAccountImporterTests: XCTestCase {
         let plan = try importer.plan(.external(source))
         XCTAssertEqual(plan.report.accounts.map(\.disposition), [.conflict, .conflict, .ready])
         XCTAssertEqual(plan.report.accounts.prefix(2).map(\.reason), ["duplicateAccount", "duplicateAccount"])
-        XCTAssertEqual(plan.cutoverEntries.count, 1)
-        XCTAssertEqual(plan.cutoverEntries.first?.codexID, "acct-unique")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: gateway.path))
     }
 
     func testGivenCodexSwapStoreWithDuplicateCodexIDAcrossWorkspacesWhenPlanningThenMarksBothConflictDuplicateAccount() throws {
@@ -257,7 +204,7 @@ final class GatewayAccountImporterTests: XCTestCase {
         let plan = try importer.plan(.codexswap)
         XCTAssertEqual(plan.report.accounts.map(\.disposition), [.conflict, .conflict])
         XCTAssertEqual(plan.report.accounts.map(\.reason), ["duplicateAccount", "duplicateAccount"])
-        XCTAssertTrue(plan.cutoverEntries.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: gateway.path))
     }
 
     func testGivenLegacyGeminiFileWhenPlanningThenSkipsWithUnsupportedGatewayProviderWhileAllowingSupportedAndPluginProviders() throws {
@@ -315,10 +262,6 @@ final class GatewayAccountImporterTests: XCTestCase {
             ["gemini-cli", "vertex", "antigravity", "codex"]
         )
         XCTAssertEqual(defaultPlan.report.accounts[6].reason, "unknownProvider")
-        XCTAssertEqual(
-            defaultPlan.cutoverEntries.map(\.name),
-            ["03-gemini-cli.json", "04-vertex.json", "05-antigravity.json", "06-codex.json"]
-        )
         XCTAssertFalse(String(decoding: try JSONEncoder().encode(defaultPlan.report), as: UTF8.self).contains(secret))
 
         let pluginImporter = GatewayAccountImporter(
@@ -342,10 +285,6 @@ final class GatewayAccountImporterTests: XCTestCase {
         XCTAssertEqual(pluginPlan.report.accounts[6].provider, "custom-plugin")
         XCTAssertEqual(pluginPlan.report.accounts[6].email, "plugin@example.test")
         XCTAssertNil(pluginPlan.report.accounts[6].reason)
-        XCTAssertEqual(
-            pluginPlan.cutoverEntries.map(\.name),
-            ["03-gemini-cli.json", "04-vertex.json", "05-antigravity.json", "06-codex.json", "07-custom-plugin.json"]
-        )
     }
 
     private func externalFixture() throws -> (source: URL, gateway: URL, importer: GatewayAccountImporter) {

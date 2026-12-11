@@ -45,21 +45,27 @@ These files may contain displaced Codex configuration and should not be shared p
 
 ## No accounts appear
 
-For CodexBar-managed accounts, open CodexBar and use **Add Account** there. Return to **Settings → Accounts** in CodexSwap; the roster is watched automatically. Choose **Rescan Accounts** if the account does not appear.
+Accounts sign in through the embedded gateway. Choose **Providers → Add Account** from the menu bar, or **Add Account** in **Settings → Accounts**, pick the provider, and finish the browser sign-in. The account appears once the gateway confirms the credential. If **Add Account** is missing or disabled, open **Settings → Gateway → Overview** and confirm **Run embedded gateway** is on and the gateway is running.
 
-Without CodexBar, choose **Add Standalone…**, finish the Terminal login, then rescan. Each attempt uses a fresh private home; only a successful login with a valid account credential is imported. Keep the home shown by the launcher for that account's native lifecycle. Do not copy an `auth.json` file into an issue or support message.
+For CodexBar-managed accounts, open CodexBar and use **Add Account** there. Return to **Settings → Accounts** in CodexSwap; the roster is watched automatically. Do not copy an `auth.json` file into an issue or support message.
 
 An unreadable or malformed CodexBar roster is not treated as an empty account list. CodexSwap preserves its existing managed accounts until it can read a valid snapshot. An explicitly valid empty roster still reflects removal through CodexBar.
 
-**Remove** is available only for a CodexSwap-owned isolated standalone home. It retires every completed standalone home for the same stable account ID before removing the store row, so an older duplicate login cannot reappear on rescan. CodexSwap refuses removal when CodexBar, normal Codex, or a legacy bundle also owns that identity; use the owning app or choose **Archive** for a durable local routing hide.
+**Remove** is available only for a CodexSwap-owned isolated standalone home. It retires every completed standalone home for the same stable account ID before removing the store row, so an older duplicate login cannot reappear later. CodexSwap refuses removal when CodexBar, normal Codex, or a legacy bundle also owns that identity; use the owning app or choose **Archive** for a durable local routing hide.
 
 ## An account says sign-in is required
 
-Check the error in the application that owns the account. For a CodexBar-managed account, use CodexBar. A stored authentication flag alone does not prove a fresh provider revocation. For an isolated standalone account, use its exact Codex home, or explicitly complete a new **Add Standalone…** login and rescan. An unscoped `codex login` targets the normal native home instead. Removing an account from CodexSwap does not revoke its OpenAI session.
+Check the error in the application that owns the account. For a CodexBar-managed account, use CodexBar. A stored authentication flag alone does not prove a fresh provider revocation. For an account added through the embedded gateway, sign in again with **Providers → Add Account** and the same provider; CodexSwap reconciles the new credential with the existing account. For an older isolated standalone account, use its exact Codex home. An unscoped `codex login` targets the normal native home instead. Removing an account from CodexSwap does not revoke its OpenAI session.
 
 Do not migrate existing CodexBar accounts to standalone login expecting a guaranteed cure. Separate homes prevent shared-login replacement but do not implement background renewal. Re-adding an identity already managed by CodexBar does not silently transfer its ownership to CodexSwap.
 
-If the account still works through its owner, choose **Rescan Accounts**. CodexSwap verifies blocked accounts against the read-only usage endpoint using that same source. A successful check can clear a stale sign-in flag even when the token's expiry has not increased. A failed check leaves the flag intact; a concurrent sign-out, pause, removal, or credential change prevents an older check from re-enabling the account. This does not refresh or repair a revoked session.
+If the account still works through its owner, choose **Verify Credential** on the account in **Settings → Accounts** so the embedded gateway checks it with its provider. A failed check leaves the sign-in flag intact. Verification does not refresh or repair a revoked session.
+
+## Gateway recovery says the migration journal could not be verified
+
+An earlier build recorded its engine migration in `~/Library/Application Support/CodexSwap/Cutover/journal.json`. CodexSwap blocks the embedded gateway when that file exists but cannot be read or validated. A previous build cannot read a damaged journal either, so reopening it does not help.
+
+Open **Settings → Gateway → Overview** and choose **Reveal Journal**. Confirm that your user owns the `Cutover` folder, that the folder has private `700` permissions, and that `journal.json` is a regular file you own with owner-only `600` permissions, not a symbolic link or hard-linked copy. If the file itself is damaged, restore it from a backup. Keep the journal and its `Cutover/retired-…` credential archives in place, then reopen CodexSwap. See [Recover an interrupted migration](CLIPROXYAPI-GATEWAY.md#recover-an-interrupted-migration) for the other journal states.
 
 ## Manual warm-up fails from the menu bar
 
@@ -86,7 +92,7 @@ CodexSwap does not refresh imported OAuth sessions or write their source auth fi
 
 If the owner has not supplied a usable update, the proxy may use an eligible alternative within the request's account scope. A targeted warm-up never changes accounts. When no alternative is available, the proxy returns HTTP 503 rather than declaring the account signed out. This does not mean your account was removed or its session was revoked.
 
-Open the account through its existing owner so native Codex can renew it. Use **Rescan Accounts** to update older imports with source information. If the owner itself reports a revoked session, sign in there once and rescan. Do not copy auth files between homes, repeatedly force refresh, or start extra Codex processes against the same home as a workaround.
+Open the account through its existing owner so native Codex can renew it. If the owner itself reports a revoked session, sign in there once, or sign in again through **Providers → Add Account** for an account the embedded gateway owns. Do not copy auth files between homes, repeatedly force refresh, or start extra Codex processes against the same home as a workaround.
 
 Automatic renewal still belongs to the owner; the proxy does not create a background login process. See [the credential ownership investigation](AUTH-OWNERSHIP-INVESTIGATION.md) for the verified defect, upstream evidence, and remaining limits.
 

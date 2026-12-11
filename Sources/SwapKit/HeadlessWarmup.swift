@@ -2,6 +2,7 @@ import Foundation
 
 public enum HeadlessWarmupStatus: String, Codable, Sendable, Equatable {
     case ok
+    case rosterUnavailable
     case proxyUnavailable
     case failed
 }
@@ -82,49 +83,41 @@ public enum HeadlessWarmupReportJSON {
 public enum HeadlessWarmup {
     public static func run(
         proxyURL: URL?,
-        store: AccountStore = AccountStore(),
         settings: Settings = .default,
         warmupService: QuotaWarmupService = QuotaWarmupService(),
         targetAliases: Set<String>? = nil,
         now: Date = Date(),
-        gatewayAccounts: GatewayCodexAccounts? = nil,
+        gatewayAccounts: GatewayCodexAccounts,
         usageService: any UsageFetching = UsageClient(),
         gatewayRoster: [Account]? = nil
     ) async -> HeadlessWarmupReport {
-        // Keep archived rows out of both credential hydration and the operational
-        // warm-up roster. The service still defends this boundary for direct callers.
-        let gatewayAccounts = gatewayAccounts?.isSelected == true ? gatewayAccounts : nil
+        guard gatewayAccounts.isRosterAvailable else { return unavailableRosterReport(at: now) }
         let allAccounts: [Account]
-        if let gatewayAccounts {
-            if let proxyURL, isUsableProxyURL(proxyURL) {
-                let observed = await gatewayAccounts.refreshUsage(using: usageService, aliases: targetAliases)
-                if let gatewayRoster {
-                    let byID = Dictionary(uniqueKeysWithValues: observed.map { ($0.telemetryID, $0) })
-                    allAccounts = gatewayRoster.map { account in
-                        if let current = byID[account.telemetryID], current.alias == account.alias { return current }
-                        var unavailable = account
-                        unavailable.needsLogin = true
-                        unavailable.accessToken = ""
-                        unavailable.usage = []
-                        return unavailable
-                    }
-                } else {
-                    allAccounts = observed
+        if let proxyURL, isUsableProxyURL(proxyURL) {
+            let observed = await gatewayAccounts.refreshUsage(using: usageService, aliases: targetAliases)
+            if let gatewayRoster {
+                let byID = Dictionary(uniqueKeysWithValues: observed.map { ($0.telemetryID, $0) })
+                allAccounts = gatewayRoster.map { account in
+                    if let current = byID[account.telemetryID], current.alias == account.alias { return current }
+                    var unavailable = account
+                    unavailable.needsLogin = true
+                    unavailable.accessToken = ""
+                    unavailable.usage = []
+                    return unavailable
                 }
             } else {
-                allAccounts = await gatewayAccounts.all()
+                allAccounts = observed
             }
         } else {
-            _ = await store.expireCooldowns(now: now)
-            allAccounts = await store.activeAccounts()
+            allAccounts = await gatewayAccounts.all()
         }
-        let originalAccounts: [Account]
+        guard gatewayAccounts.isRosterAvailable else { return unavailableRosterReport(at: now) }
+        let accounts: [Account]
         if let targetAliases {
-            originalAccounts = allAccounts.filter { targetAliases.contains($0.alias) }
+            accounts = allAccounts.filter { targetAliases.contains($0.alias) }
         } else {
-            originalAccounts = allAccounts
+            accounts = allAccounts
         }
-        let accounts = gatewayAccounts == nil ? await hydrateManagedHomes(originalAccounts, store: store) : originalAccounts
         let aliases = safeAliases(for: accounts)
 
         guard let proxyURL, isUsableProxyURL(proxyURL) else {
@@ -143,11 +136,8 @@ public enum HeadlessWarmup {
             AppEngine.quotaWarmupEligible($0, settings: settings)
                 && QuotaWarmupService.usageAllowsWarmup($0)
         }
-        let recheck: QuotaWarmupService.AccountRecheck = { [store, settings, now] account in
-            let fresh = gatewayAccounts == nil
-                ? await store.hydrateFromManagedHome(account.alias)
-                : await gatewayAccounts?.account(account.alias)
-            guard let fresh, gatewayAccounts == nil || fresh.telemetryID == account.telemetryID else {
+        let recheck: QuotaWarmupService.AccountRecheck = { [settings, now] account in
+            guard let fresh = await gatewayAccounts.account(account.alias), fresh.telemetryID == account.telemetryID else {
                 return "account unavailable"
             }
             if let reason = QuotaWarmupService.skipReason(fresh, now: now) {
@@ -189,36 +179,25 @@ public enum HeadlessWarmup {
         )
     }
 
+    private static func unavailableRosterReport(at now: Date) -> HeadlessWarmupReport {
+        makeReport(status: .rosterUnavailable, startedAt: now, finishedAt: now, accounts: [])
+    }
+
     /// Convenience entry point for callers that should only use the handoff written by
     /// the menu-bar app. The URL is intentionally not inferred from settings or a new port.
     public static func runFromRuntimeHandoff(
-        store: AccountStore = AccountStore(),
         settings: Settings = .default,
         warmupService: QuotaWarmupService = QuotaWarmupService(),
         now: Date = Date(),
-        gatewayAccounts: GatewayCodexAccounts? = nil
+        gatewayAccounts: GatewayCodexAccounts
     ) async -> HeadlessWarmupReport {
         await run(
             proxyURL: RuntimeHandoff.readProxyURL(),
-            store: store,
             settings: settings,
             warmupService: warmupService,
             now: now,
             gatewayAccounts: gatewayAccounts
         )
-    }
-
-    private static func hydrateManagedHomes(_ accounts: [Account], store: AccountStore) async -> [Account] {
-        var hydrated: [Account] = []
-        hydrated.reserveCapacity(accounts.count)
-        for account in accounts {
-            if account.managedHomePath != nil, let current = await store.hydrateFromManagedHome(account.alias) {
-                hydrated.append(current)
-            } else {
-                hydrated.append(account)
-            }
-        }
-        return hydrated
     }
 
     private static func isUsableProxyURL(_ url: URL) -> Bool {

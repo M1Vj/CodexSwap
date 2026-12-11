@@ -16,7 +16,6 @@ struct GatewayProxyTarget: Sendable, CustomReflectable {
 }
 
 enum GatewayProxyRoute: Sendable {
-    case legacy
     case gateway(GatewayProxyTarget)
     case unavailable
 

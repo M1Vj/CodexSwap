@@ -112,63 +112,6 @@ final class StandaloneAccountImporterTests: XCTestCase {
         XCTAssertEqual(account.credentialSource?.path, newestHome.appendingPathComponent("auth.json").path)
     }
 
-    func testConfirmedRemovalQuarantinesEveryStandaloneHomeForAccountBeforeRescan() async throws {
-        let support = try makeTemporaryDirectory()
-        let homes = support.appendingPathComponent("standalone-homes", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: homes,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        let now = Date(timeIntervalSince1970: 1_700_000_000)
-
-        let olderHome = try makeHome(in: homes)
-        try writeBundle(
-            to: olderHome,
-            tokens: tokens(accountID: "same", email: "same@example.com", expiry: now.addingTimeInterval(600), marker: "old"),
-            marker: true
-        )
-        let newerHome = try makeHome(in: homes)
-        try writeBundle(
-            to: newerHome,
-            tokens: tokens(accountID: "same", email: "same@example.com", expiry: now.addingTimeInterval(3_600), marker: "new"),
-            marker: true
-        )
-        let otherHome = try makeHome(in: homes)
-        try writeBundle(
-            to: otherHome,
-            tokens: tokens(accountID: "other", email: "other@example.com", expiry: now.addingTimeInterval(3_600)),
-            marker: true
-        )
-
-        let account = try XCTUnwrap(
-            AccountImporter.standaloneCodexAuthAccounts(supportDirectory: support, now: now)
-                .first(where: { $0.accountID == "same" })
-        )
-        let store = AccountStore(url: support.appendingPathComponent("accounts.json"))
-        await store.upsert(account)
-        let engine = AppEngine(store: store, supportDir: support)
-
-        let result = await engine.removeStandaloneAccount(alias: account.alias, externalAccountIDs: [])
-        let storedAfterRemoval = await store.account(account.alias)
-
-        XCTAssertEqual(result, .removed(homeCount: 2))
-        XCTAssertNil(storedAfterRemoval)
-        let importedAfterRemoval = AccountImporter.standaloneCodexAuthAccounts(supportDirectory: support, now: now)
-        await engine.reconcileImportedAccounts(importedAfterRemoval)
-        let storedAfterRescan = await store.all()
-        XCTAssertEqual(importedAfterRemoval.map(\.accountID), ["other"])
-        XCTAssertNil(storedAfterRescan.first(where: { $0.accountID == "same" }))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: otherHome.appendingPathComponent("auth.json").path))
-
-        let quarantine = homes.appendingPathComponent(".removed", isDirectory: true)
-        let retainedHomes = try FileManager.default.contentsOfDirectory(at: quarantine, includingPropertiesForKeys: nil)
-        XCTAssertEqual(retainedHomes.count, 2)
-        XCTAssertTrue(retainedHomes.allSatisfy {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent("auth.json").path)
-        })
-    }
-
     func testRemovalChecksCredentialOwnerBeforeQuarantiningSelectedWorkspace() async throws {
         let support = try makeTemporaryDirectory()
         let homes = support.appendingPathComponent(CodexLoginLauncher.standaloneHomesDirectoryName, isDirectory: true)

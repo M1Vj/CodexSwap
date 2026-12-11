@@ -47,11 +47,6 @@ public struct GatewayConfiguration: Codable, Equatable, Sendable {
     }
 }
 
-public enum CodexRoutingEngine: String, Codable, Equatable, Sendable {
-    case legacy
-    case gateway
-}
-
 public enum GatewayRoutingStrategy: String, Codable, Equatable, CaseIterable, Sendable {
     case roundRobin = "round-robin"
     case fillFirst = "fill-first"
@@ -767,21 +762,27 @@ public struct GatewayModelRulesOptions: Codable, Equatable, Sendable {
 public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
     public static let defaultPort = 58_433
     public static let portRange = 1...65_535
+    fileprivate static let proxyPortKey = CodingUserInfoKey(rawValue: "frontDoorProxyPort")!
+
+    public static func nonCollidingDefaultPort(avoiding proxyPort: Int) -> Int {
+        proxyPort == defaultPort ? defaultPort + 1 : defaultPort
+    }
+
+    public func conflictsWithProxyPort(_ proxyPort: Int) -> Bool { port == proxyPort }
 
     public var embeddedGatewayEnabled: Bool
     public var port: Int
     public var pollSeconds: Int
-    public var engine: CodexRoutingEngine
+    public private(set) var schemaVersion = 2
     public var routing: GatewayRoutingOptions
     public var network: GatewayNetworkOptions
     public var providers: GatewayProviderOptions
     public var modelRules: GatewayModelRulesOptions
 
     public init(
-        embeddedGatewayEnabled: Bool = false,
+        embeddedGatewayEnabled: Bool = true,
         port: Int = Self.defaultPort,
         pollSeconds: Int = GatewayConfiguration.defaultPollSeconds,
-        engine: CodexRoutingEngine = .legacy,
         routing: GatewayRoutingOptions = .init(),
         network: GatewayNetworkOptions = .init(),
         providers: GatewayProviderOptions = .init(),
@@ -790,26 +791,41 @@ public struct EmbeddedGatewaySettings: Codable, Equatable, Sendable {
         self.embeddedGatewayEnabled = embeddedGatewayEnabled
         self.port = port
         self.pollSeconds = pollSeconds
-        self.engine = engine
         self.routing = routing.normalized()
         self.network = network.normalized()
         self.providers = providers.normalized()
         self.modelRules = modelRules.normalized()
     }
 
+    private enum LegacyCodingKeys: String, CodingKey { case engine }
+
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        let legacyValues = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        let version = try values.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        let wasGateway = (try? legacyValues.decodeIfPresent(String.self, forKey: .engine)) == "gateway"
+        let upgradesLegacyEngine = version < 2 && !wasGateway
+        let enabled = !upgradesLegacyEngine
+            ? try values.decodeIfPresent(Bool.self, forKey: .embeddedGatewayEnabled) ?? true
+            : true
+        let decodedPort = try values.decodeIfPresent(Int.self, forKey: .port)
+        var port = decodedPort ?? Self.defaultPort
+        if (upgradesLegacyEngine || decodedPort == nil),
+           let proxyPort = decoder.userInfo[Self.proxyPortKey] as? Int,
+           port == proxyPort, Self.portRange.contains(port) {
+            port = Self.nonCollidingDefaultPort(avoiding: proxyPort)
+        }
         self.init(
-            embeddedGatewayEnabled: try values.decodeIfPresent(Bool.self, forKey: .embeddedGatewayEnabled) ?? false,
-            port: try values.decodeIfPresent(Int.self, forKey: .port) ?? Self.defaultPort,
+            embeddedGatewayEnabled: enabled,
+            port: port,
             pollSeconds: try values.decodeIfPresent(Int.self, forKey: .pollSeconds)
                 ?? GatewayConfiguration.defaultPollSeconds,
-            engine: try values.decodeIfPresent(CodexRoutingEngine.self, forKey: .engine) ?? .legacy,
             routing: try values.decodeIfPresent(GatewayRoutingOptions.self, forKey: .routing) ?? .init(),
             network: (try? values.decodeIfPresent(GatewayNetworkOptions.self, forKey: .network)) ?? .init(),
             providers: (try? values.decodeIfPresent(GatewayProviderOptions.self, forKey: .providers)) ?? .init(),
             modelRules: (try? values.decodeIfPresent(GatewayModelRulesOptions.self, forKey: .modelRules)) ?? .init()
         )
+        schemaVersion = max(schemaVersion, version)
     }
 
     public var connection: GatewayConfiguration {
@@ -826,6 +842,10 @@ public struct GatewaySettingsStore: Sendable {
     }
 
     public func load() throws -> EmbeddedGatewaySettings? {
+        try load(avoidingProxyPort: nil)
+    }
+
+    public func load(avoidingProxyPort proxyPort: Int?) throws -> EmbeddedGatewaySettings? {
         let data: Data
         do {
             data = try Data(contentsOf: url)
@@ -834,25 +854,35 @@ public struct GatewaySettingsStore: Sendable {
         } catch {
             throw GatewayError.settingsUnavailable
         }
-        guard let configuration = try? JSONDecoder().decode(EmbeddedGatewaySettings.self, from: data),
+        let decoder = JSONDecoder()
+        decoder.userInfo[EmbeddedGatewaySettings.proxyPortKey] = proxyPort
+        guard let configuration = try? decoder.decode(EmbeddedGatewaySettings.self, from: data),
               EmbeddedGatewaySettings.portRange.contains(configuration.port) else {
             throw GatewayError.settingsUnavailable
         }
         return configuration
     }
 
+    public func loadOrDefault(avoidingProxyPort proxyPort: Int? = nil) throws -> EmbeddedGatewaySettings {
+        if let configuration = try load(avoidingProxyPort: proxyPort) { return configuration }
+        let port = proxyPort.map(EmbeddedGatewaySettings.nonCollidingDefaultPort(avoiding:))
+            ?? EmbeddedGatewaySettings.defaultPort
+        return EmbeddedGatewaySettings(port: port)
+    }
+
+    static func configuredProxyPort(in supportDirectory: URL) -> Int {
+        SettingsStore.readSettings(from: supportDirectory.appendingPathComponent("settings.json"))?.proxyPort
+            ?? Settings.defaultProxyPort
+    }
+
     public func save(_ configuration: EmbeddedGatewaySettings) throws {
         guard EmbeddedGatewaySettings.portRange.contains(configuration.port) else { throw GatewayError.invalidEndpoint }
-        let normalized = EmbeddedGatewaySettings(
-            embeddedGatewayEnabled: configuration.embeddedGatewayEnabled,
-            port: configuration.port,
-            pollSeconds: configuration.connection.pollingInterval,
-            engine: configuration.engine,
-            routing: configuration.routing.normalized(),
-            network: configuration.network.normalized(),
-            providers: configuration.providers.normalized(),
-            modelRules: configuration.modelRules.normalized()
-        )
+        var normalized = configuration
+        normalized.pollSeconds = configuration.connection.pollingInterval
+        normalized.routing = configuration.routing.normalized()
+        normalized.network = configuration.network.normalized()
+        normalized.providers = configuration.providers.normalized()
+        normalized.modelRules = configuration.modelRules.normalized()
         do {
             try FileManager.default.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true,

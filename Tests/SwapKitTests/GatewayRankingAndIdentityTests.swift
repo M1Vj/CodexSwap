@@ -276,56 +276,6 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
 
     // MARK: - Legacy AccountStore & AppEngine Ranking with Paused Accounts
 
-    func testLegacyAccountStoreAndAppEngineApplyRankingWithPausedAccountsAndExpectedEngine() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "paused-high", email: "p1@example.com", priority: 10, routingEnabled: false))
-        await store.upsert(Account(alias: "plus", email: "plus@example.com", priority: 5, routingEnabled: true))
-        await store.upsert(Account(alias: "team", email: "team@example.com", priority: 1, routingEnabled: true))
-        await store.upsert(Account(alias: "paused-alpha", email: "p2@example.com", priority: 2, routingEnabled: false))
-        await store.upsert(Account(alias: "paused-Beta", email: "p3@example.com", priority: 2, routingEnabled: false))
-        var archived = Account(alias: "archived-one", email: "arch@example.com", priority: 99, routingEnabled: false)
-        archived.archivedAt = Date()
-        await store.upsert(archived)
-
-        // Menu bar sends only routingEnabled aliases -> reorders enabled accounts and preserves
-        // paused accounts below in priority DESC, then case-insensitive alias order.
-        await store.applyRanking(["team", "plus"])
-        var all = await store.all().filter { !$0.isArchived }.sorted { $0.priority > $1.priority }
-        XCTAssertEqual(all.map(\.alias), ["team", "plus", "paused-high", "paused-alpha", "paused-Beta"])
-        XCTAssertEqual(all.map(\.priority), [5, 4, 3, 2, 1])
-
-        // Invalid partial / duplicate / unknown lists are rejected without mutating priorities.
-        await store.applyRanking(["plus"])
-        await store.applyRanking(["team", "team"])
-        await store.applyRanking(["team", "plus", "paused-high"])
-        await store.applyRanking(["team", "plus", "unknown"])
-        all = await store.all().filter { !$0.isArchived }.sorted { $0.priority > $1.priority }
-        XCTAssertEqual(all.map(\.alias), ["team", "plus", "paused-high", "paused-alpha", "paused-Beta"])
-        XCTAssertEqual(all.map(\.priority), [5, 4, 3, 2, 1])
-
-        // AppEngine in Legacy mode rejects mismatched expectedEngine without mutating,
-        // and cleanly delegates when expectedEngine matches `.legacy`.
-        let engine = AppEngine(
-            store: store,
-            settingsStore: SettingsStore(url: root.appendingPathComponent("settings.json")),
-            supportDir: root
-        )
-        let mismatchError = await engine.applyRanking(["plus", "team"], expectedEngine: .gateway)
-        XCTAssertNil(mismatchError)
-        all = await store.all().filter { !$0.isArchived }.sorted { $0.priority > $1.priority }
-        XCTAssertEqual(all.map(\.alias), ["team", "plus", "paused-high", "paused-alpha", "paused-Beta"])
-
-        let legacyError = await engine.applyRanking(["plus", "team"], expectedEngine: .legacy)
-        XCTAssertNil(legacyError)
-        all = await store.all().filter { !$0.isArchived }.sorted { $0.priority > $1.priority }
-        XCTAssertEqual(all.map(\.alias), ["plus", "team", "paused-high", "paused-alpha", "paused-Beta"])
-        XCTAssertEqual(all.map(\.priority), [5, 4, 3, 2, 1])
-    }
-
     // MARK: - GatewayCodexAccounts Dense Ranking & Reordering
 
     func testApplyRankingElevatesTeamAccountFromZeroToRankOneWithDensePrioritiesAndClearsAffinity() async throws {
@@ -1007,7 +957,7 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
             gatewayAccounts: gatewaySource
         )
 
-        let errorMessage = await engine.applyRanking(["beta", "alpha"], expectedEngine: .gateway)
+        let errorMessage = await engine.applyRanking(["beta", "alpha"])
         let message = try XCTUnwrap(errorMessage)
         XCTAssertTrue(message.contains("could not be rolled back"), "Got: \(message)")
         XCTAssertTrue(message.contains("alpha") && message.contains("beta"), "Got: \(message)")
@@ -1035,7 +985,7 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
                 gatewayAccounts: gatewaySource
             )
 
-            let errorMessage = await engine.applyRanking(["beta", "alpha"], expectedEngine: .gateway)
+            let errorMessage = await engine.applyRanking(["beta", "alpha"])
             XCTAssertNotNil(errorMessage)
 
             // Gateway is reachable and disk == live both say beta=2, alpha=2, yet beta was NOT restored to 1!
@@ -1119,7 +1069,7 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
                     throw GatewayError.unavailable
                 }
             }
-            let pinError = await engine.toggleStickyAccount("alpha", expectedEngine: .gateway)
+            let pinError = await engine.toggleStickyAccount("alpha")
             XCTAssertNotNil(pinError)
 
             // Clear fault hooks; disk == live both say alpha=3, yet read-only verification MUST stay false!
@@ -1152,7 +1102,7 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
             XCTAssertTrue(unlockedAfterRepair)
 
             // Now pin alpha cleanly, then fault unpin with apply-then-error + failed rollback.
-            let cleanPinErr = await engine.toggleStickyAccount("alpha", expectedEngine: .gateway)
+            let cleanPinErr = await engine.toggleStickyAccount("alpha")
             XCTAssertNil(cleanPinErr)
             await mock.setPostPersistHook { name, priority in
                 if name == "alpha.json" && priority == 1 {
@@ -1164,7 +1114,7 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
                     throw GatewayError.unavailable
                 }
             }
-            let unpinErr = await engine.toggleStickyAccount("alpha", expectedEngine: .gateway)
+            let unpinErr = await engine.toggleStickyAccount("alpha")
             XCTAssertNotNil(unpinErr)
             await mock.setPostPersistHook(nil)
             await mock.setPriorityHook(nil)
@@ -1220,7 +1170,7 @@ final class GatewayRankingAndIdentityTests: XCTestCase {
         )
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let settings = GatewaySettingsStore(url: root.appendingPathComponent("gateway-settings.json"))
-        try settings.save(.init(embeddedGatewayEnabled: true, engine: .gateway))
+        try settings.save(.init(embeddedGatewayEnabled: true))
         return (root, auth, AccountStore(url: root.appendingPathComponent("accounts.json")))
     }
 

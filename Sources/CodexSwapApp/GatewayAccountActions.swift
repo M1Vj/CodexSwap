@@ -499,10 +499,10 @@ extension GatewayViewModel {
         refreshAfterCancellation: Bool = false,
         update: @escaping @Sendable (GatewayViewModelActions) async throws -> Void
     ) async -> String? {
-        guard canEditRouting else { return cutoverLockReason ?? CutoverPresentation.switchingLockReason }
+        if let gatewayEditLockReason { return gatewayEditLockReason }
         if let account, !account.canManage { return GatewayAccountListPresentation.unmanagedHelp }
         guard credentialTask == nil else { return "Another account change is still running." }
-        guard !Task.isCancelled else { return CutoverPresentation.switchingLockReason }
+        guard !Task.isCancelled else { return "The account update was cancelled." }
         updateAccountOperationSummary(summary)
         let work = Task { [actions] () -> (writesCommitted: Bool, failure: (any Error)?) in
             var writesCommitted = false
@@ -550,7 +550,7 @@ extension GatewayViewModel {
         if let commitError = cause as? GatewayGroupMetadataCommitError {
             message = commitError.localizedDescription
         } else if work.isCancelled || cause is CancellationError {
-            message = cutoverLockReason ?? CutoverPresentation.switchingLockReason
+            message = gatewayEditLockReason ?? "The account update was cancelled."
         } else {
             message = (cause as? GatewayError)?.localizedDescription ?? GatewayAccountActionPresentation.genericFailure
         }

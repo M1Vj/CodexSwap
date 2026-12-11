@@ -21,16 +21,16 @@ final class ProxyConnectionPoolTests: XCTestCase {
         do {
             let upstreamURL = try await upstream.start()
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-            await store.upsert(Account(alias: "a", accountID: "a", accessToken: "test-token"))
             var config = ProxyServer.Config()
             config.upstream = upstreamURL
+            let gatewayPort = try XCTUnwrap(upstreamURL.port)
+            config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
             config.dispatcherCatalog = DispatcherCatalogCache(
                 ttlSeconds: 60,
                 upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
                 codexSlugs: CodexCatalogSlugCache(loader: { [] })
             )
-            let runningServer = ProxyServer(store: store, config: config, settingsProvider: { .default })
+            let runningServer = ProxyServer(config: config, settingsProvider: { .default })
             server = runningServer
             try await runningServer.start()
             let boundPort = await runningServer.port()

@@ -8,6 +8,33 @@ import XCTest
 
 @MainActor
 final class GatewayProxyRelayTests: XCTestCase {
+    func testNativeGatewayRejectsAccountScopedTasksWithRoutingOnOrOff() async throws {
+        let gateway = try await stub()
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        for routingEnabled in [true, false] {
+            let harness = try await makeProxy(gatewayPort: gateway.port, routingEnabled: routingEnabled)
+            let url = try XCTUnwrap(URL(string: "\(harness.origin)/backend-api/codex/responses"))
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.httpBody = Data(#"{"model":"synthetic-native","input":"task"}"#.utf8)
+            request.setValue("synthetic-task-account", forHTTPHeaderField: ProxyRequestMode.taskHeader)
+
+            let (data, response) = try await session.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503)
+            XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("Account-scoped task routing is unsupported"))
+            try await waitForTerminalRecords(at: harness.routingLogURL, count: 1)
+            let terminals = try readTerminalRecords(at: harness.routingLogURL)
+            let terminal = try XCTUnwrap(terminals.first)
+            XCTAssertEqual(terminals.count, 1)
+            XCTAssertEqual(terminal.routingDecision, .failure)
+            XCTAssertEqual(terminal.status, 503)
+            XCTAssertEqual(terminal.attemptCount, 0)
+            let upstreamRequests = await gateway.server.requests
+            XCTAssertTrue(upstreamRequests.isEmpty)
+        }
+    }
+
     func testRoutesPreserveRequestAndResponseBytesAndReplaceAuth() async throws {
         let gateway = try await stub()
         let proxy = try await proxy(gatewayPort: gateway.port)
@@ -108,6 +135,48 @@ final class GatewayProxyRelayTests: XCTestCase {
         let (data, response) = try await URLSession.shared.data(for: request)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 502)
         XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("gateway"))
+    }
+
+    func testGatewayUnavailableLeavesQuotaHubAndDispatcherRoutesAvailable() async throws {
+        let alpha = try await stub()
+        let key = String(repeating: "ab", count: 32)
+        let bridge = QuotaHubBridge(dependencies: .init(
+            keyStore: InMemoryQuotaHubKeyStore(key: key),
+            listAccounts: { [] },
+            refreshUsage: { .ok($0) },
+            loadModels: { [] }
+        ))
+        var settings = Settings.default
+        settings.bridgedModels = [
+            .init(modelID: "synthetic-free", baseURL: "http://127.0.0.1:\(alpha.port)",
+                  upstream: .responsesPassthrough),
+        ]
+        let proxy = try await makeProxy(
+            gatewayPort: alpha.port, settings: settings,
+            gatewayRouteOverride: { .unavailable }, quotaHubBridge: bridge
+        )
+        let responses = URL(string: "\(proxy.origin)/backend-api/codex/responses")!
+        var request = URLRequest(url: responses, timeoutInterval: 4)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(#"{"model":"synthetic-native","input":"codex"}"#.utf8)
+        let (codexBody, codexResponse) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((codexResponse as? HTTPURLResponse)?.statusCode, 502)
+        XCTAssertTrue(String(decoding: codexBody, as: UTF8.self).contains("embedded gateway is unavailable"))
+
+        var quota = URLRequest(url: URL(string: "\(proxy.origin)/v0/management/auth-files")!, timeoutInterval: 4)
+        quota.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        let (quotaBody, quotaResponse) = try await URLSession.shared.data(for: quota)
+        XCTAssertEqual((quotaResponse as? HTTPURLResponse)?.statusCode, 200)
+        let quotaJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: quotaBody) as? [String: Any])
+        XCTAssertEqual((quotaJSON["files"] as? [Any])?.count, 0)
+
+        request.httpBody = Data(#"{"model":"synthetic-free","input":"alpha"}"#.utf8)
+        let (_, alphaResponse) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((alphaResponse as? HTTPURLResponse)?.statusCode, 200)
+        let alphaRequests = await alpha.server.requests
+        XCTAssertEqual(alphaRequests.count, 1)
+        XCTAssertEqual(alphaRequests.first?.head.uri, "/codex/responses")
     }
 
     func testAlphaPassthroughAndResponsesWebSocketFallbackNeverReachGateway() async throws {
@@ -866,7 +935,9 @@ final class GatewayProxyRelayTests: XCTestCase {
         warmupAccount: Account? = nil,
         sink: ProxyEventSink = NullEventSink(),
         servedEventCoalesceInterval: TimeInterval = 30,
-        gatewayRouteOverride: (@Sendable () async -> GatewayProxyRoute)? = nil
+        gatewayRouteOverride: (@Sendable () async -> GatewayProxyRoute)? = nil,
+        quotaHubBridge: QuotaHubBridge? = nil,
+        routingEnabled: Bool = true
     ) async throws -> (origin: String, server: ProxyServer, routingLogURL: URL, diagnosticsLogURL: URL) {
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -884,14 +955,15 @@ final class GatewayProxyRelayTests: XCTestCase {
         let diagnostics = DiagnosticsLog(url: diagnosticsLogURL)
         let routingLogURL = scratch.appendingPathComponent("routing.jsonl")
         let routingLog = RoutingDecisionLog(url: routingLogURL, diagnosticsLog: diagnostics)
-        let proxy = ProxyServer(store: AccountStore(url: scratch.appendingPathComponent("accounts.json")),
-                                config: config, settingsProvider: { settings },
+        let proxy = ProxyServer(config: config, settingsProvider: { settings },
+                                routingEnabledProvider: { routingEnabled },
                                 sink: sink,
                                 diagnosticsLog: diagnostics,
                                 routingLog: routingLog,
                                 gatewayWarmupAccount: { alias in
                                     warmupAccount?.alias == alias ? warmupAccount : nil
-                                })
+                                },
+                                quotaHubBridge: quotaHubBridge)
         addTeardownBlock { await proxy.stop() }
         try await proxy.start()
         let port = await proxy.port()

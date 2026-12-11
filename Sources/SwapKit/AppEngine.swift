@@ -59,7 +59,6 @@ public struct EngineSnapshot: Sendable {
     public let schedulingReasons: [String: String]
     /// Aliases currently assessed as draining from other users' activity (smart switch).
     public let drainingAliases: Set<String>
-    public let routingEngine: CodexRoutingEngine
 
     public var isRunning: Bool { proxyURL != nil }
 
@@ -69,7 +68,7 @@ public struct EngineSnapshot: Sendable {
                 warmupInProgress: Bool = false,
                 resetCreditStatuses: [String: AccountResetCreditStatus] = [:], tasks: [AutomationTask] = [],
                 runningTaskIDs: Set<UUID> = [], schedulingReasons: [String: String] = [:],
-                drainingAliases: Set<String> = [], routingEngine: CodexRoutingEngine = .legacy) {
+                drainingAliases: Set<String> = []) {
         self.accounts = accounts
         self.activeAlias = activeAlias
         self.stickyAlias = stickyAlias
@@ -86,7 +85,6 @@ public struct EngineSnapshot: Sendable {
         self.runningTaskIDs = runningTaskIDs
         self.schedulingReasons = schedulingReasons
         self.drainingAliases = drainingAliases
-        self.routingEngine = routingEngine
     }
 
     public func withActiveAlias(_ activeAlias: String?) -> EngineSnapshot {
@@ -106,8 +104,7 @@ public struct EngineSnapshot: Sendable {
             tasks: tasks,
             runningTaskIDs: runningTaskIDs,
             schedulingReasons: schedulingReasons,
-            drainingAliases: drainingAliases,
-            routingEngine: routingEngine
+            drainingAliases: drainingAliases
         )
     }
 }
@@ -143,9 +140,6 @@ public actor AppEngine {
     private let store: AccountStore
     private let settingsStore: SettingsStore
     private let usage: any UsageFetching
-    private let refresher: TokenRefresher
-    private let standaloneCredentialRenewal: StandaloneCredentialRenewal
-    private let credentialRenewalCoordinator: CredentialRenewalCoordinator
     private let configManager: CodexConfigManager
     private let warmupService: QuotaWarmupService
     private let resetService: any QuotaResetServing
@@ -160,14 +154,10 @@ public actor AppEngine {
     private let networkCheck: @Sendable () -> Bool
     private var proxy: ProxyServer?
     private var pollerTask: Task<Void, Never>?
-    private var credentialRenewalTask: Task<Void, Never>?
     private var expiryResetTask: Task<Void, Never>?
     private static let expiryResetFailureCooldown: TimeInterval = 60.0
     private var expiryResetFailures: [String: Date] = [:]
-    private var credentialRenewalInProgress = false
-    private var elapsedUsagePolledAt: [String: Date] = [:]
     private var onEvent: (@Sendable (AppEvent) -> Void)?
-    private var watcher: CodexBarWatcher?
     private var warmupInProgress = false
     private var resetRefreshTask: Task<Void, Never>?
     private var resetRefreshPending = false
@@ -194,9 +184,10 @@ public actor AppEngine {
     private var localUsageCache: (generatedAt: Date, value: LocalUsageAttribution)?
     private var quotaHubModelCatalogCache: (key: QuotaHubModelCatalogCacheKey, slugs: [String])?
     private let gatewaySupervisor: GatewaySupervisor?
-    private let gatewaySource: GatewayCodexAccounts?
-    private var gatewayAccounts: GatewayCodexAccounts? {
-        gatewaySource?.isSelected == true ? gatewaySource : nil
+    private let gatewayAccounts: GatewayCodexAccounts?
+
+    public var taskRunBlockReason: String? {
+        usesGatewayRouting ? "Account-scoped Task Board runs are unavailable with the embedded gateway" : nil
     }
 
     public var usesGatewayRouting: Bool { gatewayAccounts != nil }
@@ -205,7 +196,6 @@ public actor AppEngine {
         store: AccountStore = AccountStore(),
         settingsStore: SettingsStore = SettingsStore(),
         usage: any UsageFetching = UsageClient(),
-        refresher: TokenRefresher = TokenRefresher(),
         configManager: CodexConfigManager = CodexConfigManager(),
         warmupService: QuotaWarmupService = QuotaWarmupService(),
         resetService: any QuotaResetServing = QuotaResetClient(),
@@ -224,19 +214,9 @@ public actor AppEngine {
         self.usage = usage
         let gatewaySource = gatewayAccounts ?? gatewaySupervisor.map { supervisor in
             GatewayCodexAccounts(supportDirectory: supportDir, legacyStore: store, supervisor: supervisor)
-        }
+        } ?? GatewayCodexAccounts(supportDirectory: supportDir, legacyStore: store)
         self.gatewaySupervisor = gatewaySupervisor
-        self.gatewaySource = gatewaySource
-        self.refresher = refresher
-        let standaloneCredentialRenewal = StandaloneCredentialRenewal(
-            supportDirectory: supportDir,
-            refresher: refresher
-        )
-        self.standaloneCredentialRenewal = standaloneCredentialRenewal
-        self.credentialRenewalCoordinator = CredentialRenewalCoordinator(
-            store: store,
-            standaloneRenewal: standaloneCredentialRenewal
-        )
+        self.gatewayAccounts = gatewaySource
         self.configManager = configManager
         self.warmupService = warmupService
         self.resetService = resetService
@@ -279,7 +259,6 @@ public actor AppEngine {
         store: AccountStore = AccountStore(),
         settingsStore: SettingsStore = SettingsStore(),
         usage: any UsageFetching = UsageClient(),
-        refresher: TokenRefresher = TokenRefresher(),
         configManager: CodexConfigManager = CodexConfigManager(),
         warmupService: QuotaWarmupService = QuotaWarmupService(),
         resetService: any QuotaResetServing = QuotaResetClient(),
@@ -292,23 +271,13 @@ public actor AppEngine {
         proxyForTesting: ProxyServer? = nil,
         beforeTaskLaunch: (@Sendable (String) async -> Void)? = nil,
         networkCheck: (@Sendable () -> Bool)? = nil,
-        credentialRenewalCoordinator: CredentialRenewalCoordinator? = nil
+        gatewayAccounts: GatewayCodexAccounts? = nil
     ) {
         self.store = store
         self.settingsStore = settingsStore
         self.usage = usage
         self.gatewaySupervisor = nil
-        self.gatewaySource = nil
-        self.refresher = refresher
-        let standaloneCredentialRenewal = StandaloneCredentialRenewal(
-            supportDirectory: supportDir,
-            refresher: refresher
-        )
-        self.standaloneCredentialRenewal = standaloneCredentialRenewal
-        self.credentialRenewalCoordinator = credentialRenewalCoordinator ?? CredentialRenewalCoordinator(
-            store: store,
-            standaloneRenewal: standaloneCredentialRenewal
-        )
+        self.gatewayAccounts = gatewayAccounts
         self.configManager = configManager
         self.warmupService = warmupService
         self.resetService = resetService
@@ -318,7 +287,8 @@ public actor AppEngine {
             settings: { [settingsStore] in await settingsStore.get() },
             resetService: resetService,
             usageService: usage,
-            pendingRecordURL: supportDir.appendingPathComponent("pending-quota-reset.json")
+            pendingRecordURL: supportDir.appendingPathComponent("pending-quota-reset.json"),
+            gatewayAccounts: gatewayAccounts
         )
         self.taskStore = taskStore
         self.taskRunner = taskRunning
@@ -369,14 +339,6 @@ public actor AppEngine {
 
         try await startListener(settings)
 
-        // Store migration has completed in AccountStore's initializer. Archive due
-        // paused accounts before any periodic quota/reset/warm-up network work.
-        if gatewayAccounts == nil {
-            _ = await archiveDueAccounts()
-            await syncCodexBar()
-            await importNewestCodexAuthAccounts(includeLegacy: false)
-        }
-        updateCodexBarWatcher()
         let runningIDs = await taskRunner.runningIDs()
         let storedTasks = await taskStore.all()
         for task in storedTasks where runningIDs.contains(task.id) {
@@ -398,51 +360,7 @@ public actor AppEngine {
         await autoLog.write("lifecycle", "engine start reconciled \(recoveredCount) interrupted task(s)")
         await quotaResetCoordinator.openAdmission()
         startPoller()
-        if gatewayAccounts == nil { startCredentialRenewalScheduler() }
         startExpiryResetScheduler()
-    }
-
-    func cutoverListenerPort() async throws -> Int {
-        let settings = await settingsStore.get()
-        guard let port = await proxy?.port(), port == settings.proxyPort else {
-            throw CutoverError.portUnavailable
-        }
-        // The real catalog request goes through the same interactive routing gate as Codex.
-        guard verifiedRoutingState(settings: settings) == .enabled else { throw CutoverError.routingUnavailable }
-        return port
-    }
-
-    func configuredCutoverProxyPort() async -> Int {
-        (await settingsStore.get()).proxyPort
-    }
-
-    func restartCutoverListener(engine: CodexRoutingEngine, expectedProxyPort: Int? = nil) async throws {
-        guard (engine == .gateway) == (gatewayAccounts != nil) else { throw CutoverError.invalidState }
-        let confirmedSettings: Settings?
-        if let expectedProxyPort {
-            let current = await settingsStore.get()
-            guard current.proxyPort == expectedProxyPort else { throw CutoverError.configChanged }
-            confirmedSettings = current
-        } else {
-            confirmedSettings = nil
-        }
-        RuntimeHandoff.clearProxyURL()
-        await proxy?.stop()
-        proxy = nil
-        if let confirmedSettings {
-            // Bind from the same settings validated before stopping the old listener.
-            try await startListener(confirmedSettings)
-        } else {
-            try await startListener(await settingsStore.get())
-        }
-        updateCodexBarWatcher()
-        if engine == .gateway {
-            credentialRenewalTask?.cancel()
-            credentialRenewalTask = nil
-        } else {
-            startCredentialRenewalScheduler()
-        }
-        emit(.snapshotChanged)
     }
 
     private func startListener(_ settings: Settings) async throws {
@@ -453,37 +371,18 @@ public actor AppEngine {
         if settings.routeCodexAutomatically {
             _ = try? configManager.migrateLegacyBackendRouting(proxyURL: stableURL)
         }
-        let automaticQuotaReset = proxyAutomaticResetHandler()
-        let standaloneRenewal = standaloneCredentialRenewal
-        let accountStore = store
         let gatewayAccounts = self.gatewayAccounts
         let proxy = ProxyServer(
-            store: store,
-            refresher: refresher,
             config: proxyConfig,
             settingsProvider: { [settingsStore] in await settingsStore.get() },
             routingEnabledProvider: { [configManager] in
                 (try? configManager.state(proxyURL: stableURL)) == .enabled
             },
-            automaticQuotaReset: automaticQuotaReset,
-            freshAlternative: { [store, usage] currentAlias, allowedAliases in
-                await Self.freshAlternative(
-                    store: store,
-                    usage: usage,
-                    currentAlias: currentAlias,
-                    allowedAliases: allowedAliases
-                )
-            },
             sink: sink,
             verbose: ProcessInfo.processInfo.environment["CODEXSWAP_VERBOSE"] != nil,
-            telemetry: telemetry,
             routingLog: RoutingDecisionLog(url: supportDir.appendingPathComponent(RoutingDecisionLog.defaultFileName)),
-            standaloneCredentialRenewal: { account, force in
-                await standaloneRenewal.renew(account, store: accountStore, force: force)
-            },
             gatewaySupervisor: gatewaySupervisor,
             gatewaySettings: GatewaySettingsStore(url: supportDir.appendingPathComponent("gateway-settings.json")),
-            gatewaySelected: gatewayAccounts != nil,
             gatewayWarmupAccount: { alias in await gatewayAccounts?.account(alias) },
             quotaHubBridge: makeQuotaHubBridge()
         )
@@ -502,19 +401,13 @@ public actor AppEngine {
     }
 
     private func makeQuotaHubBridge() -> QuotaHubBridge {
-        let store = self.store
-        let gatewaySource = self.gatewaySource
+        let gatewayAccounts = self.gatewayAccounts
         let quotaResetCoordinator = self.quotaResetCoordinator
         let resetService = self.resetService
         let quotaHubKeys = self.quotaHubKeys
         return QuotaHubBridge(dependencies: .init(
             keyStore: quotaHubKeys,
-            listAccounts: {
-                if let gatewaySource, gatewaySource.isSelected {
-                    return await gatewaySource.all()
-                }
-                return await store.activeAccounts()
-            },
+            listAccounts: { await gatewayAccounts?.all() ?? [] },
             refreshUsage: { [weak self] account in
                 guard let self else { return .failed }
                 return await self.refreshUsageForQuotaHub(telemetryID: account.telemetryID)
@@ -540,12 +433,9 @@ public actor AppEngine {
             },
             resetService: resetService,
             resetCooldown: { account in
-                if let gatewaySource, gatewaySource.isSelected {
-                    let cleared = try await gatewaySource.resetCooldown(telemetryID: account.telemetryID)
-                    if !cleared { throw GatewayError.accountNotFound }
-                } else {
-                    let cleared = await store.clearCooldown(telemetryID: account.telemetryID)
-                    if !cleared { throw GatewayError.accountNotFound }
+                guard let gatewayAccounts,
+                      try await gatewayAccounts.resetCooldown(telemetryID: account.telemetryID) else {
+                    throw GatewayError.accountNotFound
                 }
             },
             onStateMutated: { [weak self] alias, mutation in
@@ -623,130 +513,31 @@ public actor AppEngine {
         forceRefresh: Bool,
         failedAccessToken: String? = nil
     ) async -> QuotaHubCredentialResult {
-        if let gatewayAccounts {
-            return await gatewayAccounts.prepareCredentialForQuotaHub(
-                telemetryID: telemetryID,
-                forceRefresh: forceRefresh,
-                failedAccessToken: failedAccessToken
-            )
-        }
-
-        let accounts = await store.activeAccounts()
-        guard var acc = accounts.first(where: { $0.telemetryID == telemetryID }) else {
-            return .notFound
-        }
-        if acc.managedHomePath != nil || acc.credentialSource?.kind == .managedHome,
-           let hydrated = await store.hydrateFromManagedHome(acc.alias) {
-            acc = hydrated
-        }
-        if acc.needsLogin || acc.accessToken.isEmpty {
-            return .unauthorized
-        }
-        if forceRefresh,
-           let failedAccessToken,
-           !failedAccessToken.isEmpty,
-           acc.accessToken != failedAccessToken,
-           !JWT.isStale(acc.accessToken) {
-            return .ready(acc)
-        }
-        if forceRefresh || JWT.isStale(acc.accessToken) {
-            switch await credentialRenewalCoordinator.renew(acc, force: forceRefresh, leadTime: 30) {
-            case .renewed(let renewed):
-                acc = renewed
-            case .unavailable:
-                return .failed
-            case .invalidated, .notRenewable:
-                return .unauthorized
-            }
-        }
-        guard !acc.needsLogin, !acc.accessToken.isEmpty else { return .unauthorized }
-        return .ready(acc)
+        guard let gatewayAccounts else { return .notFound }
+        return await gatewayAccounts.prepareCredentialForQuotaHub(
+            telemetryID: telemetryID,
+            forceRefresh: forceRefresh,
+            failedAccessToken: failedAccessToken
+        )
     }
 
     func refreshUsageForQuotaHub(telemetryID: UUID) async -> QuotaHubUsageFetchResult {
-        if let gatewayAccounts {
-            let result = await gatewayAccounts.fetchLiveUsage(telemetryID: telemetryID, using: usage)
-            switch result {
-            case .ok(let updated):
-                await warmupService.observeUsage(for: updated)
-                emit(.snapshotChanged)
-                return .ok(updated)
-            case .unauthorized:
-                emit(.snapshotChanged)
-                return .unauthorized
-            case .notFound, .failed:
-                return result
-            }
-        }
-
-        let accounts = await store.activeAccounts()
-        guard var acc = accounts.first(where: { $0.telemetryID == telemetryID }) else {
-            return .notFound
-        }
-        if acc.managedHomePath != nil || acc.credentialSource?.kind == .managedHome,
-           let hydrated = await store.hydrateFromManagedHome(acc.alias) {
-            acc = hydrated
-        }
-        if acc.needsLogin || acc.accessToken.isEmpty {
-            return .unauthorized
-        }
-        if JWT.isStale(acc.accessToken) {
-            switch await credentialRenewalCoordinator.renew(acc, leadTime: 30) {
-            case .renewed(let renewed):
-                acc = renewed
-            case .unavailable:
-                return .failed
-            case .invalidated, .notRenewable:
-                return .unauthorized
-            }
-        }
-        guard !acc.needsLogin else { return .unauthorized }
-
-        do {
-            let windows: [UsageWindow]
-            do {
-                windows = try await usage.fetch(accessToken: acc.accessToken, accountID: acc.accountID)
-            } catch UsageClient.UsageError.unauthorized {
-                switch await credentialRenewalCoordinator.renew(acc, force: true) {
-                case .renewed(let renewed):
-                    acc = renewed
-                case .unavailable:
-                    return .failed
-                case .invalidated, .notRenewable:
-                    return .unauthorized
-                }
-                windows = try await usage.fetch(accessToken: acc.accessToken, accountID: acc.accountID)
-            }
-            guard !windows.isEmpty else { return .failed }
-            await store.updateUsage(acc.alias, windows: windows)
-            guard let updated = await store.account(acc.alias) else { return .notFound }
+        guard let gatewayAccounts else { return .notFound }
+        let result = await gatewayAccounts.fetchLiveUsage(telemetryID: telemetryID, using: usage)
+        switch result {
+        case .ok(let updated):
             await warmupService.observeUsage(for: updated)
             emit(.snapshotChanged)
-            return .ok(updated)
-        } catch UsageClient.UsageError.unauthorized {
-            return .unauthorized
-        } catch {
-            return .failed
+        case .unauthorized:
+            emit(.snapshotChanged)
+        case .notFound, .failed:
+            break
         }
-    }
-
-    private func updateCodexBarWatcher() {
-        watcher?.stop()
-        watcher = nil
-        if gatewayAccounts == nil, CodexBarBridge.isPresent() {
-            let watcher = CodexBarWatcher { [weak self] in
-                guard let self else { return }
-                Task { await self.syncCodexBar(); await self.emitSnapshot() }
-            }
-            watcher.start()
-            self.watcher = watcher
-        }
+        return result
     }
 
     public func stop() async {
         isStopped = true
-        credentialRenewalTask?.cancel()
-        credentialRenewalTask = nil
         expiryResetTask?.cancel()
         expiryResetTask = nil
         pollerTask?.cancel()
@@ -756,19 +547,10 @@ public actor AppEngine {
         resetRefreshPending = false
         resetRefreshAllAccounts = false
         resetRefreshAliases.removeAll()
-        await credentialRenewalCoordinator.closeAdmission()
         await quotaResetCoordinator.closeAdmission()
         DiagnosticsLog.shared.record(component: .proxy, operation: .lifecycle, outcome: .cancelled)
-        watcher?.stop()
-        watcher = nil
         let runningIDs = await taskRunner.runningIDs()
-        let shutdownRunIDs = (await taskStore.all())
-            .filter { runningIDs.contains($0.id) }
-            .compactMap { task in task.runs.last(where: { $0.finishedAt == nil })?.id.uuidString }
         interruptingTaskIDs.formUnion(runningIDs)
-        for runID in shutdownRunIDs {
-            await proxy?.unpinTaskStart(runID: runID)
-        }
         for taskID in runningIDs {
             await taskRunner.stop(taskID: taskID)
         }
@@ -809,45 +591,6 @@ public actor AppEngine {
         await BridgedUsageStore.shared.flush()
     }
 
-    /// Reconcile our roster with CodexBar's live account list: add new, drop removed, keep our overlay.
-    public func syncCodexBar() async {
-        guard gatewayAccounts == nil else { return }
-        await syncCodexBar(snapshot: CodexBarBridge.readManagedAccountsSnapshot())
-    }
-
-    func syncCodexBar(snapshot: Result<CodexBarBridge.ManagedAccountsSnapshot, CodexBarBridge.RosterReadError>) async {
-        let directory = CutoverFiles.directory(in: supportDir)
-        guard gatewayAccounts == nil, case .success(let snapshot) = snapshot,
-              let lease = try? CutoverLock(directory: directory, exclusive: false) else { return }
-        defer { withExtendedLifetime(lease) {} }
-        var transferred: Set<String> = []
-        do {
-            if let journal = try CutoverJournal.read(in: directory), journal.status != .rolledBack, journal.importWriteStarted {
-                transferred = Set(journal.imports.compactMap(\.codexID))
-            }
-        } catch { return }
-        await reconcileManagedAccounts(
-            AccountImporter.codexBarAccounts(snapshot.accounts).filter {
-                !transferred.contains($0.credentialAccountID ?? $0.accountID)
-            },
-            presentAccountIDs: snapshot.accountIDs.union(transferred)
-        )
-    }
-
-    func reconcileManagedAccounts(_ accounts: [Account], presentAccountIDs: Set<String>) async {
-        for account in accounts {
-            await store.reconcileManagedAccount(account, presentAccountIDs: presentAccountIDs)
-        }
-        let removal = await store.reconcileManagedWithTelemetry(present: presentAccountIDs)
-        needsLoginNotified.subtract(removal.removedAliases)
-        for telemetryID in removal.removedTelemetryIDs {
-            await telemetry.purge(accountTelemetryID: telemetryID)
-        }
-        await recoverBlockedAuthentication()
-        emit(.snapshotChanged)
-        await scheduleResetCreditStatusRefresh()
-    }
-
     public func snapshot() async -> EngineSnapshot {
         let activity = await proxy?.activity()
         let settings = await settingsStore.get()
@@ -859,7 +602,6 @@ public actor AppEngine {
         let stickyAlias: String?
         let strategy: RotationStrategy
         let drainingAliases: Set<String>
-        let routingEngine: CodexRoutingEngine
         if let currentGatewayAccounts {
             let (roster, pinned) = await currentGatewayAccounts.rosterAndPinnedAlias()
             accounts = roster
@@ -867,14 +609,12 @@ public actor AppEngine {
             stickyAlias = pinned
             strategy = .roundRobin
             drainingAliases = []
-            routingEngine = .gateway
         } else {
             accounts = await store.all()
             activeAlias = await store.activeAlias()
             stickyAlias = await store.stickyAlias()
             strategy = await store.strategy
             drainingAliases = await store.currentDrainingAliases()
-            routingEngine = .legacy
         }
         return EngineSnapshot(
             accounts: accounts,
@@ -892,8 +632,7 @@ public actor AppEngine {
             tasks: await taskStore.all(),
             runningTaskIDs: await taskRunner.runningIDs(),
             schedulingReasons: schedulingReasons,
-            drainingAliases: drainingAliases,
-            routingEngine: routingEngine
+            drainingAliases: drainingAliases
         )
     }
 
@@ -1010,15 +749,9 @@ public actor AppEngine {
     @discardableResult
     public func reorderRank(
         _ alias: String,
-        toIndex: Int,
-        expectedEngine: CodexRoutingEngine? = nil
+        toIndex: Int
     ) async -> String? {
         let currentGatewayAccounts = gatewayAccounts
-        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
-        if let expectedEngine, expectedEngine != currentEngine {
-            emit(.snapshotChanged)
-            return nil
-        }
         if let currentGatewayAccounts {
             do {
                 try await currentGatewayAccounts.reorderAccount(alias, toIndex: toIndex)
@@ -1041,15 +774,9 @@ public actor AppEngine {
     /// Applies a full drag-and-drop ranking (top rank first) from the menu bar or reorder sheet.
     @discardableResult
     public func applyRanking(
-        _ orderedAliases: [String],
-        expectedEngine: CodexRoutingEngine? = nil
+        _ orderedAliases: [String]
     ) async -> String? {
         let currentGatewayAccounts = gatewayAccounts
-        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
-        if let expectedEngine, expectedEngine != currentEngine {
-            emit(.snapshotChanged)
-            return nil
-        }
         if let currentGatewayAccounts {
             do {
                 try await currentGatewayAccounts.applyRanking(orderedAliases)
@@ -1197,27 +924,6 @@ public actor AppEngine {
         return result
     }
 
-    func proxyAutomaticResetHandler() -> @Sendable (String) async -> ResetAttemptResult {
-        let coordinator = quotaResetCoordinator
-        return { alias in
-            await coordinator.reset(alias: alias, trigger: .automatic)
-        }
-    }
-
-    static func freshAlternative(
-        store: AccountStore,
-        usage: any UsageFetching,
-        currentAlias: String,
-        allowedAliases: [String]?
-    ) async -> Account? {
-        await FreshAlternativeResolver.resolve(
-            store: store,
-            usage: usage,
-            currentAlias: currentAlias,
-            allowedAliases: allowedAliases
-        )
-    }
-
     private func sanitizedResetCreditStatuses() async -> [String: AccountResetCreditStatus] {
         let coordinatorStatuses = await quotaResetCoordinator.cachedStatuses()
         let snapshots = await quotaResetCoordinator.cachedCreditSnapshots()
@@ -1337,14 +1043,10 @@ public actor AppEngine {
 
     public func removeTask(id: UUID) async {
         let task = await taskStore.task(id: id)
-        let openRunIDs = task?.runs.filter { $0.finishedAt == nil }.map(\.id) ?? []
         if let task {
             await autoLog.write("api", "removeTask \(Self.taskLabel(task))")
         }
         let wasRunning = await taskRunner.runningIDs().contains(id)
-        for runID in openRunIDs {
-            await proxy?.unpinTaskStart(runID: runID.uuidString)
-        }
         await taskStore.remove(id: id)
         if wasRunning { await taskRunner.stop(taskID: id) }
         if let task {
@@ -1407,9 +1109,7 @@ public actor AppEngine {
     }
 
     public func runTaskNow(id: UUID, inProgressIndex: Int?) async -> TaskRunNowResult {
-        guard gatewayAccounts == nil else {
-            return .blocked(reason: "Account-scoped Task Board runs require legacy routing")
-        }
+        if let taskRunBlockReason { return .blocked(reason: taskRunBlockReason) }
         guard var task = await taskStore.task(id: id) else { return .blocked(reason: "Task not found") }
         guard task.archivedAt == nil else {
             return .blocked(reason: "Archived tasks must be restored before running")
@@ -1563,23 +1263,9 @@ public actor AppEngine {
         await scheduleResetCreditStatusRefresh()
     }
 
-    public func switchTo(_ alias: String) async {
-        guard gatewayAccounts == nil else { return }
-        // Manual action implies the user saw the account state; a later break may notify again.
-        needsLoginNotified.remove(alias)
-        await store.setActive(alias)
-        emit(.snapshotChanged)
-        await scheduleResetCreditStatusRefresh()
-    }
-
     @discardableResult
-    public func toggleStickyAccount(_ alias: String, expectedEngine: CodexRoutingEngine? = nil) async -> String? {
+    public func toggleStickyAccount(_ alias: String) async -> String? {
         let currentGatewayAccounts = gatewayAccounts
-        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
-        if let expectedEngine, expectedEngine != currentEngine {
-            emit(.snapshotChanged)
-            return nil
-        }
         if let currentGatewayAccounts {
             do {
                 _ = try await currentGatewayAccounts.togglePin(alias: alias)
@@ -1603,15 +1289,9 @@ public actor AppEngine {
     @discardableResult
     public func setAccountRouting(
         _ alias: String,
-        enabled: Bool,
-        expectedEngine: CodexRoutingEngine? = nil
+        enabled: Bool
     ) async -> String? {
         let currentGatewayAccounts = gatewayAccounts
-        let currentEngine: CodexRoutingEngine = currentGatewayAccounts == nil ? .legacy : .gateway
-        if let expectedEngine, expectedEngine != currentEngine {
-            emit(.snapshotChanged)
-            return nil
-        }
         if let currentGatewayAccounts {
             do {
                 try await currentGatewayAccounts.setDisabled(!enabled, alias: alias)
@@ -1939,19 +1619,8 @@ public actor AppEngine {
         return await performWarmup(proxyURL: url, force: true)
     }
 
-    /// Warm-up eligibility must see the same credentials the proxy would use: adopt CodexBar's
-    /// fresher tokens for managed accounts so a stale store copy cannot silently starve warm-ups.
     private func warmupCandidates() async -> [Account] {
-        if let gatewayAccounts { return await gatewayAccounts.all() }
-        var candidates: [Account] = []
-        for account in await store.activeAccounts() {
-            if account.managedHomePath != nil, let hydrated = await store.hydrateFromManagedHome(account.alias) {
-                candidates.append(hydrated)
-            } else {
-                candidates.append(account)
-            }
-        }
-        return candidates
+        await gatewayAccounts?.all() ?? []
     }
 
     static func quotaWarmupEligible(_ account: Account, settings: Settings) -> Bool {
@@ -1999,12 +1668,7 @@ public actor AppEngine {
     }
 
     private func performWarmup(proxyURL: URL, force: Bool) async -> WarmupSummary {
-        if gatewayAccounts != nil {
-            await pollUsage(activeOnly: false)
-        } else {
-            _ = await archiveDueAccounts()
-            _ = await store.expireCooldowns()
-        }
+        await pollUsage(activeOnly: false)
         return await performWarmup(candidates: await warmupCandidates(), proxyURL: proxyURL, force: force, now: Date())
     }
 
@@ -2026,30 +1690,11 @@ public actor AppEngine {
             currentSettings = await settingsStore.get()
         }
         guard currentSettings.automaticallyWarmAccounts else { return nil }
-        let preHydrationAccounts = gatewayAccounts == nil ? await store.activeAccounts() : []
-        let staleManagedAliases = Set(
-            preHydrationAccounts.compactMap { account -> String? in
-                guard account.managedHomePath != nil,
-                      JWT.isStale(account.accessToken, now: now) else { return nil }
-                return account.alias
-            }
-        )
-        let autoCandidates = (await warmupCandidates()).filter {
-            Self.autoWarmupEligible($0, settings: currentSettings)
-        }
-        guard !autoCandidates.isEmpty else { return nil }
-
-        // Hydrating managed homes above can replace an expired access token with
-        // a fresher CodexBar-owned token. The poller's preceding Smart Switch
-        // refresh may have skipped that account before hydration because it
-        // rejected stale tokens. Refresh only those recovered aliases; fresh
-        // candidates were already covered by the ordinary poll and must not
-        // incur another request on every automatic tick.
-        let eligibleAliases = Set(autoCandidates.map(\.alias))
-        let aliasesToRefresh = usageAlreadyRefreshed
-            ? eligibleAliases.intersection(staleManagedAliases)
-            : eligibleAliases
-        if !aliasesToRefresh.isEmpty {
+        if !usageAlreadyRefreshed {
+            let aliasesToRefresh = Set((await warmupCandidates()).filter {
+                Self.autoWarmupEligible($0, settings: currentSettings)
+            }.map(\.alias))
+            guard !aliasesToRefresh.isEmpty else { return nil }
             _ = await pollUsage(
                 activeOnly: false,
                 aliases: aliasesToRefresh,
@@ -2075,14 +1720,13 @@ public actor AppEngine {
             emit(.snapshotChanged)
             return
         }
-        await proactiveCredentialRenewalTick()
         let settings = await settingsStore.get()
-        await pollUsage(activeOnly: !settings.smartSwitchEnabled)
+        await pollUsage(activeOnly: false)
         if settings.automaticallyWarmAccounts, let url = await proxy?.proxyURL() {
             _ = await automaticWarmupTick(
                 proxyURL: url,
                 settings: settings,
-                usageAlreadyRefreshed: settings.smartSwitchEnabled
+                usageAlreadyRefreshed: true
             )
         }
         emit(.snapshotChanged)
@@ -2111,11 +1755,8 @@ public actor AppEngine {
             Self.quotaWarmupEligible($0, settings: settings)
                 && QuotaWarmupService.usageAllowsWarmup($0)
         }
-        let recheck: QuotaWarmupService.AccountRecheck = { [store, settings, now, gatewayAccounts] account in
-            let fresh = gatewayAccounts == nil
-                ? await store.hydrateFromManagedHome(account.alias)
-                : await gatewayAccounts?.account(account.alias)
-            guard let fresh, gatewayAccounts == nil || fresh.telemetryID == account.telemetryID else {
+        let recheck: QuotaWarmupService.AccountRecheck = { [settings, now, gatewayAccounts] account in
+            guard let fresh = await gatewayAccounts?.account(account.alias), fresh.telemetryID == account.telemetryID else {
                 return "account unavailable"
             }
             if let reason = Self.warmupSkipReason(fresh, settings: settings, now: now) {
@@ -2160,53 +1801,6 @@ public actor AppEngine {
         } catch {
             return .needsRepair(error.localizedDescription)
         }
-    }
-
-    public func importAccounts() async {
-        guard gatewayAccounts == nil else { return }
-        let operationID = UUID()
-        DiagnosticsLog.shared.record(component: .accounts, operation: .importAccounts, outcome: .started, correlationID: operationID)
-        await syncCodexBar()
-        await importNewestCodexAuthAccounts(includeLegacy: true)
-        await recoverBlockedAuthentication()
-        DiagnosticsLog.shared.record(component: .accounts, operation: .importAccounts, outcome: .changed, correlationID: operationID, count: await store.all().count)
-    }
-
-    func recoverBlockedAuthentication() async {
-        for account in await store.all() where account.needsLogin && account.routingEnabled && !account.isArchived {
-            let renewalResult = await credentialRenewalCoordinator.renew(account, force: true)
-            switch renewalResult {
-            case .renewed:
-                if account.credentialSource?.kind == .standaloneHome {
-                    needsLoginNotified.remove(account.alias)
-                    continue
-                }
-            case .invalidated:
-                continue
-            case .notRenewable, .unavailable:
-                break
-            }
-            if await AuthenticationRecovery.recoverFromSource(alias: account.alias, store: store, usage: usage) == .committed {
-                needsLoginNotified.remove(account.alias)
-            }
-        }
-        emit(.snapshotChanged)
-    }
-
-    func reconcileImportedAccounts(_ accounts: [Account]) async {
-        for account in accounts { await store.upsert(account) }
-        emit(.snapshotChanged)
-        await scheduleResetCreditStatusRefresh()
-    }
-
-    private func importNewestCodexAuthAccounts(includeLegacy: Bool) async {
-        _ = await AccountImporter.importNewestCodexAuthAccounts(
-            into: store,
-            supportDirectory: supportDir,
-            includeLegacy: includeLegacy
-        )
-        emit(.snapshotChanged)
-        await scheduleResetCreditStatusRefresh()
     }
 
     public func refreshAllUsage() async {
@@ -2358,6 +1952,12 @@ public actor AppEngine {
             $0.archivedAt == nil && (($0.column == .queued && $0.phase == .idle)
                 || ($0.column == .inProgress && ($0.phase == .pausedQuota || $0.phase == .retryWaiting))
             )
+        }
+        if let taskRunBlockReason {
+            schedulingReasons = Dictionary(uniqueKeysWithValues: reasonTasks.map {
+                ($0.id.uuidString, taskRunBlockReason)
+            })
+            return
         }
         schedulingReasons = Dictionary(uniqueKeysWithValues: reasonTasks.compactMap { task in
             guard task.phase == .retryWaiting, let retryAt = task.nextRetryAt, retryAt > now else { return nil }
@@ -2743,10 +2343,8 @@ public actor AppEngine {
             await taskStore.move(id: task.id, to: .inProgress, index: preferredInProgressIndex)
         }
 
-        await proxy?.pinTaskStart(runID: runID.uuidString, alias: account.alias)
         await beforeTaskLaunch?(account.alias)
         guard let launchAccount = await store.account(account.alias), launchAccount.isEligible(now: Date()) else {
-            await proxy?.unpinTaskStart(runID: runID.uuidString)
             await releaseTaskLease(task.id)
             await taskStore.update(task)
             await autoLog.write("tick", "\(Self.taskLabel(task)) account became ineligible at launch gate")
@@ -2768,12 +2366,10 @@ public actor AppEngine {
         } catch {
             await handleTaskLaunchError(taskID: task.id, error: error)
             await releaseTaskLease(task.id)
-            await proxy?.unpinTaskStart(runID: runID.uuidString)
             return .failed
         }
 
         guard await taskStore.task(id: task.id) != nil else {
-            await proxy?.unpinTaskStart(runID: runID.uuidString)
             await taskRunner.stop(taskID: task.id)
             await releaseTaskLease(task.id)
             await startGate.release()
@@ -2863,9 +2459,6 @@ public actor AppEngine {
             )
             await releaseTaskLease(taskID)
             return
-        }
-        if let openRun = (await taskStore.task(id: taskID))?.runs.last(where: { $0.finishedAt == nil }) {
-            await proxy?.unpinTaskStart(runID: openRun.id.uuidString)
         }
         guard var task = await taskStore.task(id: taskID) else {
             await releaseTaskLease(taskID)
@@ -3093,31 +2686,6 @@ public actor AppEngine {
 
     // MARK: - Poller
 
-    func proactiveCredentialRenewalTick(now: Date = Date()) async {
-        guard networkCheck(), !credentialRenewalInProgress else { return }
-        credentialRenewalInProgress = true
-        defer { credentialRenewalInProgress = false }
-        for account in await store.activeAccounts() where account.routingEnabled {
-            guard !Task.isCancelled else { break }
-            guard (JWT.expiry(account.accessToken) ?? .distantPast).timeIntervalSince(now) <= 86_400 else { continue }
-            _ = await credentialRenewalCoordinator.renew(account, leadTime: 86_400, now: now)
-        }
-        emit(.snapshotChanged)
-    }
-
-    private func startCredentialRenewalScheduler() {
-        credentialRenewalTask?.cancel()
-        credentialRenewalTask = Task { [weak self] in
-            while !Task.isCancelled {
-                let deadline = ContinuousClock.now.advanced(by: .seconds(900))
-                guard self != nil else { return }
-                await self?.proactiveCredentialRenewalTick()
-                do { try await Task.sleep(until: deadline, clock: .continuous) }
-                catch { return }
-            }
-        }
-    }
-
     private func startExpiryResetScheduler() {
         expiryResetTask?.cancel()
         expiryResetTask = Task { [weak self] in
@@ -3214,55 +2782,14 @@ public actor AppEngine {
             guard let self else { return }
             while !Task.isCancelled {
                 let settings = await self.settingsPoll()
-                if await self.usesGatewayRouting {
-                    await self.pollUsage(activeOnly: false)
-                    if settings.automaticallyWarmAccounts, let url = await self.proxy?.proxyURL() {
-                        _ = await self.automaticWarmupTick(proxyURL: url, settings: settings, usageAlreadyRefreshed: true)
-                    }
-                    await self.emitSnapshot()
-                    try? await Task.sleep(nanoseconds: UInt64(max(15, settings.usagePollSeconds)) * 1_000_000_000)
-                    continue
-                }
-                // Archive due paused accounts before this tick can issue quota
-                // requests. Leases defer without extending their pause deadline.
-                await self.archiveDueAccounts()
-                await self.syncCodexBar()
-                await self.expireCooldownsAndNotify()
-                // Smart switching needs fresh readings for the whole pool: drain detection
-                // watches accounts CodexSwap itself is not serving, which active-only
-                // polling never sees.
-                // Keep ordinary polling scoped as before. The automatic tick adds an
-                // alias-filtered refresh for its own eligible candidates when Smart Switch
-                // is off, while a full Smart Switch poll can be reused directly.
-                await self.pollUsage(activeOnly: !settings.smartSwitchEnabled)
-                await self.pollRunningTaskUsage(settings: settings)
-                await self.automationTick()
-                if settings.automaticallyWarmAccounts,
-                   let url = await self.proxy?.proxyURL() {
-                    _ = await self.automaticWarmupTick(
-                        proxyURL: url,
-                        settings: settings,
-                        usageAlreadyRefreshed: settings.smartSwitchEnabled
-                    )
+                await self.pollUsage(activeOnly: false)
+                if settings.automaticallyWarmAccounts, let url = await self.proxy?.proxyURL() {
+                    _ = await self.automaticWarmupTick(proxyURL: url, settings: settings, usageAlreadyRefreshed: true)
                 }
                 await self.emitSnapshot()
                 try? await Task.sleep(nanoseconds: UInt64(max(15, settings.usagePollSeconds)) * 1_000_000_000)
             }
         }
-    }
-
-    /// Accounts consumed by running tasks are usually not the active account, so the
-    /// active-only poll never refreshes them and their quota display goes stale mid-run.
-    private func pollRunningTaskUsage(settings: Settings) async {
-        let runningIDs = await taskRunner.runningIDs()
-        guard !runningIDs.isEmpty else { return }
-        var aliases: Set<String> = []
-        for id in runningIDs {
-            guard let task = await taskStore.task(id: id) else { continue }
-            aliases.formUnion(Self.allowedAliases(for: task, settings: settings))
-        }
-        guard !aliases.isEmpty else { return }
-        await pollUsage(activeOnly: false, aliases: aliases)
     }
 
     private func settingsPoll() async -> Settings { await settingsStore.get() }
@@ -3281,104 +2808,12 @@ public actor AppEngine {
         settingsOverride: Settings? = nil,
         now: Date = Date()
     ) async -> [Account] {
-        if let gatewayAccounts {
-            let observed = await gatewayAccounts.refreshUsage(using: usage, aliases: aliases)
-            for account in observed {
-                await warmupService.observeUsage(for: account, now: now)
-            }
-            return observed
+        guard let gatewayAccounts else { return [] }
+        let observed = await gatewayAccounts.refreshUsage(using: usage, aliases: aliases)
+        for account in observed {
+            await warmupService.observeUsage(for: account, now: now)
         }
-        let settings: Settings
-        if let settingsOverride {
-            settings = settingsOverride
-        } else {
-            settings = await settingsStore.get()
-        }
-        let accounts = await store.activeAccounts()
-        let activeAlias = await store.activeAlias()
-        let lookback = SmartSwitchPolicy.dynamicLookbackSeconds(
-            forPollInterval: TimeInterval(max(0, settings.usagePollSeconds))
-        )
-        var assessments: [DrainAssessment] = []
-        var refreshedAccounts: [Account] = []
-        for storedAccount in accounts {
-            guard !Task.isCancelled else { break }
-            let selected = (!activeOnly || storedAccount.alias == activeAlias)
-                && (aliases?.contains(storedAccount.alias) ?? true)
-            let elapsed = storedAccount.usage.contains { ($0.resetAt.map { $0 <= now }) ?? false }
-            let elapsedPollDue = elapsed
-                && now.timeIntervalSince(elapsedUsagePolledAt[storedAccount.alias] ?? .distantPast) >= 300
-            guard selected || (aliases == nil && storedAccount.routingEnabled && elapsedPollDue) else { continue }
-            guard !storedAccount.needsLogin else { continue }
-            if elapsed { elapsedUsagePolledAt[storedAccount.alias] = now }
-            var acc = storedAccount
-            if acc.managedHomePath != nil || acc.credentialSource?.kind == .managedHome,
-               let hydrated = await store.hydrateFromManagedHome(acc.alias) {
-                acc = hydrated
-            }
-            if JWT.isStale(acc.accessToken, now: now) {
-                guard case .renewed(let renewed) = await credentialRenewalCoordinator.renew(acc, leadTime: 30, now: now) else { continue }
-                acc = renewed
-            }
-            // A needs-login account rejects every usage call; polling it wastes a request
-            // per tick until the user signs in again.
-            guard !acc.needsLogin else { continue }
-            let operationID = UUID()
-            let startedAt = Date()
-            do {
-                let windows: [UsageWindow]
-                do {
-                    windows = try await usage.fetch(accessToken: acc.accessToken, accountID: acc.accountID)
-                } catch UsageClient.UsageError.unauthorized {
-                    guard case .renewed(let renewed) = await credentialRenewalCoordinator.renew(acc, force: true, now: now) else {
-                        throw UsageClient.UsageError.unauthorized
-                    }
-                    acc = renewed
-                    windows = try await usage.fetch(accessToken: acc.accessToken, accountID: acc.accountID)
-                }
-                DiagnosticsLog.shared.record(component: .quota, operation: .usageFetch, outcome: .succeeded, level: .debug, correlationID: operationID, durationMilliseconds: Int(max(0, Date().timeIntervalSince(startedAt)) * 1_000), count: windows.count)
-                if windows.isEmpty {
-                    // AccountStore intentionally retains the dashboard's last non-empty
-                    // reading, but warm-up reconciliation must still observe a successful
-                    // empty response so stale reset lineage cannot remain verified.
-                    var observation = acc
-                    observation.usage = []
-                    await warmupService.observeUsage(for: observation, now: now)
-                    continue
-                }
-                await store.updateUsage(acc.alias, windows: windows)
-                guard let updated = await store.account(acc.alias) else { continue }
-                refreshedAccounts.append(updated)
-                // The warm-up ledger is reconciled from the same fresh reading that backs
-                // the dashboard. This keeps due selection from trusting stale deadlines.
-                await warmupService.observeUsage(for: updated, now: now)
-                if settings.smartSwitchEnabled,
-                   SmartSwitchPolicy.assess(
-                       account: updated,
-                       previousHistory: updated.usageHistory ?? [],
-                       now: now,
-                       lookbackSeconds: lookback
-                    ).isDraining {
-                    assessments.append(DrainAssessment(alias: acc.alias, isDraining: true))
-                } else if settings.smartSwitchEnabled {
-                    assessments.append(DrainAssessment(alias: acc.alias, isDraining: false))
-                }
-            } catch {
-                DiagnosticsLog.shared.record(component: .quota, operation: .usageFetch, outcome: error is CancellationError ? .cancelled : .failed, level: .warning, code: DiagnosticCode.classify(error), correlationID: operationID, durationMilliseconds: Int(max(0, Date().timeIntervalSince(startedAt)) * 1_000))
-            }
-        }
-        if settings.smartSwitchEnabled {
-            let assessedAt = now
-            await store.mergeDrainingAssessments(
-                assessments,
-                assessedAt: assessedAt,
-                lookbackSeconds: lookback
-            )
-            await store.expireDrainingObservations(now: assessedAt, lookbackSeconds: lookback)
-        } else if !(await store.currentDrainingAliases()).isEmpty {
-            await store.setDrainingAliases([])
-        }
-        return refreshedAccounts
+        return observed
     }
 
 }
