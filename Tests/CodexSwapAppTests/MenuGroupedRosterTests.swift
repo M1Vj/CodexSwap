@@ -540,6 +540,57 @@ final class MenuGroupedRosterTests: XCTestCase {
         XCTAssertEqual(collapseCalls, [.init(id: "alpha", value: false), .init(id: "alpha", value: true)])
     }
 
+    func testGatewayQuotaRowsReflowOnCollapseAndExpandForBothProviders() throws {
+        let cases = [
+            ("claude", "Claude", ["5h", "Weekly", "Sonnet"]),
+            ("antigravity", "Antigravity", ["Gemini Pro", "Gemini Flash", "Claude"]),
+        ]
+        for (providerID, providerName, labels) in cases {
+            let memberKey = "\(providerID)-account"
+            let windows = labels.enumerated().map { index, label in
+                UsageWindow(label: label, usedPercent: (index + 1) * 25, windowSeconds: 0, resetAt: nil)
+            }
+            let row = MenuGatewayAccountRow(
+                rank: 1, memberKey: memberKey, displayIdentity: "account@example.test",
+                providerName: providerName, windows: windows, compactPair: (windows[0], windows[1])
+            )
+            let panel = MenuProviderPanelData(
+                tab: MenuProviderTab(providerID: providerID, title: providerName, accountCount: 1, activeCount: 1),
+                sections: [MenuRosterGroupSection(
+                    groupID: nil, name: "Ungrouped",
+                    entries: [.gateway(memberKey: memberKey, row: row)], showHeader: false
+                )]
+            )
+            var collapseCalls: [ToggleCall<String>] = []
+            let roster = MenuGroupedRosterView(
+                panels: [panel], selectedProviderID: providerID, width: 280,
+                onToggleAccountCollapse: { provider, key, collapsed in
+                    XCTAssertEqual(provider, providerID)
+                    collapseCalls.append(.init(id: key, value: collapsed))
+                }
+            )
+            let expandedHeight = roster.intrinsicContentSize.height
+            let expandedRow = try account(memberKey, in: roster)
+            let expandedRowHeight = expandedRow.frame.height
+
+            try click(roster, at: NSPoint(x: 40, y: expandedRow.frame.midY))
+            let collapsedRow = try account(memberKey, in: roster)
+            XCTAssertTrue(collapsedRow.row.isCollapsed)
+            XCTAssertEqual(collapsedRow.row.windows, windows)
+            XCTAssertEqual(collapsedRow.row.compactPair?.primary, windows[0])
+            XCTAssertEqual(collapsedRow.row.compactPair?.secondary, windows[1])
+            XCTAssertLessThanOrEqual(collapsedRow.frame.height, 32)
+            XCTAssertLessThan(roster.intrinsicContentSize.height, expandedHeight)
+
+            try click(roster, at: NSPoint(x: 40, y: collapsedRow.frame.midY))
+            let restoredRow = try account(memberKey, in: roster)
+            XCTAssertFalse(restoredRow.row.isCollapsed)
+            XCTAssertEqual(restoredRow.frame.height, expandedRowHeight)
+            XCTAssertEqual(roster.intrinsicContentSize.height, expandedHeight)
+            XCTAssertEqual(collapseCalls, [.init(id: memberKey, value: true), .init(id: memberKey, value: false)])
+        }
+    }
+
     func testKeyboardRoutingShortcutsToggleOnlyEligibleFocusedSlots() throws {
         var groupCalls: [ToggleCall<UUID>] = []
         var accountCalls: [ToggleCall<String>] = []

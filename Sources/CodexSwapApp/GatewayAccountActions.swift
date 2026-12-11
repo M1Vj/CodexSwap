@@ -290,7 +290,9 @@ extension GatewayViewModel {
                         try Task.checkCancellation()
                         try await actions.setPriority(priority, account)
                     case .refresh: try await actions.refreshCredential(account)
-                    case .remove: try await actions.removeAccount(account)
+                    case .remove:
+                        try await actions.removeAccount(account)
+                        self.onAccountRemoved?(account)
                     }
                     guard !Task.isCancelled else { return }
                     await actions.refreshAccounts()

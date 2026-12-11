@@ -91,7 +91,7 @@ struct MenuAccountRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 HStack(alignment: .top, spacing: 12) {
-                    ForEach(windows, id: \.label) { window in
+                    ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
                         MenuUsageWindow(window: window, context: resetContext)
                     }
                 }
@@ -428,20 +428,32 @@ protocol MenuWidthSynchronizable: NSView {
     func synchronizeToMenuWidth(_ width: CGFloat)
 }
 
-/// Line-only compact quota indicator for collapsed menu rows: left bar is 5-hour
-/// usage, right bar is weekly usage, with no text labels.
+/// Line-only compact quota indicator for collapsed menu rows, with no text labels.
+/// The window-list initializer keeps the 5-hour (left) / weekly (right) pairing;
+/// the explicit-pair initializer lets providers without those windows choose their own two bars.
 struct MenuCompactQuotaLines: View {
     static let barWidth: CGFloat = 38
     static let barHeight: CGFloat = 5
 
-    let windows: [UsageWindow]
+    let primary: UsageWindow?
+    let secondary: UsageWindow?
     let needsLogin: Bool
 
-    var body: some View {
+    init(windows: [UsageWindow], needsLogin: Bool) {
         let pair = MenuAccountPresentation.compactWindowPair(from: windows)
+        self.init(primary: pair.fiveHour, secondary: pair.weekly, needsLogin: needsLogin)
+    }
+
+    init(primary: UsageWindow?, secondary: UsageWindow?, needsLogin: Bool) {
+        self.primary = primary
+        self.secondary = secondary
+        self.needsLogin = needsLogin
+    }
+
+    var body: some View {
         HStack(spacing: 4) {
-            compactBar(for: pair.fiveHour)
-            compactBar(for: pair.weekly)
+            compactBar(for: primary)
+            compactBar(for: secondary)
         }
         .fixedSize()
         .accessibilityHidden(true)
@@ -488,6 +500,9 @@ struct MenuPausedAccountRow: View {
     var disabledReason: String?
     var customEmptyCaption: String? = nil
     var actionLabel: String? = nil
+    /// Providers whose quota is not split into 5-hour/weekly windows (Antigravity model
+    /// families) turn this off so their bars are not captioned as missing Codex windows.
+    var reportsMissingFiveHourWeekly: Bool = true
 
     var resolvedActionLabel: String {
         if let actionLabel, !actionLabel.isEmpty {
@@ -536,10 +551,23 @@ struct MenuPausedAccountRow: View {
                     .foregroundStyle(needsLogin ? Color.primary : Color.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
+            } else if windows.count <= 2 {
                 HStack(alignment: .top, spacing: 12) {
-                    ForEach(windows, id: \.label) { window in
+                    ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
                         MenuUsageWindow(window: window, context: resetContext)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(stride(from: 0, to: windows.count, by: 2)), id: \.self) { start in
+                        HStack(alignment: .top, spacing: 12) {
+                            MenuUsageWindow(window: windows[start], context: resetContext)
+                            if start + 1 < windows.count {
+                                MenuUsageWindow(window: windows[start + 1], context: resetContext)
+                            } else {
+                                Color.clear.frame(maxWidth: .infinity)
+                            }
+                        }
                     }
                 }
             }
@@ -577,7 +605,7 @@ struct MenuPausedAccountRow: View {
     }
 
     var missingWindowCaption: String? {
-        guard !windows.isEmpty else { return nil }
+        guard reportsMissingFiveHourWeekly, !windows.isEmpty else { return nil }
         let pair = MenuAccountPresentation.compactWindowPair(from: windows)
         switch (pair.fiveHour, pair.weekly) {
         case (nil, .some):
@@ -970,6 +998,8 @@ private struct MenuUsageWindow: View {
                     Text("\(window.label) \(window.usedPercent)%")
                         .font(.system(size: 11, weight: .medium).monospacedDigit())
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .padding(.horizontal, 5)
                 }
             }

@@ -353,6 +353,153 @@ final class MenuAccountRowTests: XCTestCase {
         XCTAssertTrue(row.statusHelp.contains("single-click disabled"))
     }
 
+    func testGatewayRowFitsAt280PointsWithTwoOrMoreWindowsAndCompactLoginState() {
+        let fiveHour = fiveHourWindow(23)
+        let weekly = weeklyWindow(91)
+        let sonnet = UsageWindow(label: "Sonnet", usedPercent: 48, windowSeconds: 0, resetAt: nil)
+        let expanded = MenuGatewayAccountRow(
+            rank: 12, memberKey: "claude", displayIdentity: "deliberately-long-claude-account@example.test",
+            providerName: "Claude", windows: [fiveHour, weekly], showDragHandle: true,
+            compactPair: (fiveHour, weekly)
+        )
+        let twoWindows = MenuGatewayRowContainer(row: expanded, width: 280, rosterEnabled: true)
+        var withScopedQuota = expanded
+        withScopedQuota.windows.append(sonnet)
+        let threeWindows = MenuGatewayRowContainer(row: withScopedQuota, width: 280, rosterEnabled: true)
+        let collapsed = MenuGatewayRowContainer(
+            row: withScopedQuota.updating(isCollapsed: true), width: 280, rosterEnabled: true
+        )
+        var login = collapsed.row
+        login.windows = []
+        login.compactPair = (nil, nil)
+        login.needsLogin = true
+        let signIn = MenuGatewayRowContainer(row: login, width: 280, rosterEnabled: true)
+        for container in [twoWindows, threeWindows, collapsed, signIn] {
+            container.layoutSubtreeIfNeeded()
+            XCTAssertEqual(container.frame.width, 280)
+            XCTAssertEqual(container.subviews.first?.frame.width, 280)
+        }
+        XCTAssertGreaterThan(threeWindows.frame.height, twoWindows.frame.height)
+        XCTAssertGreaterThan(twoWindows.frame.height, collapsed.frame.height)
+        XCTAssertLessThanOrEqual(collapsed.frame.height, MenuGatewayAccountRow.collapsedMinimumHeight)
+        XCTAssertLessThanOrEqual(signIn.frame.height, 32)
+        XCTAssertEqual(collapsed.row.compactPair?.primary, fiveHour)
+        XCTAssertEqual(collapsed.row.compactPair?.secondary, weekly)
+        XCTAssertTrue(signIn.row.accessibilitySummary.contains("Sign-in required"))
+    }
+
+    func testGatewayRowWithLongServerLabelsKeepsShortRowHeightAt280Points() {
+        let longPrimary = UsageWindow(
+            label: "Claude Opus 4 extended weekly model-scoped limit window", usedPercent: 64,
+            windowSeconds: 604_800, resetAt: nil
+        )
+        let longSecondary = UsageWindow(
+            label: "Gemini 3 Pro High cadence every five hours across regions", usedPercent: 100,
+            windowSeconds: 18_000, resetAt: nil
+        )
+        let duplicate = UsageWindow(label: longSecondary.label, usedPercent: 12, windowSeconds: 18_000, resetAt: nil)
+        let short = MenuGatewayAccountRow(
+            rank: 3, memberKey: "provider", displayIdentity: "account@example.test",
+            providerName: "Antigravity", windows: [fiveHourWindow(64), weeklyWindow(100)]
+        )
+        var long = short
+        long.windows = [longPrimary, longSecondary]
+        var duplicateLabels = short
+        duplicateLabels.windows = [longSecondary, duplicate]
+
+        let shortContainer = MenuGatewayRowContainer(row: short, width: 280, rosterEnabled: true)
+        let longContainer = MenuGatewayRowContainer(row: long, width: 280, rosterEnabled: true)
+        let duplicateContainer = MenuGatewayRowContainer(row: duplicateLabels, width: 280, rosterEnabled: true)
+        for container in [shortContainer, longContainer, duplicateContainer] {
+            container.layoutSubtreeIfNeeded()
+            XCTAssertEqual(container.frame.width, 280)
+            XCTAssertEqual(container.subviews.first?.frame.width, 280)
+            XCTAssertGreaterThanOrEqual(container.frame.height, MenuGatewayAccountRow.expandedMinimumHeight)
+        }
+        XCTAssertEqual(longContainer.frame.height, shortContainer.frame.height)
+        XCTAssertEqual(duplicateContainer.frame.height, shortContainer.frame.height)
+        XCTAssertTrue(longContainer.row.accessibilitySummary.contains(longPrimary.label))
+        XCTAssertTrue(longContainer.row.accessibilitySummary.contains(longSecondary.label))
+    }
+
+    func testGatewayRowSummariesPreserveBucketLabelsResetHelpAndQuotaStates() {
+        let reset = Date(timeIntervalSince1970: 123_456)
+        let windows = [
+            UsageWindow(label: "Gemini Pro", usedPercent: 82, windowSeconds: 0, resetAt: reset),
+            UsageWindow(label: "Gemini Flash", usedPercent: 16, windowSeconds: 0, resetAt: nil),
+            UsageWindow(label: "Claude", usedPercent: 54, windowSeconds: 0, resetAt: reset),
+        ]
+        var row = MenuGatewayAccountRow(
+            rank: 1, memberKey: "antigravity", displayIdentity: "account@example.test",
+            providerName: "Antigravity", windows: windows, isCollapsed: true,
+            compactPair: (windows[0], windows[2])
+        )
+        for summary in [row.tooltipSummary, row.accessibilitySummary] {
+            XCTAssertTrue(summary.contains("Gemini Pro 82% used, \(MenuAccountPresentation.resetHelp(for: windows[0]))"))
+            XCTAssertTrue(summary.contains("Gemini Flash 16% used, Reset time unavailable"))
+            XCTAssertTrue(summary.contains("Claude 54% used, \(MenuAccountPresentation.resetHelp(for: windows[2]))"))
+        }
+
+        row.windows = []
+        row.compactPair = (nil, nil)
+        row.quotaNoticeText = "Quota rate-limited · retry in 45s"
+        XCTAssertTrue(row.tooltipSummary.contains("Quota rate-limited · retry in 45s"))
+        XCTAssertTrue(row.accessibilitySummary.contains("Quota rate-limited · retry in 45s"))
+
+        row.needsLogin = true
+        XCTAssertTrue(row.tooltipSummary.contains("Sign-in required"))
+        XCTAssertTrue(row.accessibilitySummary.contains("Sign-in required"))
+    }
+
+    func testCollapsedGatewayRowHonorsExplicitEmptyCompactPairForModelScopedWindows() {
+        let modelScoped = [
+            UsageWindow(label: "5h", usedPercent: 90, windowSeconds: 0, resetAt: nil),
+            UsageWindow(label: "Weekly", usedPercent: 100, windowSeconds: 0, resetAt: nil),
+        ]
+        let row = MenuGatewayAccountRow(
+            rank: 1,
+            memberKey: "claude-a.json",
+            displayIdentity: "claude@example.test",
+            providerName: "Claude",
+            windows: modelScoped,
+            isCollapsed: true,
+            compactPair: (nil, nil),
+            needsLogin: false
+        )
+        XCTAssertNil(row.resolvedCompactPair)
+
+        // When needsLogin is true, an empty pair still resolves so red alert tracks render.
+        var loginRow = row
+        loginRow.needsLogin = true
+        XCTAssertNotNil(loginRow.resolvedCompactPair)
+        XCTAssertNil(loginRow.resolvedCompactPair?.primary)
+        XCTAssertNil(loginRow.resolvedCompactPair?.secondary)
+    }
+
+    func testPausedProviderRowFitsThreeQuotaWindowsAt280Points() {
+        let windows = [
+            UsageWindow(label: "Gemini Pro", usedPercent: 82, windowSeconds: 0, resetAt: nil),
+            UsageWindow(label: "Gemini Flash", usedPercent: 16, windowSeconds: 0, resetAt: nil),
+            UsageWindow(label: "Claude", usedPercent: 54, windowSeconds: 0, resetAt: nil),
+        ]
+        let twoWindows = MenuPausedAccountRowContainer(row: MenuPausedAccountRow(
+            alias: "paused@example.test", planLabel: nil, isEnabled: true, needsLogin: false,
+            cooldownUntil: nil, windows: Array(windows.prefix(2)), reportsMissingFiveHourWeekly: false
+        ), width: 280) {}
+        let threeWindows = MenuPausedAccountRowContainer(row: MenuPausedAccountRow(
+            alias: "paused@example.test", planLabel: nil, isEnabled: true, needsLogin: false,
+            cooldownUntil: nil, windows: windows, reportsMissingFiveHourWeekly: false
+        ), width: 280) {}
+        threeWindows.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(threeWindows.frame.width, 280)
+        XCTAssertEqual(threeWindows.subviews.first?.frame.width, 280)
+        XCTAssertGreaterThan(threeWindows.frame.height, twoWindows.frame.height)
+        for window in windows {
+            XCTAssertTrue(threeWindows.row.accessibilitySummary.contains("\(window.label) \(window.usedPercent)% used"))
+        }
+    }
+
     func testPausedRowRendersQuotaAndCapsAndExposesSummaries() {
         var row = MenuPausedAccountRow(
             alias: "paused-account", planLabel: "Team", isEnabled: true, needsLogin: false,

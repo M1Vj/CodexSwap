@@ -168,6 +168,246 @@ final class GatewayMenuPresentationTests: XCTestCase {
         ])
     }
 
+    private let quotaNow = Date(timeIntervalSince1970: 30_000)
+
+    private func quotaBucket(
+        _ id: String, _ label: String, _ used: Int, seconds: Int? = nil, resetAt: Date? = nil,
+        scope: GatewayProviderQuotaScope = .modelScoped
+    ) -> GatewayProviderQuotaBucket {
+        .init(id: id, label: label, usedPercent: used, windowSeconds: seconds, resetAt: resetAt, scope: scope)
+    }
+
+    private func liveQuota(
+        for account: GatewayAccount, _ buckets: [GatewayProviderQuotaBucket] = [],
+        state: GatewayProviderQuotaState = .measured, age: TimeInterval = 0, cooldownUntil: Date? = nil
+    ) -> GatewayProviderQuotaSnapshot {
+        .init(memberKey: account.stableGroupKey, providerID: account.provider, state: state,
+              buckets: buckets, fetchedAt: quotaNow.addingTimeInterval(-age), cooldownUntil: cooldownUntil)
+    }
+
+    func testClaudeLiveWindowsOrderAndCompactPairKeepAccountWideSlots() {
+        let account = GatewayAccount(id: "claude", provider: "claude", quota: .init(
+            observedAt: quotaNow, usedPercentByWindow: ["5h": 12, "7d": 24]
+        ))
+        let sonnet = quotaBucket("seven_day_sonnet", "Sonnet", 100, seconds: 604_800)
+        let opus = quotaBucket("seven_day_opus", "Opus", 82, seconds: 604_800)
+        let weekly = quotaBucket("seven_day", "Weekly", 63, seconds: 604_800, scope: .accountWide)
+        let fiveHour = quotaBucket("five_hour", "5h", 41, seconds: 18_000, scope: .accountWide)
+        let quota = liveQuota(for: account, [sonnet, weekly, fiveHour, opus])
+        let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: quota, now: quotaNow)
+
+        XCTAssertEqual(windows.map(\.label), ["5h", "Weekly", "Sonnet", "Opus"])
+        XCTAssertEqual(windows.map(\.usedPercent), [41, 63, 100, 82])
+        let pair = GatewayMenuPresentation.compactQuotaPair(for: "claude", windows: windows, liveQuota: quota, now: quotaNow)
+        XCTAssertEqual(pair.primary?.label, "5h")
+        XCTAssertEqual(pair.secondary?.label, "Weekly")
+
+        let withoutWeekly = liveQuota(for: account, [opus, fiveHour, sonnet])
+        let onlyWeekly = liveQuota(for: account, [opus, weekly, sonnet])
+        let partialCases: [(GatewayProviderQuotaSnapshot, String?, String?)] = [
+            (withoutWeekly, "5h", nil), (onlyWeekly, nil, "Weekly"),
+        ]
+        for (partial, primary, secondary) in partialCases {
+            let partialWindows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: partial, now: quotaNow)
+            let partialPair = GatewayMenuPresentation.compactQuotaPair(
+                for: "claude", windows: partialWindows, liveQuota: partial, now: quotaNow
+            )
+            XCTAssertEqual(partialPair.primary?.label, primary)
+            XCTAssertEqual(partialPair.secondary?.label, secondary)
+        }
+
+        let stale = liveQuota(for: account, [sonnet, weekly, fiveHour, opus], age: 1_200)
+        for fallback in [stale, nil] {
+            let passive = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: fallback, now: quotaNow)
+            XCTAssertEqual(passive.map(\.label), ["5h", "Weekly"])
+            XCTAssertEqual(passive.map(\.usedPercent), [12, 24])
+        }
+    }
+
+    func testAntigravityLiveWindowsAndCompactPairOrderByUtilizationResetLabelAndID() {
+        let account = GatewayAccount(id: "antigravity", provider: "antigravity")
+        let earlier = quotaNow.addingTimeInterval(300)
+        let later = quotaNow.addingTimeInterval(600)
+        let low = quotaBucket("low", "Low", 10, resetAt: earlier)
+        let high = quotaBucket("high", "High", 100, resetAt: later)
+        let zulu = quotaBucket("z", "Zulu", 90, resetAt: earlier)
+        let beta = quotaBucket("b", "Beta", 90, resetAt: later)
+        let unknownReset = quotaBucket("no-reset", "Aardvark", 90)
+        let alphaB = quotaBucket("alpha-b", "Alpha", 90, seconds: 3600, resetAt: earlier)
+        let alphaA = quotaBucket("alpha-a", "Alpha", 90, seconds: 7200, resetAt: earlier)
+        let quota = liveQuota(for: account, [low, zulu, beta, alphaB, high, unknownReset, alphaA])
+        let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: quota, now: quotaNow)
+
+        XCTAssertEqual(windows.map(\.label), ["Low", "Zulu", "Beta", "Alpha", "High", "Aardvark", "Alpha"])
+        let pair = GatewayMenuPresentation.compactQuotaPair(for: "antigravity", windows: windows, liveQuota: quota, now: quotaNow)
+        XCTAssertEqual(pair.primary?.label, "High")
+        XCTAssertEqual(pair.secondary?.label, "Alpha")
+        XCTAssertEqual(pair.secondary?.windowSeconds, 7200)
+        XCTAssertEqual(pair.secondary?.resetAt, earlier)
+
+        for buckets in [[low], []] {
+            let snapshot = liveQuota(for: account, buckets)
+            let projected = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: snapshot, now: quotaNow)
+            let compact = GatewayMenuPresentation.compactQuotaPair(
+                for: "antigravity", windows: projected, liveQuota: snapshot, now: quotaNow
+            )
+            XCTAssertEqual(compact.primary?.label, buckets.first?.label)
+            XCTAssertNil(compact.secondary)
+        }
+    }
+
+    func testClaudeCollapseAndRecoveryDependOnAccountWideWeeklyQuotaOrLogin() {
+        let account = GatewayAccount(id: "claude", provider: "claude")
+        let sonnet = quotaBucket("seven_day_sonnet", "Sonnet", 100, seconds: 604_800)
+        let depleted = quotaBucket("seven_day", "Weekly", 100, seconds: 604_800, scope: .accountWide)
+        let available = quotaBucket("seven_day", "Weekly", 99, seconds: 604_800, scope: .accountWide)
+        let cases = [
+            (liveQuota(for: account, [depleted]), true, false),
+            (liveQuota(for: account, [sonnet, available]), false, true),
+            (liveQuota(for: account, [sonnet]), false, false),
+            (liveQuota(for: account, state: .needsLogin), true, false),
+            (liveQuota(for: account, [available], age: 1_200), false, false),
+            (liveQuota(for: account, [available], state: .unavailable), false, false),
+            (liveQuota(for: account, [available], state: .rateLimited), false, false),
+        ]
+
+        assertQuotaCollapse(for: account, cases: cases)
+    }
+
+    func testAntigravityCollapseRequiresEveryBucketDepletedAndRecoveryRequiresOneAvailable() {
+        let account = GatewayAccount(id: "antigravity", provider: "antigravity")
+        let depleted = quotaBucket("pro", "Gemini Pro", 100)
+        let anotherDepleted = quotaBucket("flash", "Gemini Flash", 100)
+        let available = quotaBucket("flash", "Gemini Flash", 99)
+        let cases = [
+            (liveQuota(for: account, [depleted, anotherDepleted]), true, false),
+            (liveQuota(for: account, [depleted, available]), false, true),
+            (liveQuota(for: account), false, false),
+            (liveQuota(for: account, state: .needsLogin), true, false),
+            (liveQuota(for: account, [available], age: 1_200), false, false),
+            (liveQuota(for: account, [available], state: .rateLimited), false, false),
+            (liveQuota(for: account, [available], state: .unavailable), false, false),
+        ]
+
+        assertQuotaCollapse(for: account, cases: cases)
+    }
+
+    private func assertQuotaCollapse(
+        for account: GatewayAccount, cases: [(GatewayProviderQuotaSnapshot, Bool, Bool)],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        for (snapshot, autoCollapse, recovered) in cases {
+            let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: snapshot, now: quotaNow)
+            XCTAssertEqual(GatewayMenuPresentation.shouldAutoCollapse(
+                providerID: account.provider, liveQuota: snapshot, windows: windows, now: quotaNow
+            ), autoCollapse, "\(snapshot.state), \(snapshot.buckets.map(\.usedPercent))", file: file, line: line)
+            XCTAssertEqual(GatewayMenuPresentation.hasConfirmedRecovery(
+                providerID: account.provider, liveQuota: snapshot, windows: windows, now: quotaNow
+            ), recovered, "\(snapshot.state), \(snapshot.buckets.map(\.usedPercent))", file: file, line: line)
+        }
+    }
+
+    func testClaudeCollapseFallsBackToGatewayWeeklyWhenLiveQuotaIsMissingOrStale() {
+        let depletedGateway = GatewayAccount(id: "claude-depleted", provider: "claude", quota: .init(
+            observedAt: quotaNow, usedPercentByWindow: ["5h": 20, "7d": 100]
+        ))
+        let availableGateway = GatewayAccount(id: "claude-available", provider: "claude", quota: .init(
+            observedAt: quotaNow, usedPercentByWindow: ["5h": 20, "7d": 40]
+        ))
+        let staleDepleted = liveQuota(
+            for: availableGateway,
+            [quotaBucket("seven_day", "Weekly", 100, seconds: 604_800, scope: .accountWide)],
+            age: 1_200
+        )
+        let cases: [(GatewayAccount, GatewayProviderQuotaSnapshot?, Bool)] = [
+            (depletedGateway, nil, true),
+            (availableGateway, staleDepleted, false),
+        ]
+        for (account, snapshot, expected) in cases {
+            let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: snapshot, now: quotaNow)
+            XCTAssertEqual(GatewayMenuPresentation.shouldAutoCollapse(
+                providerID: "claude", liveQuota: snapshot, windows: windows, now: quotaNow
+            ), expected, account.id)
+            XCTAssertFalse(GatewayMenuPresentation.hasConfirmedRecovery(
+                providerID: "claude", liveQuota: snapshot, windows: windows, now: quotaNow
+            ), account.id)
+        }
+    }
+
+    func testStaleNeedsLoginStillAutoCollapsesWithoutConfirmingRecovery() {
+        for provider in ["claude", "antigravity"] {
+            let account = GatewayAccount(id: provider, provider: provider)
+            assertQuotaCollapse(for: account, cases: [
+                (liveQuota(for: account, state: .needsLogin, age: 1_200), true, false),
+            ])
+        }
+    }
+
+    func testAntigravityCompactPairFallsBackToWindowsWhenLiveQuotaIsStale() {
+        let account = GatewayAccount(id: "antigravity", provider: "antigravity")
+        let stale = liveQuota(for: account, [quotaBucket("live-only", "Live Only", 100)], age: 1_200)
+        let windows = [
+            UsageWindow(label: "Gemini Flash", usedPercent: 30, windowSeconds: 18_000, resetAt: nil),
+            UsageWindow(label: "Gemini Pro", usedPercent: 80, windowSeconds: 18_000, resetAt: nil),
+        ]
+        let pair = GatewayMenuPresentation.compactQuotaPair(
+            for: "antigravity", windows: windows, liveQuota: stale, now: quotaNow
+        )
+        XCTAssertEqual(pair.primary?.label, "Gemini Pro")
+        XCTAssertEqual(pair.secondary?.label, "Gemini Flash")
+    }
+
+    func testAntigravityRateLimitedSnapshotWithFreshDepletedBucketsCollapsesWithoutRecovery() {
+        let account = GatewayAccount(id: "antigravity", provider: "antigravity")
+        let depleted = [quotaBucket("pro", "Gemini Pro", 100), quotaBucket("flash", "Gemini Flash", 100)]
+        assertQuotaCollapse(for: account, cases: [
+            (liveQuota(for: account, depleted, state: .rateLimited), true, false),
+            (liveQuota(for: account, depleted, state: .rateLimited, cooldownUntil: quotaNow.addingTimeInterval(45)), true, false),
+        ])
+    }
+
+    func testLiveQuotaFreshnessNoticesAndPausedRowsReflectProviderState() {
+        let account = GatewayAccount(id: "claude-paused", provider: "claude", disabled: true)
+        let measured = liveQuota(for: account, [quotaBucket("sonnet", "Sonnet", 46)], age: 60)
+        let paused = GatewayMenuPresentation.pausedGatewayAccountRow(
+            account: account, among: [account], isEnabled: true, disabledReason: nil,
+            liveQuota: measured, now: quotaNow
+        )
+        XCTAssertEqual(paused.windows.map(\.label), ["Sonnet"])
+        XCTAssertEqual(paused.windows.map(\.usedPercent), [46])
+        XCTAssertFalse(paused.needsLogin)
+        XCTAssertEqual(GatewayMenuPresentation.liveQuotaFreshnessText(
+            for: account, liveQuota: measured, now: quotaNow
+        ), "Updated 1m ago")
+        XCTAssertNil(GatewayMenuPresentation.liveQuotaNoticeText(
+            for: "claude", liveQuota: measured, windows: paused.windows, now: quotaNow
+        ))
+
+        let login = liveQuota(for: account, state: .needsLogin)
+        let limited = liveQuota(for: account, state: .rateLimited, cooldownUntil: quotaNow.addingTimeInterval(45))
+        let cases = [
+            (login, "Sign-in required", "Sign-in required · re-authenticate in Providers", true),
+            (limited, "Rate-limited · retry in 45s", "Quota rate-limited · retry in 45s", false),
+            (liveQuota(for: account), "No recent quota data", "Quota unavailable · refresh usage", false),
+            (liveQuota(for: account, state: .unavailable), "No recent quota data", "Quota unavailable · refresh usage", false),
+        ]
+        for (snapshot, freshness, notice, needsLogin) in cases {
+            XCTAssertEqual(GatewayMenuPresentation.liveQuotaFreshnessText(
+                for: account, liveQuota: snapshot, now: quotaNow
+            ), freshness)
+            XCTAssertEqual(GatewayMenuPresentation.liveQuotaNoticeText(
+                for: "claude", liveQuota: snapshot, windows: [], now: quotaNow
+            ), notice)
+            let row = GatewayMenuPresentation.pausedGatewayAccountRow(
+                account: account, among: [account], isEnabled: true, disabledReason: nil,
+                liveQuota: snapshot, now: quotaNow
+            )
+            XCTAssertTrue(row.windows.isEmpty)
+            XCTAssertEqual(row.needsLogin, needsLogin)
+            XCTAssertTrue(row.emptyUsageCaption.contains(notice))
+        }
+    }
+
     func testUsageWindowsOmitStaleAndEmptyObservations() {
         let now = Date(timeIntervalSince1970: 30_000)
         let atCutoff = GatewayQuota(observedAt: now.addingTimeInterval(-900), usedPercentByWindow: ["primary": 25])
@@ -820,5 +1060,78 @@ final class GatewayMenuPresentationTests: XCTestCase {
         }
         XCTAssertFalse(allTitles.contains(where: { $0.contains(rawHexID) }), "Raw hex ID leaked into menu titles: \(allTitles)")
         XCTAssertTrue(allTitles.contains("Codex account"), "Expected fallback 'Codex account' in \(allTitles)")
+    }
+
+    func testRetryCountdownHandlesExtremeFutureDeadlinesWithoutOverflow() {
+        let now = Date(timeIntervalSince1970: 1_797_004_800)
+        XCTAssertEqual(GatewayMenuPresentation.retryCountdown(until: now.addingTimeInterval(30), now: now), "30s")
+        XCTAssertEqual(GatewayMenuPresentation.retryCountdown(until: now.addingTimeInterval(240), now: now), "4m")
+        XCTAssertEqual(GatewayMenuPresentation.retryCountdown(until: now.addingTimeInterval(3_900), now: now), "1h 5m")
+        XCTAssertEqual(GatewayMenuPresentation.retryCountdown(until: now.addingTimeInterval(7_200), now: now), "2h")
+        XCTAssertEqual(GatewayMenuPresentation.retryCountdown(until: now.addingTimeInterval(90_000), now: now), "1d 1h")
+        let huge = GatewayMenuPresentation.retryCountdown(until: now.addingTimeInterval(TimeInterval(Int.max)), now: now)
+        XCTAssertFalse(huge.isEmpty)
+        let distant = GatewayMenuPresentation.retryCountdown(until: .distantFuture, now: now)
+        XCTAssertFalse(distant.isEmpty)
+    }
+
+    func testClaudeCompactQuotaPairIgnoresModelScopedBucketsLabeledWeeklyOrFiveHour() {
+        let now = Date(timeIntervalSince1970: 1_797_004_800)
+        let scopedOnly = GatewayProviderQuotaSnapshot(
+            memberKey: "claude-a.json",
+            providerID: "claude",
+            state: .measured,
+            buckets: [
+                GatewayProviderQuotaBucket(
+                    id: "custom_5h", label: "5h", usedPercent: 95,
+                    windowSeconds: 18_000, resetAt: now.addingTimeInterval(600), scope: .modelScoped
+                ),
+                GatewayProviderQuotaBucket(
+                    id: "custom_weekly", label: "Weekly", usedPercent: 100,
+                    windowSeconds: 604_800, resetAt: now.addingTimeInterval(3_600), scope: .modelScoped
+                ),
+            ],
+            fetchedAt: now
+        )
+        let account = GatewayAccount(
+            id: "claude-a", provider: "claude", email: "a@example.test",
+            disabled: false, success: 1, failed: 0, recentRequests: [], quota: nil, modelQuotas: [:],
+            credentialName: "claude-a.json", authIndex: "idx"
+        )
+        let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: scopedOnly, now: now)
+        let pair = GatewayMenuPresentation.compactQuotaPair(
+            for: "claude", windows: windows, liveQuota: scopedOnly, now: now
+        )
+        XCTAssertNil(pair.primary)
+        XCTAssertNil(pair.secondary)
+        XCTAssertFalse(GatewayMenuPresentation.shouldAutoCollapse(
+            providerID: "claude", liveQuota: scopedOnly, windows: windows, now: now
+        ))
+    }
+
+    func testLegacyAnthropicCollapsePreferenceMigratesToCanonicalClaudeKey() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fileURL = dir.appendingPathComponent("menu-collapse-v1.json")
+
+        let legacyKey = try XCTUnwrap(
+            GatewayMenuPresentation.legacyGatewayCollapseKey(rawProviderID: "anthropic", memberKey: "claude-1.json")
+        )
+        let canonicalKey = GatewayMenuPresentation.gatewayCollapseKey(providerID: "anthropic", memberKey: "claude-1.json")
+        XCTAssertEqual(legacyKey, "provider:anthropic:claude-1.json")
+        XCTAssertEqual(canonicalKey, "provider:claude:claude-1.json")
+
+        var initial = MenuAccountCollapseStore(url: fileURL)
+        initial.setCollapsed(true, for: legacyKey, autoCollapse: false)
+        XCTAssertTrue(initial.explicitlyCollapsed.contains(legacyKey))
+
+        var upgraded = MenuAccountCollapseStore(url: fileURL)
+        upgraded.migrateKey(from: legacyKey, to: canonicalKey)
+        XCTAssertTrue(upgraded.isCollapsed(key: canonicalKey, autoCollapse: false))
+        XCTAssertFalse(upgraded.explicitlyCollapsed.contains(legacyKey))
+
+        let persisted = MenuAccountCollapseStore(url: fileURL)
+        XCTAssertEqual(persisted.explicitlyCollapsed, [canonicalKey])
     }
 }

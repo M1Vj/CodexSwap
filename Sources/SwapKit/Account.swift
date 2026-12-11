@@ -40,14 +40,17 @@ public struct UsageWindow: Codable, Sendable, Equatable {
         if label.caseInsensitiveCompare("Weekly") == .orderedSame {
             return 604800
         }
-        if label.hasSuffix("d"), let days = Int(label.dropLast()) {
-            return days * 86400
+        if label.hasSuffix("d"), let days = Int(label.dropLast()), days > 0 {
+            let (seconds, overflow) = days.multipliedReportingOverflow(by: 86400)
+            return overflow ? 0 : seconds
         }
-        if label.hasSuffix("h"), let hours = Int(label.dropLast()) {
-            return hours * 3600
+        if label.hasSuffix("h"), let hours = Int(label.dropLast()), hours > 0 {
+            let (seconds, overflow) = hours.multipliedReportingOverflow(by: 3600)
+            return overflow ? 0 : seconds
         }
-        if label.hasSuffix("m"), let mins = Int(label.dropLast()) {
-            return mins * 60
+        if label.hasSuffix("m"), let mins = Int(label.dropLast()), mins > 0 {
+            let (seconds, overflow) = mins.multipliedReportingOverflow(by: 60)
+            return overflow ? 0 : seconds
         }
         return 0
     }
