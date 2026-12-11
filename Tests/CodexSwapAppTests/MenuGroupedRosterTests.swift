@@ -1,6 +1,6 @@
 import AppKit
 import XCTest
-import SwapKit
+@testable import SwapKit
 @testable import CodexSwapApp
 
 @MainActor
@@ -658,6 +658,275 @@ final class MenuGroupedRosterTests: XCTestCase {
         XCTAssertEqual(try account("alpha", in: roster).row.rankLabel, "#1")
         XCTAssertEqual(try account("beta", in: roster).row.rankLabel, "#2")
         XCTAssertEqual(try header(primaryID, in: roster).row.rankRange, 1...2)
+    }
+
+    func testSplitVisibleAndPausedGatewayAccountsKeepsDisabledGroupMembersInRoster() {
+        let active = GatewayAccount(
+            id: "antigravity-active.json", provider: "antigravity", email: "active@example.com",
+            disabled: false, success: nil, failed: nil, recentRequests: [], quota: nil, modelQuotas: [:],
+            credentialName: "antigravity-active.json", authIndex: nil
+        )
+        let pausedInDisabledGroup = GatewayAccount(
+            id: "antigravity-group-off.json", provider: "antigravity", email: "groupoff@example.com",
+            disabled: true, success: nil, failed: nil, recentRequests: [], quota: nil, modelQuotas: [:],
+            credentialName: "antigravity-group-off.json", authIndex: nil
+        )
+        let individuallyPaused = GatewayAccount(
+            id: "antigravity-paused.json", provider: "antigravity", email: "paused@example.com",
+            disabled: true, success: nil, failed: nil, recentRequests: [], quota: nil, modelQuotas: [:],
+            credentialName: "antigravity-paused.json", authIndex: nil
+        )
+        let split = GatewayMenuPresentation.splitVisibleAndPausedGatewayAccounts(
+            [active, pausedInDisabledGroup, individuallyPaused],
+            isMemberInDisabledGroup: { $0 == "antigravity-group-off.json" }
+        )
+        XCTAssertEqual(split.visible.map(\.stableGroupKey), ["antigravity-active.json", "antigravity-group-off.json"])
+        XCTAssertEqual(split.paused.map(\.stableGroupKey), ["antigravity-paused.json"])
+    }
+
+    func testMergeVisibleUngroupedOrderPreservesHiddenPausedAccountPositions() {
+        // Reordering visible accounts C above B must leave hidden Paused A at index 0.
+        let reordered = GatewayMenuPresentation.mergeVisibleUngroupedOrder(
+            currentUngrouped: ["paused-a", "b", "c"],
+            visibleUngrouped: ["c", "b"]
+        )
+        XCTAssertEqual(reordered, ["paused-a", "c", "b"])
+
+        // Dragging a previously grouped account to the top of Ungrouped keeps it at rank 1
+        // so hidden paused-a stays at rank 2 instead of shifting up to rank 1.
+        let ungroupedAtTop = GatewayMenuPresentation.mergeVisibleUngroupedOrder(
+            currentUngrouped: ["paused-a", "b", "paused-d", "c"],
+            visibleUngrouped: ["from-group", "c", "b"]
+        )
+        XCTAssertEqual(ungroupedAtTop, ["from-group", "paused-a", "c", "paused-d", "b"])
+
+        // Dragging a previously grouped account between B and C preserves paused-a at the top.
+        let ungroupedMiddle = GatewayMenuPresentation.mergeVisibleUngroupedOrder(
+            currentUngrouped: ["paused-a", "b", "c"],
+            visibleUngrouped: ["b", "from-group", "c"]
+        )
+        XCTAssertEqual(ungroupedMiddle, ["paused-a", "b", "from-group", "c"])
+    }
+
+    func testPausedGatewayAccountRowFormatsClaudeWindowsObservedCountsAndUnmanagedState() {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let claude = GatewayAccount(
+            id: "claude-work.json",
+            provider: "claude",
+            email: "work@example.com",
+            disabled: true,
+            success: 4,
+            failed: 0,
+            recentRequests: [],
+            quota: GatewayQuota(observedAt: now, usedPercentByWindow: ["5h": 30, "7d": 60]),
+            modelQuotas: [:],
+            credentialName: "claude-work.json",
+            authIndex: nil,
+            planType: "pro"
+        )
+        let antigravity = GatewayAccount(
+            id: "antigravity-paused.json",
+            provider: "antigravity",
+            email: "ag@example.com",
+            disabled: true,
+            success: 12,
+            failed: 1,
+            recentRequests: [],
+            quota: nil,
+            modelQuotas: [:],
+            credentialName: "antigravity-paused.json",
+            authIndex: nil
+        )
+        let unmanaged = GatewayAccount(
+            id: "antigravity-ext.json",
+            provider: "antigravity",
+            email: "ext@example.com",
+            disabled: true
+        )
+
+        let claudeRow = GatewayMenuPresentation.pausedGatewayAccountRow(
+            account: claude, among: [claude], isEnabled: true, disabledReason: nil, now: now
+        )
+        XCTAssertEqual(claudeRow.windows.map(\.label), ["5h", "Weekly"])
+        XCTAssertEqual(claudeRow.resolvedActionLabel, "Enable")
+        XCTAssertTrue(claudeRow.isEnabled)
+        XCTAssertEqual(claudeRow.planLabel, "Pro")
+
+        let agRow = GatewayMenuPresentation.pausedGatewayAccountRow(
+            account: antigravity, among: [antigravity, unmanaged], isEnabled: true, disabledReason: nil, now: now
+        )
+        XCTAssertTrue(agRow.windows.isEmpty)
+        XCTAssertTrue(agRow.emptyUsageCaption.contains("12 ok"))
+        XCTAssertTrue(agRow.emptyUsageCaption.contains("1 failed"))
+        XCTAssertEqual(agRow.resolvedActionLabel, "Enable")
+
+        let unmanagedRow = GatewayMenuPresentation.pausedGatewayAccountRow(
+            account: unmanaged, among: [antigravity, unmanaged], isEnabled: true, disabledReason: nil, now: now
+        )
+        XCTAssertFalse(unmanagedRow.isEnabled)
+        XCTAssertEqual(unmanagedRow.resolvedActionLabel, "Unmanaged")
+        XCTAssertTrue(unmanagedRow.emptyUsageCaption.contains("Managed externally"))
+        XCTAssertTrue(unmanagedRow.tooltipSummary.contains("Managed externally"))
+    }
+
+    func testPausedAccountsMenuControllerSwitchesLiveAcrossProviderTabsAndHidesWhenEmpty() throws {
+        let emptyMenu = NSMenu()
+        let emptyController = MenuPausedAccountsMenuController()
+        XCTAssertNil(emptyController.configure(
+            entriesByProvider: ["codex": [], "antigravity": []],
+            selectedProviderID: "codex",
+            in: emptyMenu,
+            delegate: nil
+        ))
+        XCTAssertTrue(emptyMenu.items.isEmpty)
+
+        var enabled: [String] = []
+        let makeEntry: (String) -> MenuPausedSubmenuEntry = { alias in
+            MenuPausedSubmenuEntry(
+                menuTitle: "Enable Routing — \(alias)",
+                row: MenuPausedAccountRow(
+                    alias: alias, planLabel: nil, isEnabled: true, needsLogin: false,
+                    cooldownUntil: nil, windows: []
+                ),
+                onEnable: { enabled.append(alias) }
+            )
+        }
+        let menu = NSMenu()
+        let controller = MenuPausedAccountsMenuController()
+        let item = try XCTUnwrap(controller.configure(
+            entriesByProvider: [
+                "codex": [makeEntry("codex-a"), makeEntry("codex-b")],
+                "antigravity": [],
+                "claude": [makeEntry("claude-a")],
+            ],
+            selectedProviderID: "codex",
+            in: menu,
+            delegate: nil
+        ))
+
+        XCTAssertFalse(item.isHidden)
+        XCTAssertEqual(item.title, "Paused Accounts (2)")
+        XCTAssertEqual(item.submenu?.items.map(\.title), ["Enable Routing — codex-a", "Enable Routing — codex-b"])
+
+        controller.update(forProviderID: "antigravity", in: menu, delegate: nil)
+        XCTAssertTrue(item.isHidden)
+        XCTAssertNil(item.submenu)
+
+        controller.update(forProviderID: "claude", in: menu, delegate: nil)
+        XCTAssertFalse(item.isHidden)
+        XCTAssertEqual(item.title, "Paused Accounts (1)")
+        XCTAssertEqual(item.submenu?.items.map(\.title), ["Enable Routing — claude-a"])
+
+        let claudeContainer = try XCTUnwrap(item.submenu?.items.first?.view as? MenuPausedAccountRowContainer)
+        XCTAssertTrue(claudeContainer.accessibilityPerformPress())
+        XCTAssertEqual(enabled, ["claude-a"])
+    }
+
+    func testLiveMenuUpdatesPausedAccountsItemWhenSwitchingProviderTabs() {
+        let menu = NSMenu()
+        let controller = MenuPausedAccountsMenuController()
+        let codex = codexPanel()
+        let antigravity = antigravityPanel()
+        let claude = MenuProviderPanelData(
+            tab: MenuProviderTab(providerID: "claude", title: "Claude", accountCount: 1, activeCount: 0),
+            caption: nil,
+            isEnabled: true,
+            allowsReorder: false,
+            disabledReason: nil,
+            sections: [],
+            emptyMessage: "All Claude accounts are paused — open Paused Accounts below."
+        )
+        let roster = MenuGroupedRosterView(
+            panels: [codex, antigravity, claude],
+            selectedProviderID: "codex",
+            onSelectProvider: { providerID in
+                controller.update(forProviderID: providerID, in: menu, delegate: nil)
+            }
+        )
+        let rosterItem = NSMenuItem(
+            title: "Accounts",
+            action: #selector(MenuGroupedRosterView.selectFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        rosterItem.target = roster
+        rosterItem.view = roster
+        menu.addItem(rosterItem)
+
+        let pausedItem = controller.configure(
+            entriesByProvider: [
+                "codex": [
+                    MenuPausedSubmenuEntry(
+                        menuTitle: "Enable Routing — paused-codex",
+                        row: MenuPausedAccountRow(
+                            alias: "paused-codex", planLabel: "Plus", isEnabled: true, needsLogin: false,
+                            cooldownUntil: nil, windows: []
+                        ),
+                        onEnable: {}
+                    ),
+                ],
+                "antigravity": [],
+                "claude": [
+                    MenuPausedSubmenuEntry(
+                        menuTitle: "Enable Routing — paused-claude",
+                        row: MenuPausedAccountRow(
+                            alias: "paused-claude", planLabel: "Pro", isEnabled: true, needsLogin: false,
+                            cooldownUntil: nil, windows: []
+                        ),
+                        onEnable: {}
+                    ),
+                ],
+            ],
+            selectedProviderID: "codex",
+            in: menu,
+            delegate: nil
+        )
+        var verifiedAllTabs = false
+        let delegate = MenuAccountRosterDragTests.LiveMenuDelegate { tracking in
+            do {
+                let item = try XCTUnwrap(pausedItem)
+                let initialWindow = try XCTUnwrap(roster.window)
+                let initialChromeHeight = initialWindow.frame.height - roster.intrinsicContentSize.height
+                XCTAssertFalse(item.isHidden)
+                XCTAssertEqual(item.title, "Paused Accounts (1)")
+                XCTAssertEqual(item.submenu?.items.map(\.title), ["Enable Routing — paused-codex"])
+
+                let bar = try XCTUnwrap(roster.tabBarView)
+                try self.click(bar, at: try self.tabPoint(in: bar, provider: "antigravity"))
+                tracking.after {
+                    XCTAssertFalse(tracking.didClose)
+                    XCTAssertTrue(item.isHidden)
+                    XCTAssertNil(item.submenu)
+                    do {
+                        let hiddenWindow = try XCTUnwrap(roster.window)
+                        let hiddenChromeHeight = hiddenWindow.frame.height - roster.intrinsicContentSize.height
+                        XCTAssertLessThan(hiddenChromeHeight, initialChromeHeight - 10)
+                        try self.click(bar, at: try self.tabPoint(in: bar, provider: "claude"))
+                        tracking.after {
+                            XCTAssertFalse(tracking.didClose)
+                            XCTAssertFalse(item.isHidden)
+                            XCTAssertEqual(item.title, "Paused Accounts (1)")
+                            XCTAssertEqual(item.submenu?.items.map(\.title), ["Enable Routing — paused-claude"])
+                            if let restoredWindow = roster.window {
+                                let restoredChromeHeight = restoredWindow.frame.height - roster.intrinsicContentSize.height
+                                XCTAssertEqual(restoredChromeHeight, initialChromeHeight, accuracy: 2)
+                            } else {
+                                XCTFail("Expected live menu window on Claude tab")
+                            }
+                            verifiedAllTabs = true
+                            menu.cancelTrackingWithoutAnimation()
+                        }
+                    } catch {
+                        XCTFail("Failed switching to Claude tab: \(error)")
+                        menu.cancelTrackingWithoutAnimation()
+                    }
+                }
+            } catch {
+                XCTFail("Live tab-dependent paused accounts check failed: \(error)")
+                menu.cancelTrackingWithoutAnimation()
+            }
+        }
+        delegate.popUp(menu)
+        XCTAssertTrue(verifiedAllTabs)
     }
 
     func testLiveMenuResizesForGroupCollapseExpansionAndTabSwitchWithoutClosing() {

@@ -902,6 +902,124 @@ struct GatewayMenuPresentation {
         return tabs
     }
 
+    /// Splits a provider's gateway accounts into rows visible in the main menubar roster
+    /// (enabled accounts plus accounts inside disabled groups so the group can be toggled
+    /// back on in place) and individually paused accounts for that provider's `Paused Accounts` submenu.
+    static func splitVisibleAndPausedGatewayAccounts(
+        _ accounts: [GatewayAccount],
+        isMemberInDisabledGroup: (String) -> Bool
+    ) -> (visible: [GatewayAccount], paused: [GatewayAccount]) {
+        var visible: [GatewayAccount] = []
+        var paused: [GatewayAccount] = []
+        for account in accounts {
+            if account.disabled == true && !isMemberInDisabledGroup(account.stableGroupKey) {
+                paused.append(account)
+            } else {
+                visible.append(account)
+            }
+        }
+        return (visible, paused)
+    }
+
+    /// Merges a reordered list of visible ungrouped member keys back into the full
+    /// ungrouped order while preserving hidden (individually paused) accounts at their
+    /// original relative positions. Any keys newly moved from a group into Ungrouped
+    /// are inserted immediately before the next visible neighbor (or appended if last).
+    static func mergeVisibleUngroupedOrder(
+        currentUngrouped: [String],
+        visibleUngrouped: [String]
+    ) -> [String] {
+        guard !visibleUngrouped.isEmpty else { return currentUngrouped }
+        var seenVisible: Set<String> = []
+        let dedupedVisible = visibleUngrouped.filter { seenVisible.insert($0).inserted }
+        let currentSet = Set(currentUngrouped)
+        let existingVisible = dedupedVisible.filter { currentSet.contains($0) }
+        let existingVisibleSet = Set(existingVisible)
+
+        // First refill slots of previously-ungrouped visible keys in place, keeping hidden keys fixed.
+        var refill = existingVisible.makeIterator()
+        var merged = currentUngrouped.map { key -> String in
+            if existingVisibleSet.contains(key), let next = refill.next() {
+                return next
+            }
+            return key
+        }
+
+        // Then insert any keys newly moved out of a group into Ungrouped at their visible position.
+        // Leading newly-ungrouped keys (formerly higher-priority grouped accounts dropped at the
+        // top of Ungrouped) stay ahead of leading hidden accounts so paused ranks don't shift up.
+        var leadingInsertIndex = 0
+        for (index, key) in dedupedVisible.enumerated() {
+            guard !currentSet.contains(key) else { continue }
+            let allPrecedingWereNew = dedupedVisible[..<index].allSatisfy { !currentSet.contains($0) }
+            if allPrecedingWereNew {
+                merged.insert(key, at: leadingInsertIndex)
+                leadingInsertIndex += 1
+            } else if let anchor = dedupedVisible[(index + 1)...].first(where: { merged.contains($0) }),
+                      let anchorIndex = merged.firstIndex(of: anchor) {
+                merged.insert(key, at: anchorIndex)
+            } else {
+                merged.append(key)
+            }
+        }
+        return merged
+    }
+
+    static func pausedGatewayAccountRow(
+        account: GatewayAccount,
+        among providerAccounts: [GatewayAccount],
+        isEnabled: Bool,
+        disabledReason: String?,
+        now: Date = Date()
+    ) -> MenuPausedAccountRow {
+        let displayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(account, among: providerAccounts)
+        let planLabel = GatewayAccountListPresentation.planBadge(account)
+        let windows = usageWindows(for: account, now: now)
+        let quota = quotaSummary(account, now: now)
+        let counts = compactCounts(account)
+        let canEnable = isEnabled && account.canManage
+        let effectiveDisabledReason: String?
+        let actionLabel: String?
+        if !account.canManage {
+            effectiveDisabledReason = "Managed externally — edit or re-enable outside CodexSwap"
+            actionLabel = "Unmanaged"
+        } else {
+            effectiveDisabledReason = disabledReason
+            actionLabel = nil
+        }
+
+        var detailParts: [String] = []
+        if !account.canManage {
+            detailParts.append("Managed externally")
+        }
+        if let observed = quota.percent {
+            detailParts.append("Observed usage \(observed)%")
+        }
+        if !counts.isEmpty {
+            detailParts.append(counts)
+        }
+        if !quota.freshness.isEmpty {
+            detailParts.append(quota.freshness)
+        }
+        if detailParts.isEmpty {
+            detailParts.append("Paused")
+        }
+
+        return MenuPausedAccountRow(
+            alias: displayIdentity,
+            planLabel: planLabel,
+            isEnabled: canEnable,
+            needsLogin: false,
+            cooldownUntil: nil,
+            windows: windows,
+            usageLimitSettings: .disabled,
+            embeddedRouting: true,
+            disabledReason: effectiveDisabledReason,
+            customEmptyCaption: detailParts.joined(separator: " · "),
+            actionLabel: actionLabel
+        )
+    }
+
     static func statusText(_ snapshot: GatewaySnapshot, phase: GatewayRuntime.Phase? = nil) -> String {
         if phase == .crashed { return "Gateway crashed" }
         if phase == .starting, snapshot.status != .reachable { return "Starting…" }
