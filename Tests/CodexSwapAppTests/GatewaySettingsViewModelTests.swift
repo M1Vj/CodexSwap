@@ -455,6 +455,331 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         )
     }
 
+    private enum RoutingCall: Equatable, Sendable {
+        case setPriority(String, Int)
+        case setDisabled(String, Bool)
+        case refresh
+    }
+
+    private func makeRoutingModel(recording calls: ActionRecorder<RoutingCall>) -> GatewayViewModel {
+        makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await calls.record(.refresh) },
+            setDisabled: { disabled, account in await calls.record(.setDisabled(account.id, disabled)) },
+            setPriority: { priority, account in await calls.record(.setPriority(account.id, priority)) }
+        ))
+    }
+
+    private func managedRoutingAccount(_ id: String, disabled: Bool = false, priority: Int? = nil) -> GatewayAccount {
+        GatewayAccount(
+            id: id, provider: "claude", email: nil, disabled: disabled, success: nil, failed: nil,
+            recentRequests: [], quota: nil, modelQuotas: [:], priority: priority,
+            credentialName: "\(id).json", authIndex: nil
+        )
+    }
+
+    func testProviderRankingWritesDenseManagedPrioritiesAndRefreshesOnce() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls)
+        let accounts = [
+            managedRoutingAccount("first", priority: 1),
+            GatewayAccount(id: "external", provider: "claude", priority: 99),
+            managedRoutingAccount("already-ranked", priority: 3),
+            managedRoutingAccount("third", priority: 20),
+            managedRoutingAccount("last"),
+        ]
+
+        let failure = await model.applyGatewayProviderRanking(accounts)
+
+        XCTAssertNil(failure)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [.setPriority("first", 4), .setPriority("third", 2), .setPriority("last", 1), .refresh])
+    }
+
+    func testProviderRankingRollsBackFirstPriorityWhenSecondWriteFails() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await calls.record(.refresh) },
+            setPriority: { priority, account in
+                await calls.record(.setPriority(account.id, priority))
+                if account.id == "second", priority == 1 { throw GatewayError.unavailable }
+            }
+        ))
+        let accounts = [
+            managedRoutingAccount("first", priority: 5),
+            managedRoutingAccount("second", priority: 4),
+        ]
+
+        let failure = await model.applyGatewayProviderRanking(accounts)
+
+        XCTAssertEqual(failure, GatewayError.unavailable.localizedDescription)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setPriority("first", 2), .setPriority("second", 1),
+            .setPriority("second", 4), .setPriority("first", 5), .refresh,
+        ])
+    }
+
+    func testProviderRankingRollsBackAndRefreshesAfterCancellation() async throws {
+        let calls = ActionRecorder<RoutingCall>()
+        let gate = AsyncCancellationGate()
+        let model = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: {
+                if !Task.isCancelled { await calls.record(.refresh) }
+            },
+            setPriority: { priority, account in
+                try Task.checkCancellation()
+                await calls.record(.setPriority(account.id, priority))
+                if account.id == "second", priority == 1 { try await gate.wait() }
+            }
+        ))
+        let accounts = [
+            managedRoutingAccount("first", priority: 5),
+            managedRoutingAccount("second", priority: 4),
+        ]
+        let task = Task { await model.applyGatewayProviderRanking(accounts) }
+        defer { task.cancel() }
+        try await waitUntil { await gate.isWaiting() }
+        let waitingOnSecondWrite = await gate.isWaiting()
+        XCTAssertTrue(waitingOnSecondWrite)
+        task.cancel()
+
+        let failure = await task.value
+
+        XCTAssertEqual(failure, CutoverPresentation.switchingLockReason)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setPriority("first", 2), .setPriority("second", 1),
+            .setPriority("second", 4), .setPriority("first", 5), .refresh,
+        ])
+    }
+
+    func testGroupRoutingChangesWriteOnlyManagedStateChangesAndRefreshOnce() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls)
+        let disable = [
+            managedRoutingAccount("enabled"),
+            managedRoutingAccount("already-disabled", disabled: true),
+            GatewayAccount(id: "external-enabled", provider: "claude", disabled: false),
+        ]
+        let enable = [
+            managedRoutingAccount("disabled", disabled: true),
+            managedRoutingAccount("already-enabled"),
+            GatewayAccount(id: "external-disabled", provider: "claude", disabled: true),
+        ]
+
+        let failure = await model.applyGatewayGroupRoutingChanges(disable: disable, enable: enable)
+
+        XCTAssertNil(failure)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [.setDisabled("enabled", true), .setDisabled("disabled", false), .refresh])
+    }
+
+    func testGroupRoutingRollsBackEnabledAndDisabledAccountsWhenLaterWriteFails() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await calls.record(.refresh) },
+            setDisabled: { disabled, account in
+                await calls.record(.setDisabled(account.id, disabled))
+                if account.id == "failing", !disabled { throw GatewayError.unavailable }
+            }
+        ))
+        let disable = [managedRoutingAccount("first"), managedRoutingAccount("second")]
+        let enable = [
+            managedRoutingAccount("third", disabled: true),
+            managedRoutingAccount("failing", disabled: true),
+        ]
+
+        let failure = await model.applyGatewayGroupRoutingChanges(disable: disable, enable: enable)
+
+        XCTAssertEqual(failure, GatewayError.unavailable.localizedDescription)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setDisabled("first", true), .setDisabled("second", true),
+            .setDisabled("third", false), .setDisabled("failing", false),
+            .setDisabled("failing", true), .setDisabled("third", true),
+            .setDisabled("second", false), .setDisabled("first", false),
+            .refresh,
+        ])
+    }
+
+    func testApplyGatewayGroupMutationCompensatesConfirmedRoutingDirectlyWhenRankingFails() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await calls.record(.refresh) },
+            setDisabled: { disabled, account in await calls.record(.setDisabled(account.id, disabled)) },
+            setPriority: { priority, account in
+                await calls.record(.setPriority(account.id, priority))
+                if account.id == "second", priority == 1 { throw GatewayError.unavailable }
+            }
+        ))
+
+        let failure = await model.applyGatewayGroupMutation(
+            disable: [managedRoutingAccount("enabled", disabled: false)],
+            enable: [managedRoutingAccount("disabled", disabled: true)],
+            rankedAccounts: [managedRoutingAccount("first", priority: 5), managedRoutingAccount("second", priority: 4)]
+        )
+
+        XCTAssertEqual(failure, GatewayError.unavailable.localizedDescription)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setDisabled("enabled", true), .setDisabled("disabled", false),
+            .setPriority("first", 2), .setPriority("second", 1),
+            .setPriority("second", 4), .setPriority("first", 5),
+            .setDisabled("disabled", true), .setDisabled("enabled", false),
+            .refresh,
+        ])
+    }
+
+    func testApplyGatewayGroupMutationReportsRollbackFailure() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await calls.record(.refresh) },
+            setDisabled: { disabled, account in await calls.record(.setDisabled(account.id, disabled)) },
+            setPriority: { priority, account in
+                await calls.record(.setPriority(account.id, priority))
+                if (account.id == "second" && priority == 1) || priority == 5 { throw GatewayError.unavailable }
+            }
+        ))
+
+        let failure = await model.applyGatewayGroupMutation(
+            disable: [managedRoutingAccount("enabled")],
+            enable: [],
+            rankedAccounts: [managedRoutingAccount("first", priority: 5), managedRoutingAccount("second", priority: 4)]
+        )
+
+        XCTAssertEqual(
+            failure,
+            GatewayError.unavailable.localizedDescription
+                + " Some changes could not be rolled back; refresh accounts to verify state."
+        )
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setDisabled("enabled", true), .setPriority("first", 2), .setPriority("second", 1),
+            .setPriority("second", 4), .setPriority("first", 5), .setDisabled("enabled", false), .refresh,
+        ])
+    }
+
+    func testApplyGatewayGroupMutationReturnsNilIfCancelledDuringPostWriteRefresh() async throws {
+        let calls = ActionRecorder<RoutingCall>()
+        let gate = AsyncCancellationGate()
+        let model = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: {
+                await calls.record(.refresh)
+                try? await gate.wait()
+            },
+            setDisabled: { disabled, account in await calls.record(.setDisabled(account.id, disabled)) },
+            setPriority: { priority, account in await calls.record(.setPriority(account.id, priority)) }
+        ))
+        let task = Task {
+            await model.applyGatewayGroupMutation(
+                disable: [managedRoutingAccount("enabled")],
+                enable: [managedRoutingAccount("disabled", disabled: true)],
+                rankedAccounts: [managedRoutingAccount("first", priority: 5)]
+            )
+        }
+        defer { task.cancel() }
+        try await waitUntil { await gate.isWaiting() }
+        guard await gate.isWaiting() else {
+            XCTFail("Expected the post-write refresh to suspend")
+            return
+        }
+        task.cancel()
+
+        let failure = await task.value
+
+        XCTAssertNil(failure)
+        let refreshCancelled = await gate.wasCancelled()
+        XCTAssertTrue(refreshCancelled)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setDisabled("enabled", true), .setDisabled("disabled", false), .setPriority("first", 1), .refresh,
+        ])
+    }
+
+    func testApplyGatewayGroupMutationCompensatesAttemptedUnknownOutcomeWrite() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeModel(actions: GatewayViewModelActions(
+            refreshAccounts: { await calls.record(.refresh) },
+            setDisabled: { disabled, account in
+                await calls.record(.setDisabled(account.id, disabled))
+                if account.id == "second", disabled {
+                    throw GatewayError.invalidResponse
+                }
+            }
+        ))
+
+        let failure = await model.applyGatewayGroupMutation(
+            disable: [managedRoutingAccount("first"), managedRoutingAccount("second")],
+            enable: [],
+            rankedAccounts: []
+        )
+
+        XCTAssertEqual(failure, GatewayError.invalidResponse.localizedDescription)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setDisabled("first", true),
+            .setDisabled("second", true),
+            .setDisabled("second", false),
+            .setDisabled("first", false),
+            .refresh,
+        ])
+    }
+
+    func testApplyGatewayGroupMutationRollsBackConfirmedWritesWhenMetadataCommitFails() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls)
+
+        let failure = await model.applyGatewayGroupMutation(
+            disable: [managedRoutingAccount("first")],
+            enable: [],
+            rankedAccounts: [managedRoutingAccount("first", priority: 1), managedRoutingAccount("second", priority: 2)],
+            commit: { false }
+        )
+
+        XCTAssertEqual(failure, "Couldn’t save account group changes.")
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setDisabled("first", true),
+            .setPriority("first", 2),
+            .setPriority("second", 1),
+            .setPriority("second", 2),
+            .setPriority("first", 1),
+            .setDisabled("first", false),
+            .refresh,
+        ])
+    }
+
+    func testSetGatewayAccountDisabledTogglesManagedAccountAndRefreshesAfterEachWrite() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls)
+
+        let disableFailure = await model.setGatewayAccountDisabled(true, for: managedRoutingAccount("managed"))
+        let enableFailure = await model.setGatewayAccountDisabled(
+            false, for: managedRoutingAccount("managed", disabled: true)
+        )
+
+        XCTAssertNil(disableFailure)
+        XCTAssertNil(enableFailure)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [.setDisabled("managed", true), .refresh, .setDisabled("managed", false), .refresh])
+    }
+
+    func testSetGatewayAccountDisabledRejectsUnmanagedAccountsAndCutoverLock() async {
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls)
+        let external = GatewayAccount(id: "external", provider: "claude", disabled: false)
+
+        let unmanagedFailure = await model.setGatewayAccountDisabled(true, for: external)
+        XCTAssertEqual(unmanagedFailure, GatewayAccountListPresentation.unmanagedHelp)
+
+        model.setCutoverOperation(.apply)
+        XCTAssertFalse(model.canEditRouting)
+        let lockedFailure = await model.setGatewayAccountDisabled(true, for: managedRoutingAccount("managed"))
+        XCTAssertEqual(lockedFailure, model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+        let recorded = await calls.values
+        XCTAssertTrue(recorded.isEmpty)
+    }
+
     func testGivenVerificationResultsWhenFormattedThenToneAndNotesMatch() {
         XCTAssertEqual(
             GatewayAccountActionPresentation.verification(.init(verified: true), identity: "a@b.c"),

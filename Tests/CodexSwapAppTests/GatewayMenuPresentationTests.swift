@@ -29,6 +29,15 @@ final class GatewayMenuPresentationTests: XCTestCase {
                        [.setDisabled(false), .refresh, .remove])
     }
 
+    func testPriorityActionIsAvailableForNonCodexProvidersWhenRequested() {
+        for provider in ["antigravity", "claude"] {
+            let account = GatewayAccount(id: provider, provider: provider, disabled: false)
+            XCTAssertEqual(GatewayMenuAccountAction.available(for: account, showsPriority: true),
+                           [.setDisabled(true), .setPriority, .refresh, .remove], provider)
+            XCTAssertFalse(GatewayMenuAccountAction.available(for: account).contains(.setPriority), provider)
+        }
+    }
+
     func testUnconfiguredAndUnreachableEachShowASingleQuietLine() {
         for (status, title) in [
             (GatewayStatus.notConfigured, "Providers · Not configured"),
@@ -68,6 +77,65 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertEqual(menu.items.first?.submenu?.items.count, 8)
     }
 
+    func testProviderTabsUseProviderOrderAndCountOnlyUnarchivedCodexAccounts() {
+        let codexAccounts = [
+            Account(alias: "active"), Account(alias: "paused", routingEnabled: false),
+            Account(alias: "archived", archivedAt: Date(timeIntervalSince1970: 1)),
+        ]
+        let gatewayAccounts = [
+            GatewayAccount(id: "zeta", provider: "zeta-plugin", disabled: true),
+            GatewayAccount(id: "gravity", provider: "antigravity", disabled: false),
+            GatewayAccount(id: "gateway-codex", provider: "codex", disabled: false),
+            GatewayAccount(id: "claude-paused", provider: "claude", disabled: true),
+            GatewayAccount(id: "alpha", provider: "alpha-plugin", disabled: false),
+            GatewayAccount(id: "claude-active", provider: "claude", disabled: false),
+        ]
+        let tabs = GatewayMenuPresentation.providerTabs(
+            codexAccounts: codexAccounts, gatewaySnapshot: GatewaySnapshot(status: .reachable, accounts: gatewayAccounts)
+        )
+
+        XCTAssertEqual(tabs.map { $0.providerID }, ["codex", "claude", "antigravity", "alpha-plugin", "zeta-plugin"])
+        XCTAssertEqual(tabs.map { $0.title }, ["Codex", "Claude", "Antigravity", "alpha-plugin", "zeta-plugin"])
+        XCTAssertEqual(tabs.map { $0.totalCount }, [2, 2, 1, 1, 1])
+        XCTAssertEqual(tabs.map { $0.activeCount }, [1, 1, 1, 1, 0])
+    }
+
+    func testUnreachableGatewayOmitsCachedProviderTabsAndKeepsCodexRoster() {
+        let snapshot = GatewaySnapshot(status: .unreachable, accounts: [
+            GatewayAccount(id: "cached-claude", provider: "claude"),
+            GatewayAccount(id: "cached-codex", provider: "codex"),
+        ])
+        let tabs = GatewayMenuPresentation.providerTabs(codexAccounts: [Account(alias: "local")], gatewaySnapshot: snapshot)
+        XCTAssertEqual(tabs.map { $0.providerID }, ["codex"])
+        XCTAssertEqual(tabs.map { $0.totalCount }, [1])
+        XCTAssertEqual(tabs.map { $0.activeCount }, [1])
+
+        let empty = GatewayMenuPresentation.providerTabs(codexAccounts: [], gatewaySnapshot: snapshot)
+        XCTAssertEqual(empty.map { $0.providerID }, ["codex"])
+        XCTAssertEqual(empty.map { $0.totalCount }, [0])
+        XCTAssertEqual(empty.map { $0.activeCount }, [0])
+    }
+
+    func testReachableGatewaySuppliesCodexTabCountsWithoutActiveLocalAccounts() {
+        let snapshot = GatewaySnapshot(status: .reachable, accounts: [
+            GatewayAccount(id: "gateway-codex", provider: "CODEX", disabled: false),
+            GatewayAccount(id: "gateway-codex-paused", provider: "codex", disabled: true),
+            GatewayAccount(id: "claude", provider: "claude", disabled: false),
+        ])
+        let localRosters: [[Account]] = [
+            [],
+            [Account(alias: "archived", archivedAt: Date(timeIntervalSince1970: 1))],
+            [Account(alias: "paused", routingEnabled: false)],
+        ]
+        for codexAccounts in localRosters {
+            let tabs = GatewayMenuPresentation.providerTabs(codexAccounts: codexAccounts, gatewaySnapshot: snapshot)
+
+            XCTAssertEqual(tabs.map { $0.providerID }, ["codex", "claude"])
+            XCTAssertEqual(tabs.map { $0.totalCount }, [2, 1])
+            XCTAssertEqual(tabs.map { $0.activeCount }, [1, 1])
+        }
+    }
+
     func testQuotaMeterRequiresRecentTimestampAndShowsObservedFreshness() {
         let now = Date(timeIntervalSince1970: 30_000)
         let fresh = GatewayQuota(observedAt: now.addingTimeInterval(-180), usedPercentByWindow: ["primary": 37.5])
@@ -78,6 +146,39 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertEqual(GatewayMenuPresentation.quotaSummary(account, now: now).freshness, "Updated 3m ago")
         XCTAssertNil(GatewayMenuPresentation.quotaSummary(old, now: now).percent)
         XCTAssertEqual(GatewayMenuPresentation.quotaSummary(old, now: now).freshness, "No recent quota data")
+    }
+
+    func testFreshClaudeAndCodexQuotasProjectFiveHourBeforeWeeklyUsage() {
+        let now = Date(timeIntervalSince1970: 30_000)
+        let observedAt = now.addingTimeInterval(-899)
+        let claude = GatewayAccount(id: "claude", provider: "claude", quota: GatewayQuota(
+            observedAt: observedAt, usedPercentByWindow: ["7d": 64, "5h": 21.5]
+        ))
+        let codex = GatewayAccount(id: "codex", provider: "codex", modelQuotas: ["model": GatewayQuota(
+            observedAt: observedAt, usedPercentByWindow: ["secondary": 75, "primary": 32]
+        )])
+
+        XCTAssertEqual(GatewayMenuPresentation.usageWindows(for: claude, now: now), [
+            UsageWindow(label: "5h", usedPercent: 22, windowSeconds: 18_000, resetAt: nil),
+            UsageWindow(label: "Weekly", usedPercent: 64, windowSeconds: 604_800, resetAt: nil),
+        ])
+        XCTAssertEqual(GatewayMenuPresentation.usageWindows(for: codex, now: now), [
+            UsageWindow(label: "5h", usedPercent: 32, windowSeconds: 18_000, resetAt: nil),
+            UsageWindow(label: "Weekly", usedPercent: 75, windowSeconds: 604_800, resetAt: nil),
+        ])
+    }
+
+    func testUsageWindowsOmitStaleAndEmptyObservations() {
+        let now = Date(timeIntervalSince1970: 30_000)
+        let atCutoff = GatewayQuota(observedAt: now.addingTimeInterval(-900), usedPercentByWindow: ["primary": 25])
+        let older = GatewayQuota(observedAt: now.addingTimeInterval(-901), usedPercentByWindow: ["secondary": 50])
+        let empty = GatewayQuota(observedAt: now, usedPercentByWindow: [:])
+        let staleAccount = GatewayAccount(id: "stale", provider: "codex", quota: atCutoff, modelQuotas: ["model": older])
+        let emptyAccount = GatewayAccount(id: "empty", provider: "claude", quota: empty)
+
+        XCTAssertTrue(GatewayMenuPresentation.usageWindows(for: staleAccount, now: now).isEmpty)
+        XCTAssertTrue(GatewayMenuPresentation.usageWindows(for: emptyAccount, now: now).isEmpty)
+        XCTAssertTrue(GatewayMenuPresentation.usageWindows(for: .init(id: "none", provider: "claude"), now: now).isEmpty)
     }
 
     func testLegacyNotConfiguredStaysQuietButEmbeddedNotConfiguredWarns() {
@@ -153,6 +254,43 @@ final class GatewayMenuPresentationTests: XCTestCase {
         let target = try XCTUnwrap(item.target as? ClosureMenuTarget)
         XCTAssertTrue((item.representedObject as? ClosureMenuTarget) === target)
         target.invoke(item)
+        XCTAssertEqual(received, [.restartGateway])
+    }
+
+    func testOmittingAccountRowsKeepsProvidersHeaderAndAddAccountSubmenu() throws {
+        for count in [2, 7] {
+            let accounts = (0..<count).map { index in
+                GatewayAccount(id: "\(index)", provider: "claude", email: "user\(index)@example.test")
+            }
+            let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: accounts)
+            let model = GatewayViewModel(runtime: GatewayRuntime(.running, connection: snapshot))
+            let menu = NSMenu()
+
+            GatewayMenuPresentation(snapshot).append(to: menu, model: model, includeAccountRows: false)
+
+            XCTAssertEqual(menu.items.map(\.title), ["Providers · Reachable · 8.1.14", "Add Account"])
+            XCTAssertNil(menu.items.first?.submenu)
+            let addAccount = try XCTUnwrap(menu.item(withTitle: "Add Account")?.submenu)
+            XCTAssertEqual(addAccount.items.map(\.title), GatewayOAuthProvider.builtIn.map(\.name))
+        }
+    }
+
+    func testOmittingAccountRowsKeepsSignInProgressAndRecoveryAction() throws {
+        let snapshot = GatewaySnapshot(status: .unreachable)
+        let model = GatewayViewModel(runtime: GatewayRuntime(.running, connection: snapshot))
+        model.updateSignIn(GatewaySignInPresentation(provider: "Claude"))
+        let menu = NSMenu()
+        var received: [ProvidersRecoveryAction] = []
+        GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway).append(
+            to: menu, model: model, includeAccountRows: false
+        ) { received.append($0) }
+
+        XCTAssertEqual(menu.items.map(\.title), [
+            "⚠ Providers · Unreachable", "Signing in to Claude…", "Cancel Sign-in", "Restart Gateway",
+        ])
+        let restart = try XCTUnwrap(menu.item(withTitle: "Restart Gateway"))
+        let target = try XCTUnwrap(restart.target as? ClosureMenuTarget)
+        target.invoke(restart)
         XCTAssertEqual(received, [.restartGateway])
     }
 

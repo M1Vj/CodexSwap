@@ -1633,13 +1633,19 @@ public actor AppEngine {
     }
 
     /// Archives due paused accounts using the same store transaction as manual
-    /// archive. Active Task Board leases defer the operation without moving the
-    /// persisted pause timestamp; the next tick can archive immediately.
+    /// archive. Leases and group-owned pauses defer archival while preserving
+    /// the persisted pause timestamp.
     @discardableResult
     public func archiveDueAccounts(now: Date? = nil) async -> [Account] {
         guard gatewayAccounts == nil else { return [] }
         let leasedAliases = Set(taskAccountLeases.values).union(await store.routingLeaseAliases())
-        let archived = await store.archiveDueAccounts(now: now, leasedAliases: leasedAliases)
+        let groupsURL = AppPaths.accountGroupsFile(supportDir: supportDir)
+        guard let accountGroups = AccountGroupStore(validating: groupsURL) else { return [] }
+        let archived = await store.archiveDueAccounts(
+            now: now,
+            leasedAliases: leasedAliases,
+            protectedAliases: accountGroups.allGroupPausedMemberKeys(provider: "codex")
+        )
         if !archived.isEmpty { emit(.snapshotChanged) }
         return archived
     }
@@ -1789,6 +1795,8 @@ public actor AppEngine {
             }
             var collapsePreferences = MenuAccountCollapseStore(url: AppPaths.menuCollapseFile(supportDir: supportDir))
             collapsePreferences.removePreference(for: alias)
+            var accountGroups = AccountGroupStore(url: AppPaths.accountGroupsFile(supportDir: supportDir))
+            accountGroups.removeMember(alias, provider: "codex")
             needsLoginNotified.remove(alias)
             emit(.snapshotChanged)
             await scheduleResetCreditStatusRefresh()

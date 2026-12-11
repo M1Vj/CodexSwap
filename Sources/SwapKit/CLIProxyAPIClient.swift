@@ -100,6 +100,7 @@ public struct GatewayAccount: Equatable, Identifiable, Sendable, CustomReflectab
     public let statusMessage: String?
     let credentialName: String?
     let authIndex: String?
+    public var stableGroupKey: String { credentialName ?? id }
     public var canManage: Bool { credentialName != nil }
     public var hasAuthIndex: Bool { !(authIndex ?? "").isEmpty }
     public var workspacePlanLabel: String? { Self.formatPlanLabel(planType) }

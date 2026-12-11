@@ -5,103 +5,337 @@ struct AccountsSettingsView: View {
     @ObservedObject var model: SettingsViewModel
     @ObservedObject var gateway: GatewayViewModel
     @State private var rankingSheetPresented = false
+    private static let codexProvider = "codex"
     private var usesGateway: Bool { model.snapshot.routingEngine == .gateway }
+    private var gatewayEnabled: Bool { gateway.configuration.embeddedGatewayEnabled }
+    private var gatewayReachable: Bool { gateway.snapshot.status == .reachable }
+    private var gatewayAccounts: [GatewayAccount] { gatewayReachable ? gateway.snapshot.accounts : [] }
+
+    private var tabProviders: [String] {
+        GatewayAccountListPresentation.tabProviders(
+            codexCount: model.presentation.accounts.count,
+            gatewayAccounts: gatewayAccounts
+        )
+    }
+
+    private var selectedProvider: String {
+        let selected = model.selectedAccountsProvider.lowercased()
+        return tabProviders.contains(selected) ? selected : Self.codexProvider
+    }
+
+    private var codexGroups: [AccountGroup] { model.groups(forProvider: Self.codexProvider) }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Codex Accounts")
-                    .font(.headline)
-                Text(usesGateway
-                    ? "Codex quota, drag-and-drop ranking, and resets per account. Weight and non-Codex providers are managed under Gateway Accounts below."
-                    : "CodexBar manages account credentials when available. CodexSwap imports its roster automatically.")
-                    .foregroundStyle(.secondary)
-
-                if model.presentation.accounts.isEmpty {
-                    ContentUnavailableView(
-                        "No Accounts",
-                        systemImage: "person.crop.circle.badge.plus",
-                        description: Text(usesGateway ? "Add a Codex account in Gateway Accounts below."
-                            : "Add an account through CodexBar or use the standalone fallback.")
-                    )
-                    .padding(.top, 40)
-                } else {
-                    HStack {
-                        Button {
-                            rankingSheetPresented = true
-                        } label: {
-                            Label("Reorder Ranking…", systemImage: "arrow.up.arrow.down")
-                        }
-                        .disabled(rankingDisabledReason != nil)
-                        .help(rankingDisabledReason ?? "Drag accounts to reorder routing priority")
-                        .accessibilityLabel("Open the ranking reorder sheet")
-                        Text("Top rank is picked first. You can also drag accounts directly in the menu bar.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            tabBar
+                .padding(.horizontal, 4)
+                .padding(.bottom, 10)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if gatewayEnabled {
+                        GatewayAccountStatusStrip(gateway: gateway)
+                    } else if selectedProvider == Self.codexProvider, usesGateway,
+                              let feedback = gateway.accountActionFeedback {
+                        GatewayAccountActionFeedbackBanner(feedback: feedback, dismiss: gateway.dismissAccountActionFeedback)
                     }
-
-                    ForEach(model.presentation.accounts) { account in
-                        AccountCard(
-                            account: account,
-                            model: model,
-                            gatewayAccount: usesGateway ? gatewayAccount(for: account) : nil,
+                    if selectedProvider == Self.codexProvider {
+                        codexTab
+                    } else {
+                        GatewayAccountsSection(
                             gateway: gateway,
-                            openRankingSheet: { rankingSheetPresented = true }
+                            openGateway: openGatewaySettings,
+                            lockedProvider: selectedProvider,
+                            model: model
                         )
-                    }
-                    if !model.presentation.archivedAccounts.isEmpty {
-                        Text("Archived Accounts")
-                            .font(.headline)
-                            .padding(.top, 8)
-                        ForEach(model.presentation.archivedAccounts) { account in
-                            GroupBox {
-                                HStack {
-                                    VStack(alignment: .leading) {
-                                        Text(account.email.isEmpty ? account.alias : account.email)
-                                        Text("Archived · historical usage only")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Button("Restore") { model.actions.restoreAccount(account.alias) }
-                                }
-                            }
-                        }
+                        .id(selectedProvider)
                     }
                 }
-
-                if !usesGateway {
-                    HStack {
-                        Button("Add in CodexBar…", action: model.actions.openCodexBar)
-                            .disabled(!model.codexBarInstalled)
-                            .accessibilityLabel("Open CodexBar to add an account")
-                        Button("Add Standalone…", action: model.actions.addStandaloneAccount)
-                            .accessibilityLabel("Add a standalone Codex account")
-                        Button("Rescan Accounts", action: model.actions.importAccounts)
-                    }
-                    .padding(.top, 4)
-                }
-
-                if !usesGateway && !model.codexBarInstalled {
-                    Label("CodexBar is not installed. Standalone login remains available.", systemImage: "info.circle")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider()
-                    .padding(.vertical, 4)
-
-                GatewayAccountsSection(gateway: gateway) {
-                    gateway.requestedGatewayTab = .overview
-                    model.requestedPane = .gateway
-                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 8)
         }
         .sheet(isPresented: $rankingSheetPresented) {
             RankingSheet(model: model)
         }
+        .onAppear(perform: normalizeSelectedProvider)
+        .onChange(of: tabProviders) { _, _ in normalizeSelectedProvider() }
+    }
+
+    // MARK: Tabs and toolbar
+
+    private var tabBar: some View {
+        HStack(alignment: .center, spacing: 12) {
+            if tabProviders.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Picker("Provider", selection: Binding(
+                        get: { selectedProvider },
+                        set: { model.selectedAccountsProvider = $0 }
+                    )) {
+                        ForEach(tabProviders, id: \.self) { provider in
+                            Text(tabTitle(provider)).tag(provider)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityLabel("Account provider")
+                }
+            } else {
+                Text("Codex Accounts")
+                    .font(.headline)
+            }
+            Spacer(minLength: 8)
+            toolbar
+        }
+    }
+
+    @ViewBuilder
+    private var toolbar: some View {
+        HStack(spacing: 8) {
+            if selectedProvider == Self.codexProvider && !usesGateway {
+                Menu {
+                    Button("Add in CodexBar…", action: model.actions.openCodexBar)
+                        .disabled(!model.codexBarInstalled)
+                        .accessibilityLabel("Open CodexBar to add an account")
+                    Button("Add Standalone…", action: model.actions.addStandaloneAccount)
+                        .accessibilityLabel("Add a standalone Codex account")
+                } label: {
+                    Label("Add Codex Account", systemImage: "person.badge.plus")
+                }
+                .fixedSize()
+                .help("Add a Codex account through CodexBar or the standalone fallback")
+                Button(action: model.actions.importAccounts) {
+                    Label("Rescan Accounts", systemImage: "arrow.triangle.2.circlepath")
+                        .labelStyle(.iconOnly)
+                }
+                .help("Rescan Codex accounts")
+                .accessibilityLabel("Rescan Codex accounts")
+            }
+            if gatewayEnabled {
+                GatewayAddAccountMenu(gateway: gateway)
+                GatewayRefreshAccountsButton(gateway: gateway)
+            }
+        }
+    }
+
+    private func tabTitle(_ provider: String) -> String {
+        if provider == Self.codexProvider {
+            return "Codex (\(model.presentation.accounts.count))"
+        }
+        let count = gatewayAccounts.filter { $0.provider.lowercased() == provider }.count
+        return "\(GatewayMenuPresentation.providerName(provider)) (\(count))"
+    }
+
+    /// Falls back to Codex once a provider tab is really gone; a gateway that is only
+    /// restarting keeps the user's tab so it reappears when accounts load again.
+    private func normalizeSelectedProvider() {
+        let selected = model.selectedAccountsProvider.lowercased()
+        guard selected != Self.codexProvider, !tabProviders.contains(selected) else { return }
+        guard !gatewayEnabled || gatewayReachable else { return }
+        model.selectedAccountsProvider = Self.codexProvider
+    }
+
+    private func openGatewaySettings() {
+        gateway.requestedGatewayTab = .overview
+        model.requestedPane = .gateway
+    }
+
+    // MARK: Codex tab
+
+    @ViewBuilder
+    private var codexTab: some View {
+        Text(usesGateway
+            ? "Codex quota, ranking, and resets per account. Groups set routing priority from top to bottom."
+            : "CodexBar manages account credentials when available. CodexSwap imports its roster automatically.")
+            .foregroundStyle(.secondary)
+
+        if model.presentation.accounts.isEmpty && unlinkedCodexGatewayAccounts.isEmpty {
+            ContentUnavailableView(
+                "No Accounts",
+                systemImage: "person.crop.circle.badge.plus",
+                description: Text(usesGateway ? "Use Add Account to sign in to Codex."
+                    : "Add an account through CodexBar or use the standalone fallback.")
+            )
+            .padding(.top, 40)
+        } else if !model.presentation.accounts.isEmpty {
+            ProviderAccountGroupsBar(
+                provider: Self.codexProvider,
+                groups: codexGroups,
+                memberOptions: codexMemberOptions,
+                actions: model.actions,
+                disabledReason: codexGroupDisabledReason
+            )
+
+            HStack {
+                Button {
+                    rankingSheetPresented = true
+                } label: {
+                    Label("Reorder Ranking…", systemImage: "arrow.up.arrow.down")
+                }
+                .disabled(rankingDisabledReason != nil)
+                .help(rankingDisabledReason ?? "Drag accounts to reorder routing priority")
+                .accessibilityLabel("Open the ranking reorder sheet")
+                Text("Top rank is picked first. You can also drag accounts directly in the menu bar.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            codexAccountList
+        }
+
+        if !unlinkedCodexGatewayAccounts.isEmpty {
+            unlinkedCodexGatewaySection
+        }
+
+        if !model.presentation.archivedAccounts.isEmpty {
+            archivedSection
+        }
+
+        if !usesGateway && !model.codexBarInstalled {
+            Label("CodexBar is not installed. Standalone login remains available.", systemImage: "info.circle")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var codexAccountList: some View {
+        let sections = AccountGroupSectionPresentation.sections(
+            model.presentation.accounts, key: \.alias, groups: codexGroups
+        )
+        ForEach(sections, id: \.id) { section in
+            VStack(alignment: .leading, spacing: 8) {
+                if !codexGroups.isEmpty {
+                    AccountGroupSectionHeader(
+                        group: section.group,
+                        rank: section.rank,
+                        count: section.items.count,
+                        isCollapsed: section.group?.isCollapsed == true,
+                        toggleCollapsed: section.group.map { group in
+                            { model.actions.setAccountGroupCollapsed(group.id, !group.isCollapsed) }
+                        }
+                    )
+                }
+                if section.group?.isCollapsed != true {
+                    if section.items.isEmpty {
+                        Text("No accounts yet. Use an account's Group menu to add it here.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 22)
+                    }
+                    ForEach(section.items) { account in
+                        accountCard(account)
+                    }
+                }
+            }
+        }
+    }
+
+    private func accountCard(_ account: AccountSettingsRow) -> some View {
+        AccountCard(
+            account: account,
+            model: model,
+            gatewayAccount: usesGateway ? gatewayAccount(for: account) : nil,
+            gateway: gateway,
+            openRankingSheet: { rankingSheetPresented = true },
+            groupAssignment: AccountGroupAssignmentMenu(
+                memberKey: account.alias,
+                provider: Self.codexProvider,
+                accountName: account.alias,
+                groups: codexGroups,
+                actions: model.actions,
+                disabledReason: codexGroupDisabledReason
+            ),
+            groupRoutingBlockReason: AccountGroupSectionPresentation.groupRoutingBlockReason(
+                for: account.alias, in: codexGroups
+            ),
+            priorityManagedByGroups: !codexGroups.isEmpty
+        )
+    }
+
+    private var unlinkedCodexGatewaySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(usesGateway ? "Gateway-Only Codex Credentials" : "Gateway Codex Credentials")
+                .font(.headline)
+                .padding(.top, 8)
+            Text(usesGateway
+                 ? "Signed in to the embedded gateway but not linked to a Codex account above."
+                 : "Manage Codex credentials signed in to the embedded gateway.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            GroupBox {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(unlinkedCodexGatewayAccounts.enumerated()), id: \.element.id) { index, account in
+                        if index > 0 { Divider().padding(.vertical, 6) }
+                        GatewayAccountSettingsRow(account: account, peers: unlinkedCodexGatewayAccounts, gateway: gateway)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var archivedSection: some View {
+        Text("Archived Accounts")
+            .font(.headline)
+            .padding(.top, 8)
+        ForEach(model.presentation.archivedAccounts) { account in
+            GroupBox {
+                HStack {
+                    VStack(alignment: .leading) {
+                        Text(account.email.isEmpty ? account.alias : account.email)
+                        Text("Archived · historical usage only")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Restore") { model.actions.restoreAccount(account.alias) }
+                }
+            }
+        }
+    }
+
+    private var codexMemberOptions: [AccountGroupMemberOption] {
+        model.presentation.accounts.map { account in
+            let detail = [account.email.isEmpty ? nil : account.alias, GatewayAccount.formatPlanLabel(account.planType)]
+                .compactMap { $0 }
+                .joined(separator: " · ")
+            return AccountGroupMemberOption(
+                key: account.alias,
+                displayName: account.email.isEmpty ? account.alias : account.email,
+                detail: detail.isEmpty ? nil : detail
+            )
+        }
+    }
+
+    /// Gateway credentials that the Codex cards do not manage under the current routing engine.
+    private var unlinkedCodexGatewayAccounts: [GatewayAccount] {
+        let codex = GatewayAccountListPresentation.sortedAccounts(
+            gatewayAccounts.filter { $0.provider.lowercased() == Self.codexProvider },
+            forProvider: Self.codexProvider
+        )
+        guard usesGateway, !codex.isEmpty else { return codex }
+        let rows = model.presentation.accounts + model.presentation.archivedAccounts
+        let linked = Set(rows.compactMap { SettingsPresentation.matchGatewayAccount(for: $0, in: codex)?.id })
+        return codex.filter { !linked.contains($0.id) }
+    }
+
+    private var codexGroupDisabledReason: String? {
+        if !gateway.canEditRouting {
+            return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+        }
+        guard usesGateway else { return nil }
+        if gateway.snapshot.status != .reachable {
+            return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
+        }
+        if gateway.accountOperationInFlight {
+            return gateway.accountOperationSummary ?? "Another account change is still running."
+        }
+        return nil
     }
 
     private var rankingDisabledReason: String? {
@@ -123,7 +357,7 @@ struct AccountsSettingsView: View {
 
     /// The gateway credential backing a Codex card, matched unambiguously by email + workspace identity.
     private func gatewayAccount(for row: AccountSettingsRow) -> GatewayAccount? {
-        guard gateway.snapshot.status == .reachable else { return nil }
+        guard gatewayReachable else { return nil }
         return SettingsPresentation.matchGatewayAccount(for: row, in: gateway.snapshot.accounts)
     }
 }
@@ -133,6 +367,7 @@ private struct RankingSheet: View {
     @ObservedObject var model: SettingsViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var order: [AccountSettingsRow] = []
+    @State private var groupedOrder: [(id: String, title: String, routingEnabled: Bool, rows: [AccountSettingsRow])] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -142,6 +377,11 @@ private struct RankingSheet: View {
                 Text("Drag accounts to reorder. Rank #1 is picked first when routing.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if !groupedOrder.isEmpty {
+                    Text("Accounts reorder within their group. Reorder groups on the Codex tab to change group priority.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
@@ -149,91 +389,21 @@ private struct RankingSheet: View {
             Divider()
 
             List {
-                ForEach(Array(order.enumerated()), id: \.element.id) { index, row in
-                    HStack(spacing: 10) {
-                        Image(systemName: "line.3.horizontal")
-                            .foregroundStyle(.tertiary)
-                            .help("Drag to reorder")
-                        Text("#\(index + 1)")
-                            .font(.callout.monospacedDigit().weight(.semibold))
-                            .frame(width: 34, alignment: .leading)
-                        VStack(alignment: .leading, spacing: 1) {
-                            let (displayAlias, plan) = MenuAccountPresentation.displayAliasAndPlanBadge(
-                                alias: row.alias,
-                                planType: row.planType
-                            )
-                            HStack(spacing: 6) {
-                                Text(displayAlias)
-                                    .font(.body.weight(.medium))
-                                    .lineLimit(1)
-                                if let plan {
-                                    Text(plan)
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.primary.opacity(0.08), in: Capsule())
-                                }
-                                if model.snapshot.routingEngine == .gateway {
-                                    Text("P\(row.priority)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
+                if groupedOrder.isEmpty {
+                    rankingRows(order) { source, destination in
+                        order.move(fromOffsets: source, toOffset: destination)
+                    }
+                } else {
+                    ForEach(Array(groupedOrder.enumerated()), id: \.element.id) { sectionIndex, section in
+                        let rankOffset = groupedOrder[..<sectionIndex].reduce(0) { $0 + $1.rows.count }
+                        Section {
+                            rankingRows(section.rows, rankOffset: rankOffset) { source, destination in
+                                groupedOrder[sectionIndex].rows.move(fromOffsets: source, toOffset: destination)
                             }
-                            if !row.email.isEmpty && row.email.caseInsensitiveCompare(row.alias) != .orderedSame {
-                                Text(row.email)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            if !row.usageWindows.isEmpty {
-                                Text(row.usageWindows.map { "\($0.label) \($0.usedPercent)%" }.joined(separator: " · "))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        if row.isActive {
-                            TintedStatusLabel("Active", systemImage: "checkmark.circle.fill", tint: .green,
-                                              emphasized: true)
-                        }
-                        if !row.routingEnabled {
-                            TintedStatusLabel("Paused", systemImage: "pause.circle.fill", tint: .orange)
-                        }
-                        HStack(spacing: 4) {
-                            Button {
-                                moveRow(at: index, delta: -1)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(index == 0)
-                            .help("Move \(row.alias) up")
-                            .accessibilityLabel("Move \(row.alias) up")
-
-                            Button {
-                                moveRow(at: index, delta: 1)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(.caption.weight(.semibold))
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(index >= order.count - 1)
-                            .help("Move \(row.alias) down")
-                            .accessibilityLabel("Move \(row.alias) down")
+                        } header: {
+                            Text(section.routingEnabled ? section.title : "\(section.title) · Routing Off")
                         }
                     }
-                    .padding(.vertical, 2)
-                    .modifier(RankingRowMoveAccessibilityModifier(
-                        canMoveUp: index > 0,
-                        canMoveDown: index < order.count - 1,
-                        onMoveUp: { moveRow(at: index, delta: -1) },
-                        onMoveDown: { moveRow(at: index, delta: 1) }
-                    ))
-                }
-                .onMove { source, destination in
-                    order.move(fromOffsets: source, toOffset: destination)
                 }
             }
             .listStyle(.inset)
@@ -244,7 +414,8 @@ private struct RankingSheet: View {
                 Spacer()
                 Button("Cancel") { dismiss() }
                 Button("Apply Ranking") {
-                    model.actions.applyRanking(order.map(\.alias))
+                    let rankedRows = groupedOrder.isEmpty ? order : groupedOrder.flatMap(\.rows)
+                    model.actions.applyRanking(rankedRows.map(\.alias))
                     dismiss()
                 }
                 .buttonStyle(.borderedProminent)
@@ -252,14 +423,121 @@ private struct RankingSheet: View {
             .padding(12)
         }
         .frame(minWidth: 480, idealWidth: 520, minHeight: 420, idealHeight: 500)
-        .onAppear { order = model.presentation.accounts }
+        .onAppear(perform: loadOrder)
     }
 
-    private func moveRow(at index: Int, delta: Int) {
-        let target = index + delta
-        guard order.indices.contains(index), order.indices.contains(target) else { return }
-        let moved = order.remove(at: index)
-        order.insert(moved, at: target)
+    private func loadOrder() {
+        let groups = model.groups(forProvider: "codex")
+        let accounts = model.presentation.accounts
+        if groups.isEmpty {
+            order = accounts
+            groupedOrder = []
+        } else {
+            groupedOrder = AccountGroupSectionPresentation.sections(accounts, key: \.alias, groups: groups).map { section in
+                (
+                    id: section.id,
+                    title: section.group?.name ?? "Ungrouped",
+                    routingEnabled: section.group?.routingEnabled ?? true,
+                    rows: section.items
+                )
+            }
+        }
+    }
+
+    private func rankingRows(
+        _ rows: [AccountSettingsRow],
+        rankOffset: Int = 0,
+        move: @escaping (IndexSet, Int) -> Void
+    ) -> some View {
+        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+            let canMoveUp = index > 0
+            let canMoveDown = index < rows.count - 1
+            // Move destinations are insertion offsets in the original list.
+            let moveUp = { move(IndexSet(integer: index), index - 1) }
+            let moveDown = { move(IndexSet(integer: index), index + 2) }
+
+            HStack(spacing: 10) {
+                Image(systemName: "line.3.horizontal")
+                    .foregroundStyle(.tertiary)
+                    .help("Drag to reorder")
+                Text("#\(rankOffset + index + 1)")
+                    .font(.callout.monospacedDigit().weight(.semibold))
+                    .frame(width: 34, alignment: .leading)
+                VStack(alignment: .leading, spacing: 1) {
+                    let (displayAlias, plan) = MenuAccountPresentation.displayAliasAndPlanBadge(
+                        alias: row.alias,
+                        planType: row.planType
+                    )
+                    HStack(spacing: 6) {
+                        Text(displayAlias)
+                            .font(.body.weight(.medium))
+                            .lineLimit(1)
+                        if let plan {
+                            Text(plan)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.primary.opacity(0.08), in: Capsule())
+                        }
+                        if model.snapshot.routingEngine == .gateway {
+                            Text("P\(row.priority)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if !row.email.isEmpty && row.email.caseInsensitiveCompare(row.alias) != .orderedSame {
+                        Text(row.email)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if !row.usageWindows.isEmpty {
+                        Text(row.usageWindows.map { "\($0.label) \($0.usedPercent)%" }.joined(separator: " · "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if row.isActive {
+                    TintedStatusLabel("Active", systemImage: "checkmark.circle.fill", tint: .green,
+                                      emphasized: true)
+                }
+                if !row.routingEnabled {
+                    TintedStatusLabel("Paused", systemImage: "pause.circle.fill", tint: .orange)
+                }
+                HStack(spacing: 4) {
+                    Button(action: moveUp) {
+                        Image(systemName: "chevron.up")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!canMoveUp)
+                    .help("Move \(row.alias) up")
+                    .accessibilityLabel("Move \(row.alias) up")
+
+                    Button(action: moveDown) {
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!canMoveDown)
+                    .help("Move \(row.alias) down")
+                    .accessibilityLabel("Move \(row.alias) down")
+                }
+            }
+            .padding(.vertical, 2)
+            .modifier(RankingRowMoveAccessibilityModifier(
+                canMoveUp: canMoveUp,
+                canMoveDown: canMoveDown,
+                onMoveUp: moveUp,
+                onMoveDown: moveDown
+            ))
+        }
+        .onMove { source, destination in
+            guard source.allSatisfy(rows.indices.contains), (0...rows.count).contains(destination) else { return }
+            move(source, destination)
+        }
     }
 }
 
@@ -295,6 +573,10 @@ private struct AccountCard: View {
     let gatewayAccount: GatewayAccount?
     @ObservedObject var gateway: GatewayViewModel
     let openRankingSheet: () -> Void
+    var groupAssignment: AccountGroupAssignmentMenu? = nil
+    /// Set when the account's group has routing off; per-account routing is then locked.
+    var groupRoutingBlockReason: String? = nil
+    var priorityManagedByGroups = false
     @State private var resetConfirmationPresented = false
     @State private var archiveConfirmationPresented = false
     @State private var usageLimitsExpanded = false
@@ -383,8 +665,19 @@ private struct AccountCard: View {
                 GatewayPriorityWeightChip(
                     account: gatewayAccount,
                     displayIdentity: gatewayDisplayIdentity,
-                    gateway: gateway
+                    gateway: gateway,
+                    priorityManagedByGroups: priorityManagedByGroups
                 )
+                if gatewayAccount.canManage {
+                    GatewayAccountMaintenanceMenu(
+                        account: gatewayAccount,
+                        displayIdentity: gatewayDisplayIdentity,
+                        gateway: gateway,
+                        disabledReason: GatewayAccountListPresentation.mutationDisabledReason(
+                            gatewayAccount, settingsLocked: !gateway.canEditRouting, lockReason: gateway.cutoverLockReason
+                        )
+                    )
+                }
             }
             if account.isDraining {
                 StatusChip(text: "Draining by others", tint: .orange)
@@ -633,7 +926,9 @@ private struct AccountCard: View {
             if account.isPausedByUsageLimit {
                 TintedStatusLabel(usageLimitPauseDescription, systemImage: "pause.circle", tint: .orange)
             }
-            if account.isManuallyRoutingDisabled {
+            if let groupRoutingBlockReason {
+                TintedStatusLabel(groupRoutingBlockReason, systemImage: "pause.circle", tint: .orange)
+            } else if account.isManuallyRoutingDisabled {
                 TintedStatusLabel("Routing disabled manually — hidden from the menu rotation",
                                   systemImage: "pause.circle", tint: .orange)
             }
@@ -650,6 +945,7 @@ private struct AccountCard: View {
     private var controls: some View {
         HStack(spacing: 12) {
             rankControl
+            if let groupAssignment { groupAssignment }
             Spacer()
             if !usesGateway { activationControl }
             routingControl
@@ -684,7 +980,7 @@ private struct AccountCard: View {
                 .controlSize(.small)
                 .disabled(account.rankCount <= 1 || isRoutingMutationDisabled)
                 .help(isRoutingMutationDisabled ? (routingMutationDisabledReason ?? "Unavailable") : "Open the drag-and-drop ranking editor")
-            }
+        }
     }
 
     @ViewBuilder
@@ -729,19 +1025,20 @@ private struct AccountCard: View {
 
     @ViewBuilder
     private var routingControl: some View {
+        let blockedReason = routingMutationDisabledReason ?? groupRoutingBlockReason
         if account.routingEnabled {
             Button(AccountRoutingPresentation.action(routingEnabled: true)) {
                 model.actions.setAccountRouting(account.alias, false)
             }
-            .disabled(isRoutingMutationDisabled)
-            .help(routingMutationDisabledReason ?? "Hide from menu rotation and exclude from automatic switching")
+            .disabled(blockedReason != nil)
+            .help(blockedReason ?? "Hide from menu rotation and exclude from automatic switching")
             .accessibilityLabel("Disable routing for \(account.alias)")
         } else {
             Button(AccountRoutingPresentation.action(routingEnabled: false)) {
                 model.actions.setAccountRouting(account.alias, true)
             }
-            .disabled(isRoutingMutationDisabled)
-            .help(routingMutationDisabledReason ?? "Return this account to menu rotation and automatic switching")
+            .disabled(blockedReason != nil)
+            .help(blockedReason ?? "Return this account to menu rotation and automatic switching")
             .accessibilityLabel("Enable routing for \(account.alias)")
         }
     }

@@ -11,7 +11,7 @@ final class MenuAccountRosterDragTests: XCTestCase {
     }
 
     @MainActor
-    private final class LiveMenuDelegate: NSObject, NSMenuDelegate {
+    final class LiveMenuDelegate: NSObject, NSMenuDelegate {
         private let onOpen: @MainActor (LiveMenuDelegate) -> Void
         private let onClose: @MainActor () -> Void
         private var timers: [Timer] = []
@@ -1538,7 +1538,7 @@ final class MenuAccountRosterDragTests: XCTestCase {
         XCTAssertEqual(matchedIDs, ["codex-team", "codex-solo-team"])
     }
 
-    func testCodexAccountsSortByPriorityDescendingWhileOtherProvidersSortByEmail() throws {
+    func testAllProvidersSortByPriorityDescendingWithEmailTieBreak() throws {
         let lowCodex = GatewayAccount(
             id: "c-low",
             provider: "codex",
@@ -1591,10 +1591,23 @@ final class MenuAccountRosterDragTests: XCTestCase {
         )
         XCTAssertEqual(
             claudeListGroup.accounts.map(\.id),
-            ["cl-alpha", "cl-beta"]
+            ["cl-beta", "cl-alpha"]
         )
 
-        // GatewayMenuPresentation mirrors priority-descending Codex sorting and updated caption.
+        for provider in ["codex", "claude", "antigravity"] {
+            let accounts = [
+                GatewayAccount(id: "tie-zeta", provider: provider, email: "Zeta@example.test", priority: 1),
+                GatewayAccount(id: "tie-alpha", provider: provider, email: "alpha@example.test", priority: 1),
+                GatewayAccount(id: "high", provider: provider, email: "zz-high@example.test", priority: 99),
+            ]
+            let expected = ["high", "tie-alpha", "tie-zeta"]
+            let listGroup = try XCTUnwrap(GatewayAccountListPresentation.groups(accounts).first)
+            XCTAssertEqual(listGroup.accounts.map(\.id), expected, provider)
+            let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: accounts)
+            let menuGroup = try XCTUnwrap(GatewayMenuPresentation(snapshot).groups.first)
+            XCTAssertEqual(menuGroup.accounts.map(\.id), expected, provider)
+        }
+
         XCTAssertEqual(
             GatewayMenuPresentation.embeddedRosterCaption,
             "Click to collapse · drag to rank · double-click to pin."
@@ -1606,6 +1619,8 @@ final class MenuAccountRosterDragTests: XCTestCase {
             codexMenuGroup.accounts.map(\.id),
             ["c-high", "c-tie-plus", "c-tie-team", "c-low"]
         )
+        let claudeMenuGroup = try XCTUnwrap(menuPresentation.groups.first(where: { $0.provider == "claude" }))
+        XCTAssertEqual(claudeMenuGroup.accounts.map(\.id), ["cl-beta", "cl-alpha"])
 
         // Menu items show disambiguated identities for same-email Plus & Team accounts.
         let menu = NSMenu()
