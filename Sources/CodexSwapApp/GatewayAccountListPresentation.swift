@@ -47,16 +47,30 @@ enum GatewayAccountListPresentation {
     /// Codex first, then the built-in sign-in order, plugin and other providers
     /// alphabetically, and accounts without a known provider last.
     static func providerSortKey(_ provider: String) -> (Int, Int, String) {
-        let id = provider.lowercased()
+        let id = GatewayMenuPresentation.normalizeProviderID(provider)
         if id == "unknown" || id.isEmpty { return (3, 0, "") }
         if let index = GatewayOAuthProvider.builtIn.firstIndex(where: { $0.id == id }) {
             return (index == 0 ? 0 : 1, index, id)
         }
-        return (2, 0, GatewayMenuPresentation.providerName(provider).lowercased())
+        return (2, 0, GatewayMenuPresentation.providerName(id).lowercased())
     }
 
+    /// Canonical provider ids present in `accounts`, so `anthropic` and `claude` share one entry.
     static func providers(in accounts: [GatewayAccount]) -> [String] {
-        Array(Set(accounts.map(\.provider))).sorted { providerSortKey($0) < providerSortKey($1) }
+        Array(Set(accounts.map { GatewayMenuPresentation.normalizeProviderID($0.provider) }))
+            .sorted { providerSortKey($0) < providerSortKey($1) }
+    }
+
+    /// Accounts whose canonical provider matches `provider` (`anthropic` and `claude` match each other).
+    static func accounts(_ accounts: [GatewayAccount], forProvider provider: String) -> [GatewayAccount] {
+        let normalized = GatewayMenuPresentation.normalizeProviderID(provider)
+        return accounts.filter { GatewayMenuPresentation.normalizeProviderID($0.provider) == normalized }
+    }
+
+    /// Persisted groups for one canonical provider, keeping their priority order.
+    static func accountGroups(_ groups: [AccountGroup], forProvider provider: String) -> [AccountGroup] {
+        let normalized = GatewayMenuPresentation.normalizeProviderID(provider)
+        return groups.filter { GatewayMenuPresentation.normalizeProviderID($0.provider) == normalized }
     }
 
     static func matches(_ account: GatewayAccount, search: String) -> Bool {
@@ -74,10 +88,12 @@ enum GatewayAccountListPresentation {
         search: String = "",
         now: Date = Date()
     ) -> [GatewayAccountGroupPresentation] {
+        let normalizedFilter = filter.map(GatewayMenuPresentation.normalizeProviderID)
         let visible = accounts.filter { account in
-            (filter == nil || account.provider == filter) && matches(account, search: search)
+            (normalizedFilter == nil || GatewayMenuPresentation.normalizeProviderID(account.provider) == normalizedFilter)
+                && matches(account, search: search)
         }
-        return Dictionary(grouping: visible, by: \.provider)
+        return Dictionary(grouping: visible) { GatewayMenuPresentation.normalizeProviderID($0.provider) }
             .sorted { providerSortKey($0.key) < providerSortKey($1.key) }
             .map { provider, members in
                 let sorted = sortedAccounts(members, forProvider: provider)
@@ -112,13 +128,11 @@ enum GatewayAccountListPresentation {
     }
 
     /// Settings → Accounts tabs: Codex always first, then every other provider the
-    /// gateway serves (lowercased, deduplicated) in `providerSortKey` order. Codex
-    /// gateway credentials never get a second tab; they live on the Codex tab.
+    /// gateway serves (canonical ids, deduplicated, `anthropic` merged into `claude`) in
+    /// `providerSortKey` order. Codex gateway credentials never get a second tab; they
+    /// live on the Codex tab.
     static func tabProviders(codexCount: Int, gatewayAccounts: [GatewayAccount]) -> [String] {
-        let others = Set(gatewayAccounts.map { $0.provider.lowercased() })
-            .subtracting(["codex"])
-            .sorted { providerSortKey($0) < providerSortKey($1) }
-        return ["codex"] + others
+        ["codex"] + providers(in: gatewayAccounts).filter { $0 != "codex" }
     }
 
     static func rowStatus(_ account: GatewayAccount, now: Date = Date()) -> GatewayAccountRowStatus {

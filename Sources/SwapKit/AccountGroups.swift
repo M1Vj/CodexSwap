@@ -30,7 +30,8 @@ public struct AccountGroup: Codable, Equatable, Identifiable, Sendable {
     }
 
     fileprivate static func normalizedProvider(_ provider: String) -> String {
-        provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmed = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed == "anthropic" ? "claude" : trimmed
     }
 
     fileprivate static func unique<T: Hashable>(_ values: [T]) -> [T] {

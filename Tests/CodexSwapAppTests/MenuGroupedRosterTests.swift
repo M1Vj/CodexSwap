@@ -16,14 +16,18 @@ final class MenuGroupedRosterTests: XCTestCase {
 
     private func gateway(
         _ key: String,
+        isDisabled: Bool = false,
         disabledByGroup: Bool = false,
         canManage: Bool = true,
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        isSticky: Bool = false,
+        providerName: String = "Antigravity"
     ) -> MenuRosterEntry {
         .gateway(memberKey: key, row: MenuGatewayAccountRow(
             rank: 90, memberKey: key, displayIdentity: "\(key)@example.test",
-            providerName: "Antigravity", isDisabledByGroup: disabledByGroup,
-            canManage: canManage, isEnabled: isEnabled, statusText: "Ready", isCollapsed: true
+            providerName: providerName, isDisabled: isDisabled, isDisabledByGroup: disabledByGroup,
+            canManage: canManage, isEnabled: isEnabled, statusText: "Ready", isCollapsed: true,
+            isSticky: isSticky
         ))
     }
 
@@ -494,50 +498,36 @@ final class MenuGroupedRosterTests: XCTestCase {
         XCTAssertEqual(roster.currentPanel?.sections[2].entries.map(\.memberKey), ["delta", "external"])
     }
 
-    func testGatewayAccountPillHonorsManageabilityAndRowBodyTogglesCollapse() throws {
+    func testPausedGatewayAccountPillResumesRoutingWhileStatusBadgesAreInert() throws {
         var routingCalls: [ToggleCall<String>] = []
-        var collapseCalls: [ToggleCall<String>] = []
         var panel = antigravityPanel()
-        panel.sections[0].entries += [gateway("unmanaged", canManage: false), gateway("unavailable", isEnabled: false)]
+        panel.sections[0].entries += [
+            gateway("paused", isDisabled: true), gateway("unmanaged", canManage: false),
+            gateway("unavailable", isEnabled: false),
+        ]
         panel.sections = MenuGroupedRosterModel.renumbered(panel.sections)
         let roster = MenuGroupedRosterView(
             panels: [panel], selectedProviderID: "antigravity",
-            onToggleAccountCollapse: { provider, key, collapsed in
-                XCTAssertEqual(provider, "antigravity")
-                collapseCalls.append(.init(id: key, value: collapsed))
+            onToggleAccountCollapse: { _, key, _ in
+                if key == "paused" { XCTFail("The Paused pill collapsed the row") }
             },
             onToggleGatewayAccountDisabled: { routingCalls.append(.init(id: $0, value: $1)) }
         )
-        let alpha = try account("alpha", in: roster)
-        XCTAssertGreaterThan(alpha.frame.height, 0)
-        XCTAssertLessThanOrEqual(alpha.frame.height, 32)
-        let pillX = alpha.frame.maxX - MenuGatewayAccountRow.horizontalPadding - MenuGatewayAccountRow.routingToggleHitWidth / 2
-
-        for label in ["Paused", "On"] {
-            try click(roster, at: NSPoint(x: pillX, y: alpha.frame.midY))
-            XCTAssertEqual(alpha.row.routingPillLabel, label)
-            XCTAssertTrue(alpha.row.isCollapsed)
-        }
-        XCTAssertTrue(collapseCalls.isEmpty)
-        XCTAssertEqual(routingCalls, [.init(id: "alpha", value: true), .init(id: "alpha", value: false)])
+        let paused = try account("paused", in: roster)
+        let pillX = paused.frame.maxX - MenuGatewayAccountRow.horizontalPadding - MenuGatewayAccountRow.routingToggleHitWidth / 2
+        XCTAssertTrue(paused.row.showsClickableRoutingPill)
+        try click(roster, at: NSPoint(x: pillX, y: paused.frame.midY))
+        XCTAssertFalse(paused.row.isDisabled)
+        XCTAssertTrue(paused.row.isCollapsed)
+        XCTAssertFalse(paused.row.showsClickableRoutingPill)
 
         for key in ["gamma", "unmanaged", "unavailable"] {
             let row = try account(key, in: roster)
-            XCTAssertFalse(row.row.allowsRoutingToggle)
+            XCTAssertFalse(row.row.showsClickableRoutingPill)
             try click(roster, at: NSPoint(x: pillX, y: row.frame.midY))
             XCTAssertFalse(row.row.isDisabled)
         }
-        XCTAssertEqual(routingCalls, [.init(id: "alpha", value: true), .init(id: "alpha", value: false)])
-
-        collapseCalls.removeAll()
-        let collapsedHeight = roster.intrinsicContentSize.height
-        try click(roster, at: NSPoint(x: 40, y: alpha.frame.midY))
-        XCTAssertFalse(alpha.row.isCollapsed)
-        XCTAssertGreaterThan(roster.intrinsicContentSize.height, collapsedHeight)
-        try click(roster, at: NSPoint(x: 40, y: alpha.frame.midY))
-        XCTAssertTrue(alpha.row.isCollapsed)
-        XCTAssertEqual(roster.intrinsicContentSize.height, collapsedHeight)
-        XCTAssertEqual(collapseCalls, [.init(id: "alpha", value: false), .init(id: "alpha", value: true)])
+        XCTAssertEqual(routingCalls, [.init(id: "paused", value: false)])
     }
 
     func testGatewayQuotaRowsReflowOnCollapseAndExpandForBothProviders() throws {
@@ -564,16 +554,23 @@ final class MenuGroupedRosterTests: XCTestCase {
             var collapseCalls: [ToggleCall<String>] = []
             let roster = MenuGroupedRosterView(
                 panels: [panel], selectedProviderID: providerID, width: 280,
+                doubleClickGraceInterval: 0.02,
                 onToggleAccountCollapse: { provider, key, collapsed in
                     XCTAssertEqual(provider, providerID)
                     collapseCalls.append(.init(id: key, value: collapsed))
-                }
+                },
+                onToggleGatewayAccountDisabled: { _, _ in XCTFail("Clicking the row paused routing") }
             )
+            roster.onDoubleClickGateway = { _, _ in XCTFail("A single click pinned an account") }
             let expandedHeight = roster.intrinsicContentSize.height
             let expandedRow = try account(memberKey, in: roster)
             let expandedRowHeight = expandedRow.frame.height
+            let formerPillX = expandedRow.frame.maxX - 20
 
-            try click(roster, at: NSPoint(x: 40, y: expandedRow.frame.midY))
+            try click(roster, at: NSPoint(x: formerPillX, y: expandedRow.frame.minY + 10))
+            XCTAssertTrue(collapseCalls.isEmpty)
+            XCTAssertFalse(expandedRow.row.isCollapsed)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             let collapsedRow = try account(memberKey, in: roster)
             XCTAssertTrue(collapsedRow.row.isCollapsed)
             XCTAssertEqual(collapsedRow.row.windows, windows)
@@ -583,11 +580,186 @@ final class MenuGroupedRosterTests: XCTestCase {
             XCTAssertLessThan(roster.intrinsicContentSize.height, expandedHeight)
 
             try click(roster, at: NSPoint(x: 40, y: collapsedRow.frame.midY))
+            XCTAssertTrue(collapsedRow.row.isCollapsed)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             let restoredRow = try account(memberKey, in: roster)
             XCTAssertFalse(restoredRow.row.isCollapsed)
             XCTAssertEqual(restoredRow.frame.height, expandedRowHeight)
             XCTAssertEqual(roster.intrinsicContentSize.height, expandedHeight)
             XCTAssertEqual(collapseCalls, [.init(id: memberKey, value: true), .init(id: memberKey, value: false)])
+        }
+    }
+
+    func testGatewayDoubleClickPinsOnInsideReleaseAndCancelsPendingCollapse() throws {
+        for (providerID, providerName) in [("claude", "Claude"), ("antigravity", "Antigravity")] {
+            let memberKey = "\(providerID)-account"
+            let panel = MenuProviderPanelData(
+                tab: MenuProviderTab(providerID: providerID, title: providerName, accountCount: 1, activeCount: 1),
+                sections: [MenuRosterGroupSection(
+                    groupID: nil, name: "Ungrouped",
+                    entries: [gateway(memberKey, providerName: providerName)], showHeader: false
+                )]
+            )
+            var receivedKeys: [String] = []
+            let roster = MenuGroupedRosterView(
+                panels: [panel], selectedProviderID: providerID, doubleClickGraceInterval: 0.2,
+                onToggleAccountCollapse: { _, _, _ in XCTFail("Double-click collapsed the account") },
+                onToggleGatewayAccountDisabled: { _, _ in XCTFail("Double-click paused routing") }
+            )
+            roster.onDoubleClickGateway = { provider, key in
+                XCTAssertEqual(provider, providerID)
+                receivedKeys.append(key)
+            }
+            let row = try account(memberKey, in: roster)
+            let inside = NSPoint(x: row.frame.maxX - 20, y: row.frame.midY)
+            let outside = NSPoint(x: row.frame.maxX + 5, y: row.frame.midY)
+
+            try click(roster, at: inside)
+            XCTAssertTrue(roster.isTrackingPointer)
+            roster.mouseDown(with: try mouseEvent(.leftMouseDown, in: roster, at: inside, clickCount: 2))
+            XCTAssertTrue(receivedKeys.isEmpty)
+            roster.mouseDragged(with: try mouseEvent(.leftMouseDragged, in: roster, at: outside, clickCount: 2))
+            roster.mouseUp(with: try mouseEvent(.leftMouseUp, in: roster, at: outside, clickCount: 2))
+            XCTAssertTrue(receivedKeys.isEmpty)
+            XCTAssertFalse(roster.isTrackingPointer)
+
+            try click(roster, at: inside)
+            roster.mouseDown(with: try mouseEvent(.leftMouseDown, in: roster, at: inside, clickCount: 2))
+            XCTAssertTrue(receivedKeys.isEmpty)
+            roster.mouseUp(with: try mouseEvent(.leftMouseUp, in: roster, at: inside, clickCount: 2))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            XCTAssertEqual(receivedKeys, [memberKey])
+            XCTAssertTrue(row.row.isCollapsed)
+            XCTAssertFalse(roster.isTrackingPointer)
+        }
+    }
+
+    func testGatewayVoiceOverPinAndReleaseBothInvokeProviderCallback() throws {
+        for (isSticky, actionName) in [(false, "Pin manual override"), (true, "Release manual override")] {
+            var panel = antigravityPanel()
+            panel.sections[0].entries[0] = gateway("alpha", isSticky: isSticky)
+            let roster = MenuGroupedRosterView(panels: [panel], selectedProviderID: "antigravity")
+            var receivedKeys: [String] = []
+            roster.onDoubleClickGateway = { provider, key in
+                XCTAssertEqual(provider, "antigravity")
+                receivedKeys.append(key)
+            }
+            let row = try account("alpha", in: roster)
+            let action = try XCTUnwrap(row.accessibilityCustomActions()?.first { $0.name == actionName })
+            let selector = try XCTUnwrap(action.selector)
+            let target = try XCTUnwrap(action.target as? NSObject)
+            let implementation = try XCTUnwrap(target.method(for: selector))
+            typealias Action = @convention(c) (AnyObject, Selector) -> ObjCBool
+            XCTAssertTrue(unsafeBitCast(implementation, to: Action.self)(target, selector).boolValue)
+            XCTAssertEqual(receivedKeys, ["alpha"])
+        }
+    }
+
+    func testEscapeAndMenuCloseCancelArmedGatewayPinAndPendingCollapse() throws {
+        let cancellations: [(String, (MenuGroupedRosterView) throws -> Void)] = [
+            ("Escape", { roster in roster.keyDown(with: try self.keyEvent(53, characters: "\u{1b}")) }),
+            ("menu close", { roster in roster.viewDidMoveToWindow() }),
+            ("cancel", { roster in roster.cancelPendingInteractions() }),
+        ]
+        for (label, cancel) in cancellations {
+            let roster = MenuGroupedRosterView(
+                panels: [antigravityPanel()], selectedProviderID: "antigravity", doubleClickGraceInterval: 0.2,
+                onToggleAccountCollapse: { _, _, _ in XCTFail("\(label) let a pending gateway collapse fire") },
+                onToggleGatewayAccountDisabled: { _, _ in XCTFail("\(label) toggled gateway routing") }
+            )
+            roster.onDoubleClickGateway = { _, _ in XCTFail("\(label) let an armed gateway pin fire") }
+            let row = try account("alpha", in: roster)
+            XCTAssertTrue(row.row.allowsPinning, label)
+            let inside = NSPoint(x: 40, y: row.frame.minY + 8)
+
+            try click(roster, at: inside)
+            XCTAssertTrue(roster.isTrackingPointer, "\(label): single click should await the double-click window")
+            try cancel(roster)
+            XCTAssertFalse(roster.isTrackingPointer, label)
+
+            try click(roster, at: inside)
+            roster.mouseDown(with: try mouseEvent(.leftMouseDown, in: roster, at: inside, clickCount: 2))
+            XCTAssertTrue(roster.isTrackingPointer, "\(label): second click should arm the pin press")
+            try cancel(roster)
+            XCTAssertFalse(roster.isTrackingPointer, label)
+            roster.mouseUp(with: try mouseEvent(.leftMouseUp, in: roster, at: inside, clickCount: 2))
+
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            XCTAssertTrue(row.row.isCollapsed, label)
+            XCTAssertFalse(roster.isTrackingPointer, label)
+        }
+    }
+
+    func testPausedGroupOffAndUnmanagedGatewayRowsCollapseImmediatelyAndKeepAQuickSecondClick() throws {
+        var panel = antigravityPanel()
+        panel.sections[0].entries += [gateway("paused", isDisabled: true), gateway("unmanaged", canManage: false)]
+        panel.sections = MenuGroupedRosterModel.renumbered(panel.sections)
+        var collapseCalls: [ToggleCall<String>] = []
+        let roster = MenuGroupedRosterView(
+            panels: [panel], selectedProviderID: "antigravity", doubleClickGraceInterval: 0.2,
+            onToggleAccountCollapse: { _, key, collapsed in collapseCalls.append(.init(id: key, value: collapsed)) },
+            onToggleGatewayAccountDisabled: { _, _ in XCTFail("Clicking the row body toggled routing") }
+        )
+        roster.onDoubleClickGateway = { _, _ in XCTFail("An unpinnable gateway row armed a pin") }
+
+        for key in ["paused", "gamma", "unmanaged"] {
+            let container = try account(key, in: roster)
+            XCTAssertFalse(container.row.allowsPinning, key)
+            XCTAssertTrue(container.row.isCollapsed, key)
+            let body = NSPoint(x: 40, y: container.frame.minY + 8)
+
+            try click(roster, at: body)
+            XCTAssertFalse(roster.isTrackingPointer, "\(key) waited for a double-click it can never use")
+            XCTAssertEqual(collapseCalls.last, ToggleCall(id: key, value: false), key)
+            XCTAssertFalse(try account(key, in: roster).row.isCollapsed, key)
+
+            roster.mouseDown(with: try mouseEvent(.leftMouseDown, in: roster, at: body, clickCount: 2))
+            roster.mouseUp(with: try mouseEvent(.leftMouseUp, in: roster, at: body, clickCount: 2))
+            XCTAssertEqual(collapseCalls.last, ToggleCall(id: key, value: true), "\(key) swallowed the quick second click")
+            XCTAssertTrue(try account(key, in: roster).row.isCollapsed, key)
+            XCTAssertFalse(roster.isTrackingPointer, key)
+        }
+        XCTAssertEqual(collapseCalls.count, 6)
+    }
+
+    func testGatewayPinAndActiveStateSurviveInPlaceRowUpdatesOnTheSameContainer() throws {
+        var panel = antigravityPanel()
+        panel.sections[0].entries[0] = .gateway(memberKey: "alpha", row: MenuGatewayAccountRow(
+            rank: 1, memberKey: "alpha", displayIdentity: "alpha@example.test", providerName: "Antigravity",
+            statusText: "Ready", isCollapsed: true, isActive: true, isSticky: true, selectionLabel: "Pinned"
+        ))
+        panel.sections = MenuGroupedRosterModel.renumbered(panel.sections)
+        let roster = MenuGroupedRosterView(
+            panels: [panel], selectedProviderID: "antigravity", onToggleAccountCollapse: { _, _, _ in }
+        )
+        let original = try account("alpha", in: roster)
+        XCTAssertTrue(original.row.isActive)
+        XCTAssertTrue(original.row.isSticky)
+
+        try click(roster, at: NSPoint(x: 40, y: original.frame.minY + 8))
+        let expanded = try account("alpha", in: roster)
+        XCTAssertTrue(expanded === original, "A collapse toggle rebuilt the gateway row container")
+        XCTAssertFalse(expanded.row.isCollapsed)
+        XCTAssertTrue(expanded.row.isActive)
+        XCTAssertTrue(expanded.row.isSticky)
+        XCTAssertEqual(expanded.row.selectionLabel, "Pinned")
+        XCTAssertEqual(expanded.toolTip, expanded.row.tooltipSummary)
+        XCTAssertEqual(expanded.accessibilityLabel(), expanded.row.accessibilitySummary)
+
+        let entry = try XCTUnwrap(roster.currentPanel?.sections[0].entries[0])
+        for (active, sticky) in [(false, true), (true, false), (false, false), (true, true)] {
+            guard case let .gateway(_, updated) = entry.updating(isActive: active, isSticky: sticky) else {
+                throw FixtureError.expectedGatewayRow
+            }
+            XCTAssertEqual(updated.isActive, active)
+            XCTAssertEqual(updated.isSticky, sticky)
+            XCTAssertEqual(updated.rank, expanded.row.rank)
+            XCTAssertFalse(updated.isCollapsed)
+            expanded.updateRow(updated, width: expanded.frame.width)
+            XCTAssertTrue(try account("alpha", in: roster) === expanded)
+            XCTAssertEqual(expanded.toolTip, updated.tooltipSummary)
+            XCTAssertEqual(expanded.accessibilityLabel(), updated.accessibilitySummary)
+            XCTAssertEqual(expanded.accessibilityLabel()?.contains("Unpinned"), !active && !sticky)
         }
     }
 
@@ -1081,11 +1253,13 @@ final class MenuGroupedRosterTests: XCTestCase {
         return NSPoint(x: frame.midX, y: frame.midY)
     }
 
-    private func mouseEvent(_ type: NSEvent.EventType, in view: NSView, at point: NSPoint) throws -> NSEvent {
+    private func mouseEvent(
+        _ type: NSEvent.EventType, in view: NSView, at point: NSPoint, clickCount: Int = 1
+    ) throws -> NSEvent {
         try XCTUnwrap(NSEvent.mouseEvent(
             with: type, location: view.convert(point, to: nil), modifierFlags: [],
             timestamp: 0, windowNumber: view.window?.windowNumber ?? 0,
-            context: nil, eventNumber: 1, clickCount: 1, pressure: 0
+            context: nil, eventNumber: 1, clickCount: clickCount, pressure: 0
         ))
     }
 

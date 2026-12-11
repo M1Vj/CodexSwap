@@ -38,6 +38,273 @@ final class GatewayMenuPresentationTests: XCTestCase {
         }
     }
 
+    func testProviderSelectionPrefersLiveDeltaThenPinThenRecentRequestThenEligibleRank() {
+        let now = Date(timeIntervalSince1970: 72_000)
+        let paused = providerAccount("paused", provider: "claude", priority: 100, disabled: true)
+        let ranked = providerAccount("ranked", provider: "claude", priority: 30)
+        let recent = providerAccount("recent", provider: "anthropic", priority: 20, success: 3, recentRequests: [
+            GatewayRequestBucket(time: "19:00-19:10", success: 0, failed: 0),
+            GatewayRequestBucket(time: "19:10-19:20", success: 3, failed: 0),
+        ])
+        let deltaBefore = providerAccount("delta", provider: "claude", priority: 10)
+        let deltaAfter = providerAccount("delta", provider: "claude", priority: 10, success: 1, recentRequests: [
+            GatewayRequestBucket(time: "19:00-19:10", success: 1, failed: 0),
+            GatewayRequestBucket(time: "19:10-19:20", success: 0, failed: 0),
+        ])
+        let activeAccounts = [paused, ranked, recent, deltaAfter]
+        var tracker = GatewayActiveAccountTracker()
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: [paused, ranked, recent, deltaBefore]))
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: activeAccounts))
+
+        XCTAssertEqual(
+            tracker.resolveGateway(providerID: " Claude ", accounts: activeAccounts, pinnedMemberKey: ranked.stableGroupKey, now: now),
+            GatewayActiveAccountSelection(alias: deltaAfter.stableGroupKey, source: .lastRouted)
+        )
+        XCTAssertEqual(
+            tracker.resolveGateway(providerID: "claude", accounts: activeAccounts, pinnedMemberKey: deltaAfter.stableGroupKey, now: now),
+            GatewayActiveAccountSelection(alias: deltaAfter.stableGroupKey, source: .pinned)
+        )
+        XCTAssertEqual(
+            tracker.resolveGateway(providerID: "claude", accounts: activeAccounts, pinnedMemberKey: nil, now: now),
+            GatewayActiveAccountSelection(alias: deltaAfter.stableGroupKey, source: .lastRouted)
+        )
+        XCTAssertEqual(
+            coldTrackerSelection(accounts: activeAccounts, pinnedMemberKey: ranked.stableGroupKey, now: now),
+            GatewayActiveAccountSelection(alias: ranked.stableGroupKey, source: .pinned)
+        )
+
+        var coldTracker = GatewayActiveAccountTracker()
+        coldTracker.observeGatewaySnapshot(.init(status: .reachable, accounts: activeAccounts))
+        XCTAssertEqual(
+            coldTracker.resolveGateway(providerID: "claude", accounts: activeAccounts, pinnedMemberKey: nil, now: now),
+            GatewayActiveAccountSelection(alias: recent.stableGroupKey, source: .lastRouted)
+        )
+        XCTAssertEqual(
+            coldTracker.resolveGateway(
+                providerID: "claude", accounts: [deltaBefore, paused, ranked], pinnedMemberKey: paused.stableGroupKey, now: now
+            ),
+            GatewayActiveAccountSelection(alias: ranked.stableGroupKey, source: .nextInRotation)
+        )
+    }
+
+    func testProviderSelectionKeepsCodexClaudeAndAntigravityActivityIsolated() {
+        let providers = ["codex", "claude", "antigravity"]
+        let topAccounts = providers.map { providerAccount("top", provider: $0, priority: 2) }
+        let idlePeers = providers.map { providerAccount("peer", provider: $0, priority: 1) }
+        let activePeers = providers.map { providerAccount("peer", provider: $0, priority: 1, success: 1) }
+        let baseline = topAccounts + idlePeers
+        let claudeRouted = topAccounts + [idlePeers[0], activePeers[1], idlePeers[2]]
+        var tracker = GatewayActiveAccountTracker()
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: baseline))
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: claudeRouted))
+        for (index, provider) in providers.enumerated() {
+            let expected = provider == "claude"
+                ? GatewayActiveAccountSelection(alias: idlePeers[index].stableGroupKey, source: .lastRouted)
+                : GatewayActiveAccountSelection(alias: topAccounts[index].stableGroupKey, source: .nextInRotation)
+            XCTAssertEqual(tracker.resolveGateway(providerID: provider, accounts: claudeRouted, pinnedMemberKey: nil), expected)
+        }
+
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: topAccounts + activePeers))
+        tracker.notePinnedMember(topAccounts[1].stableGroupKey, forProvider: "Anthropic")
+        tracker.notePinnedMember(nil, forProvider: "claude")
+        for (index, provider) in providers.enumerated() {
+            let expected = provider == "claude"
+                ? GatewayActiveAccountSelection(alias: topAccounts[index].stableGroupKey, source: .nextInRotation)
+                : GatewayActiveAccountSelection(alias: idlePeers[index].stableGroupKey, source: .lastRouted)
+            XCTAssertEqual(tracker.resolveGateway(providerID: provider, accounts: baseline, pinnedMemberKey: nil), expected)
+        }
+    }
+
+    private func coldTrackerSelection(
+        accounts: [GatewayAccount], pinnedMemberKey: String?, ineligibleMemberKeys: Set<String> = [], now: Date
+    ) -> GatewayActiveAccountSelection {
+        var tracker = GatewayActiveAccountTracker()
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: accounts))
+        return tracker.resolveGateway(
+            providerID: "claude", accounts: accounts, pinnedMemberKey: pinnedMemberKey,
+            ineligibleMemberKeys: ineligibleMemberKeys, now: now
+        )
+    }
+
+    func testProviderSelectionSkipsIneligibleAccountsForPinRecentAndRotation() {
+        let now = Date(timeIntervalSince1970: 72_000)
+        let exhaustedTop = providerAccount("exhausted", provider: "claude", priority: 50)
+        let needsLoginRecent = providerAccount("login", provider: "claude", priority: 40, success: 4, recentRequests: [
+            GatewayRequestBucket(time: "19:10-19:20", success: 4, failed: 0),
+        ])
+        let healthy = providerAccount("healthy", provider: "claude", priority: 10)
+        let accounts = [exhaustedTop, needsLoginRecent, healthy]
+        let ineligible: Set<String> = [exhaustedTop.stableGroupKey, needsLoginRecent.stableGroupKey]
+
+        XCTAssertEqual(
+            coldTrackerSelection(accounts: accounts, pinnedMemberKey: nil, now: now),
+            GatewayActiveAccountSelection(alias: needsLoginRecent.stableGroupKey, source: .lastRouted)
+        )
+        XCTAssertEqual(
+            coldTrackerSelection(accounts: accounts, pinnedMemberKey: nil, ineligibleMemberKeys: ineligible, now: now),
+            GatewayActiveAccountSelection(alias: healthy.stableGroupKey, source: .nextInRotation)
+        )
+        XCTAssertEqual(
+            coldTrackerSelection(
+                accounts: accounts, pinnedMemberKey: exhaustedTop.stableGroupKey, ineligibleMemberKeys: ineligible, now: now
+            ),
+            GatewayActiveAccountSelection(alias: healthy.stableGroupKey, source: .nextInRotation)
+        )
+        XCTAssertEqual(
+            coldTrackerSelection(
+                accounts: accounts, pinnedMemberKey: healthy.stableGroupKey, ineligibleMemberKeys: ineligible, now: now
+            ),
+            GatewayActiveAccountSelection(alias: healthy.stableGroupKey, source: .pinned)
+        )
+        XCTAssertEqual(
+            coldTrackerSelection(
+                accounts: accounts, pinnedMemberKey: exhaustedTop.stableGroupKey,
+                ineligibleMemberKeys: ineligible.union([healthy.stableGroupKey]), now: now
+            ),
+            GatewayActiveAccountSelection(alias: nil, source: nil)
+        )
+        XCTAssertEqual(
+            coldTrackerSelection(accounts: [], pinnedMemberKey: nil, now: now),
+            GatewayActiveAccountSelection(alias: nil, source: nil)
+        )
+    }
+
+    func testProviderSelectionReportsLiveFailoverAwayFromExhaustedPin() {
+        let now = Date(timeIntervalSince1970: 72_000)
+        let pinnedBefore = providerAccount("pinned", provider: "claude", priority: 90, success: 7)
+        let backupBefore = providerAccount("backup", provider: "anthropic", priority: 10, success: 2)
+        let backupAfter = providerAccount("backup", provider: "anthropic", priority: 10, success: 5)
+        var tracker = GatewayActiveAccountTracker()
+        tracker.notePinnedMember(pinnedBefore.stableGroupKey, forProvider: "claude")
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: [pinnedBefore, backupBefore]))
+        XCTAssertEqual(
+            tracker.resolveGateway(
+                providerID: "claude", accounts: [pinnedBefore, backupBefore], pinnedMemberKey: pinnedBefore.stableGroupKey, now: now
+            ),
+            GatewayActiveAccountSelection(alias: pinnedBefore.stableGroupKey, source: .pinned)
+        )
+
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: [pinnedBefore, backupAfter]))
+        for ineligible in [Set<String>(), [pinnedBefore.stableGroupKey], [pinnedBefore.stableGroupKey, backupAfter.stableGroupKey]] {
+            XCTAssertEqual(
+                tracker.resolveGateway(
+                    providerID: "Anthropic", accounts: [pinnedBefore, backupAfter],
+                    pinnedMemberKey: pinnedBefore.stableGroupKey, ineligibleMemberKeys: ineligible, now: now
+                ),
+                GatewayActiveAccountSelection(alias: backupAfter.stableGroupKey, source: .lastRouted),
+                "\(ineligible)"
+            )
+        }
+
+        tracker.notePinnedMember(backupAfter.stableGroupKey, forProvider: "claude")
+        XCTAssertEqual(
+            tracker.resolveGateway(
+                providerID: "claude", accounts: [pinnedBefore, backupAfter],
+                pinnedMemberKey: backupAfter.stableGroupKey, ineligibleMemberKeys: [pinnedBefore.stableGroupKey], now: now
+            ),
+            GatewayActiveAccountSelection(alias: backupAfter.stableGroupKey, source: .pinned)
+        )
+    }
+
+    func testMixedAnthropicAndClaudeAccountsMergeIntoOneClaudeTabAndTracker() {
+        let legacy = providerAccount("legacy", provider: "Anthropic", priority: 5)
+        let current = providerAccount("current", provider: "claude", priority: 1, success: 1)
+        let paused = providerAccount("paused", provider: " anthropic ", priority: 9, disabled: true)
+        let codex = GatewayAccount(id: "gateway-codex", provider: "Codex", disabled: false)
+        let snapshot = GatewaySnapshot(status: .reachable, accounts: [legacy, codex, current, paused])
+
+        let tabs = GatewayMenuPresentation.providerTabs(codexAccounts: [], gatewaySnapshot: snapshot)
+        XCTAssertEqual(tabs.map { $0.providerID }, ["codex", "claude"])
+        XCTAssertEqual(tabs.map { $0.title }, ["Codex", "Claude"])
+        XCTAssertEqual(tabs.map { $0.totalCount }, [1, 3])
+        XCTAssertEqual(tabs.map { $0.activeCount }, [1, 2])
+
+        let currentBefore = providerAccount("current", provider: "claude", priority: 1)
+        var tracker = GatewayActiveAccountTracker()
+        tracker.observeGatewaySnapshot(.init(status: .reachable, accounts: [legacy, codex, currentBefore, paused]))
+        tracker.observeGatewaySnapshot(snapshot)
+        for providerID in ["claude", "anthropic", " Anthropic "] {
+            XCTAssertEqual(
+                tracker.resolveGateway(providerID: providerID, accounts: snapshot.accounts, pinnedMemberKey: legacy.stableGroupKey),
+                GatewayActiveAccountSelection(alias: current.stableGroupKey, source: .lastRouted),
+                providerID
+            )
+        }
+        XCTAssertEqual(
+            tracker.resolveGateway(providerID: "codex", accounts: snapshot.accounts, pinnedMemberKey: nil),
+            GatewayActiveAccountSelection(alias: codex.stableGroupKey, source: .nextInRotation)
+        )
+    }
+
+    func testReplacingProviderPinRestoresPrioritiesInReverseOrderWhenStoreWriteFails() async {
+        let oldPinned = providerAccount("old", provider: "claude", priority: 9)
+        let target = providerAccount("new", provider: "anthropic", priority: 2)
+        let existingRecord = GatewayProviderPinRecord(
+            memberKey: oldPinned.stableGroupKey, previousPriority: 4, pinnedPriority: 9
+        )
+        let snapshot = GatewaySnapshot(status: .reachable, accounts: [oldPinned, target])
+
+        for failsRollback in [false, true] {
+            let calls = ProviderPinActionLog()
+            let model = GatewayViewModel(
+                runtime: GatewayRuntime(.running, connection: snapshot),
+                actions: GatewayViewModelActions(
+                    refreshAccounts: { await calls.record("refresh") },
+                    clearSessionAffinity: { _ in
+                        await calls.record("clear affinity")
+                        return 0
+                    },
+                    setPriority: { priority, account in
+                        await calls.record("\(account.stableGroupKey):\(priority)")
+                        if failsRollback, account == target, priority == 2 { throw GatewayError.unavailable }
+                    }
+                )
+            )
+            let result = await model.applyGatewayProviderPinToggle(
+                providerID: " Anthropic ",
+                memberKey: target.stableGroupKey,
+                existingRecord: existingRecord,
+                fetchLiveSnapshot: { snapshot }
+            ) { proposedRecord in
+                XCTAssertTrue(model.accountOperationInFlight)
+                XCTAssertEqual(proposedRecord, GatewayProviderPinRecord(
+                    memberKey: target.stableGroupKey, previousPriority: 2, pinnedPriority: 5
+                ))
+                return false
+            }
+            guard case .failure(let error) = result else {
+                XCTFail("The pin succeeded even though the store rejected it")
+                continue
+            }
+            XCTAssertTrue(error.message.contains("Couldn’t save the gateway account pin"))
+            XCTAssertEqual(error.rollbackFailed, failsRollback)
+            XCTAssertEqual(error.message.contains("could not be rolled back"), failsRollback)
+            let recorded = await calls.values
+            XCTAssertEqual(recorded, [
+                "\(oldPinned.stableGroupKey):4", "\(target.stableGroupKey):5",
+                "\(target.stableGroupKey):2", "\(oldPinned.stableGroupKey):9", "refresh",
+            ])
+            XCTAssertFalse(model.accountOperationInFlight)
+        }
+    }
+
+    private actor ProviderPinActionLog {
+        private(set) var values: [String] = []
+
+        func record(_ value: String) { values.append(value) }
+    }
+
+    private func providerAccount(
+        _ id: String, provider: String, priority: Int, disabled: Bool = false, success: Int = 0,
+        recentRequests: [GatewayRequestBucket] = []
+    ) -> GatewayAccount {
+        GatewayAccount(
+            id: "\(provider):\(id)", provider: provider, email: "\(provider)-\(id)@example.test", disabled: disabled,
+            success: success, failed: 0, recentRequests: recentRequests, quota: nil, modelQuotas: [:],
+            priority: priority, credentialName: "\(provider)-\(id).json", authIndex: nil
+        )
+    }
+
     func testUnconfiguredAndUnreachableEachShowASingleWarningLine() {
         for (status, title) in [
             (GatewayStatus.notConfigured, "⚠ Providers · Not configured"),

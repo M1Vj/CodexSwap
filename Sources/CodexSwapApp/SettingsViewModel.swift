@@ -69,7 +69,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var requestedPane: SettingsPane?
     /// Persisted account groups for every provider, in priority order (index 0 = top group).
     @Published private(set) var accountGroups: [AccountGroup] = []
-    /// Provider tab currently shown in Settings → Accounts (lowercased provider id).
+    /// Provider tab currently shown in Settings → Accounts (canonical provider id).
     @Published var selectedAccountsProvider: String = "codex"
 
     let actions: SettingsActions
@@ -102,8 +102,7 @@ final class SettingsViewModel: ObservableObject {
 
     /// Groups for one provider, keeping the persisted priority order.
     func groups(forProvider provider: String) -> [AccountGroup] {
-        let key = provider.lowercased()
-        return accountGroups.filter { $0.provider == key }
+        GatewayAccountListPresentation.accountGroups(accountGroups, forProvider: provider)
     }
 
     func showMessage(_ value: String) {

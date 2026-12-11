@@ -37,6 +37,7 @@ enum GatewayActiveAccountSource: Equatable, Sendable {
 }
 
 struct GatewayActiveAccountSelection: Equatable, Sendable {
+    /// Codex roster alias, or the gateway `memberKey` (`stableGroupKey`) for other providers.
     let alias: String?
     let source: GatewayActiveAccountSource?
 
@@ -50,78 +51,201 @@ struct GatewayActiveAccountSelection: Equatable, Sendable {
     }
 }
 
-/// Tracks which embedded-gateway Codex account is currently being used (or next in rotation)
+/// Tracks which embedded-gateway account each provider is currently using (or will route to next)
 /// so menu-bar rows and Settings cards highlight the active account even when unpinned.
 struct GatewayActiveAccountTracker: Sendable {
-    private var previousSuccessCounts: [String: Int] = [:]
+    private static let codexProviderID = "codex"
+
+    /// Last observed success counter per normalized provider, then gateway account id
+    /// (ids are only unique within a provider).
+    private var previousSuccessCounts: [String: [String: Int]] = [:]
     private var hasBaseline = false
-    private(set) var lastDeltaGatewayID: String?
+    private(set) var lastDeltaGatewayIDByProvider: [String: String] = [:]
     private var lastObservedPinnedAlias: String?
+    private var lastObservedPinnedMemberByProvider: [String: String] = [:]
+
+    /// Codex account id with the freshest live success delta.
+    var lastDeltaGatewayID: String? { lastDeltaGatewayIDByProvider[Self.codexProviderID] }
 
     mutating func observeGatewaySnapshot(_ snapshot: GatewaySnapshot) {
         guard snapshot.status == .reachable else {
             previousSuccessCounts.removeAll()
             hasBaseline = false
-            lastDeltaGatewayID = nil
+            lastDeltaGatewayIDByProvider.removeAll()
             return
         }
-        let codexAccounts = snapshot.accounts.filter { $0.provider.lowercased() == "codex" }
-        var currentCounts: [String: Int] = [:]
-        currentCounts.reserveCapacity(codexAccounts.count)
-        for account in codexAccounts {
-            currentCounts[account.id] = max(0, account.success ?? 0)
+        let accountsByProvider = Dictionary(grouping: snapshot.accounts) {
+            GatewayMenuPresentation.normalizeProviderID($0.provider)
+        }
+        var currentCounts: [String: [String: Int]] = [:]
+        for (provider, accounts) in accountsByProvider {
+            var counts: [String: Int] = [:]
+            counts.reserveCapacity(accounts.count)
+            for account in accounts {
+                counts[account.id] = max(0, account.success ?? 0)
+            }
+            currentCounts[provider] = counts
         }
         if hasBaseline {
-            let gatewayRestarted = currentCounts.contains { id, count in
-                if let previous = previousSuccessCounts[id] {
-                    return count < previous
-                }
-                return false
+            for (provider, accounts) in accountsByProvider {
+                observeDelta(
+                    provider: provider,
+                    accounts: accounts,
+                    currentCounts: currentCounts[provider] ?? [:],
+                    previousCounts: previousSuccessCounts[provider] ?? [:]
+                )
             }
-            if gatewayRestarted {
-                lastDeltaGatewayID = nil
-            } else {
-                var bestDelta: (account: GatewayAccount, delta: Int)?
-                for account in codexAccounts where account.disabled != true {
-                    let current = currentCounts[account.id] ?? 0
-                    let previous = previousSuccessCounts[account.id] ?? 0
-                    let delta = current - previous
-                    guard delta > 0 else { continue }
-                    if let existing = bestDelta {
-                        let existingPriority = existing.account.priority ?? 0
-                        let candidatePriority = account.priority ?? 0
-                        if delta > existing.delta
-                            || (delta == existing.delta && candidatePriority > existingPriority)
-                            || (delta == existing.delta && candidatePriority == existingPriority && account.id < existing.account.id) {
-                            bestDelta = (account, delta)
-                        }
-                    } else {
-                        bestDelta = (account, delta)
-                    }
-                }
-                if let winner = bestDelta {
-                    lastDeltaGatewayID = winner.account.id
-                }
-            }
-            if let activeID = lastDeltaGatewayID,
-               !codexAccounts.contains(where: { $0.id == activeID && $0.disabled != true }) {
-                lastDeltaGatewayID = nil
+            for provider in lastDeltaGatewayIDByProvider.keys where accountsByProvider[provider] == nil {
+                lastDeltaGatewayIDByProvider[provider] = nil
             }
         }
         previousSuccessCounts = currentCounts
         hasBaseline = true
     }
 
+    private mutating func observeDelta(
+        provider: String,
+        accounts: [GatewayAccount],
+        currentCounts: [String: Int],
+        previousCounts: [String: Int]
+    ) {
+        let gatewayRestarted = currentCounts.contains { id, count in
+            guard let previous = previousCounts[id] else { return false }
+            return count < previous
+        }
+        if gatewayRestarted {
+            lastDeltaGatewayIDByProvider[provider] = nil
+        } else {
+            var bestDelta: (account: GatewayAccount, delta: Int)?
+            for account in accounts where account.disabled != true {
+                let current = currentCounts[account.id] ?? 0
+                let previous = previousCounts[account.id] ?? 0
+                let delta = current - previous
+                guard delta > 0 else { continue }
+                if let existing = bestDelta {
+                    let existingPriority = existing.account.priority ?? 0
+                    let candidatePriority = account.priority ?? 0
+                    if delta > existing.delta
+                        || (delta == existing.delta && candidatePriority > existingPriority)
+                        || (delta == existing.delta && candidatePriority == existingPriority && account.id < existing.account.id) {
+                        bestDelta = (account, delta)
+                    }
+                } else {
+                    bestDelta = (account, delta)
+                }
+            }
+            if let winner = bestDelta {
+                lastDeltaGatewayIDByProvider[provider] = winner.account.id
+            }
+        }
+        if let activeID = lastDeltaGatewayIDByProvider[provider],
+           !accounts.contains(where: { $0.id == activeID && $0.disabled != true }) {
+            lastDeltaGatewayIDByProvider[provider] = nil
+        }
+    }
+
     mutating func notePinnedAlias(_ pinnedAlias: String?) {
         guard pinnedAlias != lastObservedPinnedAlias else { return }
         lastObservedPinnedAlias = pinnedAlias
         if pinnedAlias != nil {
-            lastDeltaGatewayID = nil
+            lastDeltaGatewayIDByProvider[Self.codexProviderID] = nil
+        }
+    }
+
+    /// Non-Codex counterpart of `notePinnedAlias`: a new pin wins over a stale live delta.
+    mutating func notePinnedMember(_ memberKey: String?, forProvider providerID: String) {
+        let provider = GatewayMenuPresentation.normalizeProviderID(providerID)
+        guard memberKey != lastObservedPinnedMemberByProvider[provider] else { return }
+        lastObservedPinnedMemberByProvider[provider] = memberKey
+        if memberKey != nil {
+            lastDeltaGatewayIDByProvider[provider] = nil
         }
     }
 
     mutating func clearObservedActivity() {
-        lastDeltaGatewayID = nil
+        lastDeltaGatewayIDByProvider.removeAll()
+    }
+
+    /// Active account for one gateway provider. `alias` carries the winning `memberKey`
+    /// (`stableGroupKey`); rotation order is descending priority, then ascending email.
+    /// Mirrors `resolve`: a live delta reports the account actually serving (labelled `.pinned`
+    /// only when it is the pin), then the pin, then recent activity, then the top eligible
+    /// account. `ineligibleMemberKeys` (needs sign-in / exhausted) never wins pin, recent, or rotation.
+    func resolveGateway(
+        providerID: String,
+        accounts: [GatewayAccount],
+        pinnedMemberKey: String?,
+        ineligibleMemberKeys: Set<String> = [],
+        now: Date = Date()
+    ) -> GatewayActiveAccountSelection {
+        let provider = GatewayMenuPresentation.normalizeProviderID(providerID)
+        let enabled = accounts.enumerated()
+            .filter { $0.element.disabled != true && GatewayMenuPresentation.normalizeProviderID($0.element.provider) == provider }
+            .sorted { lhs, rhs in
+                let lhsPriority = lhs.element.priority ?? 0
+                let rhsPriority = rhs.element.priority ?? 0
+                if lhsPriority != rhsPriority { return lhsPriority > rhsPriority }
+                let lhsEmail = (lhs.element.email ?? "").lowercased()
+                let rhsEmail = (rhs.element.email ?? "").lowercased()
+                if lhsEmail != rhsEmail { return lhsEmail < rhsEmail }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+        let selection: (GatewayAccount) -> GatewayActiveAccountSelection = { account in
+            GatewayActiveAccountSelection(
+                alias: account.stableGroupKey,
+                source: account.stableGroupKey == pinnedMemberKey ? .pinned : .lastRouted
+            )
+        }
+
+        // 1. Fresh live request counter delta: the account the gateway is actually serving from.
+        if let deltaID = lastDeltaGatewayIDByProvider[provider],
+           let account = enabled.first(where: { $0.id == deltaID }) {
+            return selection(account)
+        }
+
+        let eligible = enabled.filter { !ineligibleMemberKeys.contains($0.stableGroupKey) }
+        guard !eligible.isEmpty else {
+            return GatewayActiveAccountSelection(alias: nil, source: nil)
+        }
+
+        // 2. Explicit manual pin override, unless it needs sign-in or is exhausted.
+        if let pinnedMemberKey, eligible.contains(where: { $0.stableGroupKey == pinnedMemberKey }) {
+            return GatewayActiveAccountSelection(alias: pinnedMemberKey, source: .pinned)
+        }
+
+        // 3. Most recent gateway activity bucket (or cumulative success), Codex tie-breaks.
+        var bestRecent: (account: GatewayAccount, bucketIndex: Int, bucketSuccess: Int, totalSuccess: Int, order: Int)?
+        for (order, account) in eligible.enumerated() {
+            let totalSuccess = max(0, account.success ?? 0)
+            var newestBucketIndex = -1
+            var newestBucketSuccess = 0
+            for (index, bucket) in account.recentRequests.enumerated() {
+                let success = max(0, bucket.success ?? 0)
+                if success > 0 {
+                    newestBucketIndex = index
+                    newestBucketSuccess = success
+                }
+            }
+            guard newestBucketIndex >= 0 || totalSuccess > 0 else { continue }
+            let candidate = (account, newestBucketIndex, newestBucketSuccess, totalSuccess, order)
+            if let existing = bestRecent {
+                if candidate.1 > existing.bucketIndex
+                    || (candidate.1 == existing.bucketIndex && candidate.2 > existing.bucketSuccess)
+                    || (candidate.1 == existing.bucketIndex && candidate.2 == existing.bucketSuccess && candidate.3 > existing.totalSuccess)
+                    || (candidate.1 == existing.bucketIndex && candidate.2 == existing.bucketSuccess && candidate.3 == existing.totalSuccess && candidate.4 < existing.order) {
+                    bestRecent = candidate
+                }
+            } else {
+                bestRecent = candidate
+            }
+        }
+        if let winner = bestRecent {
+            return selection(winner.account)
+        }
+
+        // 4. Idle fallback: the top eligible account the gateway will route to next.
+        return GatewayActiveAccountSelection(alias: eligible[0].stableGroupKey, source: .nextInRotation)
     }
 
     func resolve(
@@ -818,8 +942,10 @@ struct GatewayMenuPresentation {
         codexAccounts: [Account], gatewaySnapshot: GatewaySnapshot
     ) -> [(providerID: String, title: String, totalCount: Int, activeCount: Int)] {
         let gatewayAccounts = gatewaySnapshot.status == .reachable ? gatewaySnapshot.accounts : []
-        let otherProviders = Dictionary(grouping: gatewayAccounts.filter { $0.provider.lowercased() != "codex" },
-                                        by: \.provider)
+        let otherProviders = Dictionary(
+            grouping: gatewayAccounts.filter { normalizeProviderID($0.provider) != "codex" },
+            by: { normalizeProviderID($0.provider) }
+        )
         let sortedProviders = otherProviders.sorted { lhs, rhs in
             let lhsKey = GatewayAccountListPresentation.providerSortKey(lhs.key)
             let rhsKey = GatewayAccountListPresentation.providerSortKey(rhs.key)
@@ -828,7 +954,7 @@ struct GatewayMenuPresentation {
         var tabs: [(providerID: String, title: String, totalCount: Int, activeCount: Int)] = []
         let activeRoster = codexAccounts.filter { !$0.isArchived }
         let enabledCount = activeRoster.filter(\.routingEnabled).count
-        let gatewayCodex = gatewayAccounts.filter { $0.provider.lowercased() == "codex" }
+        let gatewayCodex = gatewayAccounts.filter { normalizeProviderID($0.provider) == "codex" }
         if enabledCount == 0 && !gatewayCodex.isEmpty {
             tabs.append(("codex", providerName("codex"), gatewayCodex.count,
                          gatewayCodex.filter { $0.disabled != true }.count))

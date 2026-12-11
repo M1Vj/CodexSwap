@@ -46,6 +46,13 @@ struct AccountMenuSelectionPresentation: Equatable {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let groupedRosterCaption = "Click group or row to collapse · drag to rank · double-click to pin."
+
+    @MainActor
+    private final class GatewayProviderMutationOutcome {
+        var error: GatewayProviderPinError?
+    }
+
     private enum TaskNotification {
         static let taskIDKey = "taskID"
         static let failureCategory = "TASK_FAILURE"
@@ -110,6 +117,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var providerQuotaRefreshTask: Task<Void, Never>?
     private var providerQuotaRefreshGeneration: UInt64 = 0
     private var groupStore = AccountGroupStore()
+    private var providerPinStore = GatewayProviderPinStore()
+    private var pendingProviderPriorityRecoveries: [GatewayProviderPriorityRecovery] = []
+    private var providerPriorityRecoveryMismatch: String?
     private var hasLoadedAuthoritativeAccountsSnapshot = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -153,6 +163,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             let normalizedProvider = GatewayMenuPresentation.normalizeProviderID(account.provider)
             let memberKey = account.stableGroupKey
+            Task { [weak self] in
+                guard let self else { return }
+                if !(await self.clearGatewayProviderPin(providerID: normalizedProvider, matching: memberKey)),
+                   !self.preparingToTerminate {
+                    self.notify(title: "Couldn’t clear pin", body: "The account was removed, but its pin could not be cleared.")
+                }
+            }
             let collapseKey = Self.gatewayCollapseKey(providerID: normalizedProvider, memberKey: memberKey)
             self.collapseStore.removePreference(for: collapseKey)
             if let legacyKey = GatewayMenuPresentation.legacyGatewayCollapseKey(
@@ -231,7 +248,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         gateway.setTerminating(true)
         startupTask?.cancel()
         pinToggleTask?.cancel()
-        pinToggleTask = nil
         rankingTask?.cancel()
         rankingTask = nil
         groupMutationTask?.cancel()
@@ -400,6 +416,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !Task.isCancelled, !preparingToTerminate, snapshotRefreshCoalescer.generation == generation else { return }
             let currentSnapshot = await engine.snapshot()
             guard !Task.isCancelled, !preparingToTerminate, snapshotRefreshCoalescer.generation == generation else { return }
+            _ = await reloadProviderPinStore()
+            guard !Task.isCancelled, !preparingToTerminate, snapshotRefreshCoalescer.generation == generation else { return }
             settings = currentSettings
             latest = currentSnapshot
             collapseStore.reload()
@@ -419,6 +437,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let currentSettings = await SettingsStoreBridge.current()
         guard !gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
         let currentSnapshot = await engine.snapshot()
+        guard !gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
+        _ = await reloadProviderPinStore()
         guard !gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
         settings = currentSettings
         latest = currentSnapshot
@@ -874,7 +894,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.setAccountGroupRouting(groupID: groupID, enabled: enabled, fromMenu: true)
                 },
                 onToggleGatewayAccountDisabled: { [weak self] memberKey, disabled in
-                    self?.setGatewayAccountDisabledFromMenu(memberKey: memberKey, disabled: disabled)
+                    guard let self else { return }
+                    self.setGatewayAccountDisabledFromMenu(
+                        providerID: self.selectedMenuProviderID, memberKey: memberKey, disabled: disabled
+                    )
                 },
                 onReorderGroups: { [weak self] providerID, orderedGroupIDs in
                     self?.reorderAccountGroups(provider: providerID, orderedGroupIDs: orderedGroupIDs, fromMenu: true)
@@ -883,6 +906,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.applyGroupedSectionOrder(provider: providerID, sections: sections, fromMenu: true)
                 }
             )
+            groupedRosterView.onDoubleClickGateway = { [weak self] providerID, memberKey in
+                self?.toggleGatewayPinFromMenu(providerID: providerID, memberKey: memberKey)
+            }
             groupedRosterView.onDragStateChanged = { [weak self] dragging in
                 guard let self, !dragging, self.pendingMenuRebuild else { return }
                 self.rebuildMenu()
@@ -975,14 +1001,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let gatewayReachable = gateway.snapshot.status == .reachable
         let gatewayAccounts = gatewayReachable ? gateway.snapshot.accounts : []
 
+        let tabsByProvider = Dictionary(grouping: rawTabs) { GatewayProviderPinStore.normalizeProviderID($0.providerID) }
+        var displayedProviders: Set<String> = []
         for raw in rawTabs {
+            let normalizedProvider = GatewayProviderPinStore.normalizeProviderID(raw.providerID)
+            guard displayedProviders.insert(normalizedProvider).inserted else { continue }
+            let providerTabs = tabsByProvider[normalizedProvider, default: []]
             let tab = MenuProviderTab(
-                providerID: raw.providerID,
+                providerID: normalizedProvider,
                 title: raw.title,
-                accountCount: raw.totalCount,
-                activeCount: raw.activeCount
+                accountCount: providerTabs.reduce(0) { $0 + $1.totalCount },
+                activeCount: providerTabs.reduce(0) { $0 + $1.activeCount }
             )
-            if raw.providerID == "codex" {
+            if normalizedProvider == "codex" {
                 let codexGroups = groupStore.groups(forProvider: "codex")
                 let allowsReorder = rosterPolicy.isEnabled
                     && (visibleCodexRoster.count > 1 || codexGroups.count > 1 || (!codexGroups.isEmpty && !visibleCodexRoster.isEmpty))
@@ -1078,7 +1109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 var unmatchedPausedCount = 0
                 if gatewayReachable {
                     let gatewayCodex = GatewayAccountListPresentation.sortedAccounts(
-                        gatewayAccounts.filter { $0.provider.lowercased() == "codex" },
+                        gatewayAccounts.filter { GatewayProviderPinStore.normalizeProviderID($0.provider) == "codex" },
                         forProvider: "codex"
                     )
                     if !gatewayCodex.isEmpty {
@@ -1142,7 +1173,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 row: pausedRow
                             ) { [weak self] in
                                 self?.menu.cancelTracking()
-                                self?.setGatewayAccountDisabledFromMenu(memberKey: memberKey, disabled: false)
+                                self?.setGatewayAccountDisabledFromMenu(
+                                    providerID: "codex", memberKey: memberKey, disabled: false
+                                )
                             })
                         }
                     }
@@ -1171,7 +1204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if !visibleCodexRoster.isEmpty || !codexGroups.isEmpty {
                     caption = codexGroups.isEmpty
                         ? rosterPolicy.caption
-                        : (rosterPolicy.isEnabled ? "Click group or row to collapse · drag to rank · double-click to pin." : rosterPolicy.caption)
+                        : (rosterPolicy.isEnabled ? Self.groupedRosterCaption : rosterPolicy.caption)
                 } else {
                     caption = nil
                 }
@@ -1191,21 +1224,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     emptyMessage: emptyMessage
                 ))
             } else {
-                let normalizedProvider = GatewayMenuPresentation.normalizeProviderID(raw.providerID)
                 let supportsLiveQuota = GatewayProviderQuotaService.supportedProviderIDs.contains(normalizedProvider)
                 let providerAccounts = GatewayAccountListPresentation.sortedAccounts(
-                    gatewayAccounts.filter { $0.provider.lowercased() == raw.providerID.lowercased() },
-                    forProvider: raw.providerID
+                    gatewayAccounts.filter { GatewayProviderPinStore.normalizeProviderID($0.provider) == normalizedProvider },
+                    forProvider: normalizedProvider
                 )
-                let providerGroups = groupStore.groups(forProvider: raw.providerID)
+                let providerGroups = groupStore.groups.filter {
+                    GatewayProviderPinStore.normalizeProviderID($0.provider) == normalizedProvider
+                }
+                let disabledGroupMemberKeys = Set(providerGroups.lazy.filter { !$0.routingEnabled }.flatMap(\.memberKeys))
                 let splitProvider = GatewayMenuPresentation.splitVisibleAndPausedGatewayAccounts(
                     providerAccounts,
-                    isMemberInDisabledGroup: { [groupStore] key in
-                        groupStore.isMemberInDisabledGroup(key, provider: raw.providerID)
-                    }
+                    isMemberInDisabledGroup: { disabledGroupMemberKeys.contains($0) }
                 )
                 let visibleProviderAccounts = splitProvider.visible
                 let pausedProviderAccounts = splitProvider.paused
+                let pinnedMemberKey = providerPinStore.verifiedPinnedMemberKey(
+                    forProvider: normalizedProvider, in: gatewayAccounts
+                )
+                let ineligibleMemberKeys = Set(visibleProviderAccounts.compactMap { account -> String? in
+                    let memberKey = account.stableGroupKey
+                    let liveQuota = supportsLiveQuota ? providerQuotas[memberKey] : nil
+                    let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: liveQuota, now: now)
+                    let autoCollapse = GatewayMenuPresentation.shouldAutoCollapse(
+                        providerID: normalizedProvider, liveQuota: liveQuota, windows: windows, now: now
+                    )
+                    return liveQuota?.needsLogin == true || autoCollapse ? memberKey : nil
+                })
+                let gatewayActive = gatewayActiveTracker.resolveGateway(
+                    providerID: normalizedProvider, accounts: visibleProviderAccounts,
+                    pinnedMemberKey: pinnedMemberKey, ineligibleMemberKeys: ineligibleMemberKeys, now: now
+                )
                 let providerDisabledReason = groupRoutingPreflightReason()
                 let providerEnabled = providerDisabledReason == nil
                 let managedCount = visibleProviderAccounts.filter(\.canManage).count
@@ -1215,6 +1264,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 let makeGatewayEntry: (GatewayAccount, Bool) -> MenuRosterEntry = { [self] account, groupRoutingEnabled in
                     let memberKey = account.stableGroupKey
+                    let isRowPinned = memberKey == pinnedMemberKey
+                    let isRowActive = groupRoutingEnabled && account.disabled != true && memberKey == gatewayActive.alias
+                    let rowSelectionLabel = isRowActive ? gatewayActive.menuSelectionLabel : "Unpinned"
                     let displayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(account, among: providerAccounts)
                     let status = GatewayAccountListPresentation.rowStatus(account, now: now)
                     let quota = GatewayMenuPresentation.quotaSummary(account, now: now)
@@ -1228,7 +1280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                     let collapseKey = Self.gatewayCollapseKey(providerID: normalizedProvider, memberKey: memberKey)
                     if let legacyKey = GatewayMenuPresentation.legacyGatewayCollapseKey(
-                        rawProviderID: raw.providerID, memberKey: memberKey
+                        rawProviderID: account.provider, memberKey: memberKey
                     ) {
                         collapseStore.migrateKey(from: legacyKey, to: collapseKey)
                     }
@@ -1262,7 +1314,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         disabledReason: groupRoutingEnabled ? providerDisabledReason : "Group routing is off",
                         compactPair: compactPair,
                         needsLogin: liveQuota?.needsLogin == true,
-                        quotaNoticeText: quotaNoticeText
+                        quotaNoticeText: quotaNoticeText,
+                        isActive: isRowActive,
+                        isSticky: isRowPinned,
+                        selectionLabel: rowSelectionLabel
                     )
                     return .gateway(memberKey: memberKey, row: row)
                 }
@@ -1274,8 +1329,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 var assigned = Set<String>()
                 for group in providerGroups {
-                    let members = group.memberKeys.compactMap { managedByKey[$0] }
-                    for member in members { assigned.insert(member.stableGroupKey) }
+                    let members = group.memberKeys.compactMap { key -> GatewayAccount? in
+                        guard let account = managedByKey[key], assigned.insert(key).inserted else { return nil }
+                        return account
+                    }
                     sections.append(MenuRosterGroupSection(
                         groupID: group.id,
                         name: group.name,
@@ -1296,7 +1353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         showHeader: !providerGroups.isEmpty
                     ))
                 }
-                pausedEntriesByProvider[raw.providerID.lowercased()] = pausedProviderAccounts.map { account in
+                pausedEntriesByProvider[normalizedProvider] = pausedProviderAccounts.map { account in
                     let memberKey = account.stableGroupKey
                     let pausedRow = GatewayMenuPresentation.pausedGatewayAccountRow(
                         account: account,
@@ -1311,7 +1368,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         row: pausedRow
                     ) { [weak self] in
                         self?.menu.cancelTracking()
-                        self?.setGatewayAccountDisabledFromMenu(memberKey: memberKey, disabled: false)
+                        self?.setGatewayAccountDisabledFromMenu(
+                            providerID: normalizedProvider, memberKey: memberKey, disabled: false
+                        )
                     }
                 }
                 let renumbered = MenuGroupedRosterModel.renumbered(sections)
@@ -1319,8 +1378,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ?? (visibleProviderAccounts.isEmpty && providerGroups.isEmpty
                         ? nil
                         : (providerGroups.isEmpty
-                            ? "Drag to rank · click row to collapse · click pill to toggle."
-                            : "Click group to collapse · drag to rank · click pill to toggle."))
+                            ? GatewayMenuPresentation.embeddedRosterCaption
+                            : Self.groupedRosterCaption))
                 let emptyMessage = pausedProviderAccounts.isEmpty
                     ? "No \(providerName) accounts — add one under Providers below."
                     : "All \(providerName) accounts are paused — open Paused Accounts below."
@@ -1743,19 +1802,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @discardableResult
     private func reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: Bool = false) async -> Bool {
-        await mutationLifecycle.reconcileRecoveryState(
+        let recoveries = pendingProviderPriorityRecoveries
+        let verified = await mutationLifecycle.reconcileRecoveryState(
             isGatewayMode: { true },
             isBlockedByLifecycle: { self.gateway.isGatewayEditLocked },
             refreshGatewayAuthoritatively: { await self.gateway.refreshGatewayAccountsAuthoritatively() },
             refreshSnapshotAuthoritatively: { await self.refreshSnapshotAuthoritatively() },
             verifyEngineRoutingState: {
-                await self.engine.verifyAuthoritativeRoutingState(explicitAdoption: explicitAdoption)
+                guard await self.engine.verifyAuthoritativeRoutingState(explicitAdoption: explicitAdoption),
+                      !self.gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
+                return await self.verifyProviderPriorityRecoveries(recoveries, explicitAdoption: explicitAdoption)
             }
         )
+        if verified {
+            let verifiedIDs = Set(recoveries.map(\.id))
+            pendingProviderPriorityRecoveries.removeAll { verifiedIDs.contains($0.id) }
+            providerPriorityRecoveryMismatch = nil
+        }
+        return verified
+    }
+
+    private func verifyProviderPriorityRecoveries(
+        _ recoveries: [GatewayProviderPriorityRecovery], explicitAdoption: Bool
+    ) async -> Bool {
+        guard !recoveries.isEmpty else { return true }
+        // The supervisor owns the live probe result. Its UI stream can still be delivering it.
+        let snapshot = await gateway.supervisor.runtime.connection
+        guard snapshot.status == .reachable, !gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
+        if recoveries.contains(where: { $0.expectedPin != .any }), !(await reloadProviderPinStore()) {
+            providerPriorityRecoveryMismatch = "Couldn’t verify the saved gateway account pins."
+            return false
+        }
+        guard !gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
+        var mismatchedProviders: Set<String> = []
+        for recovery in recoveries {
+            let provider = recovery.providerID
+            let providerName = GatewayMenuPresentation.providerName(provider)
+            let accounts = snapshot.accounts.filter { GatewayProviderPinStore.normalizeProviderID($0.provider) == provider }
+            let pin = providerPinStore.record(forProvider: provider)
+            if explicitAdoption {
+                if let pin, recovery.expectedPin.clearsPinOnAdoption(
+                    verifiedMemberKey: providerPinStore.verifiedPinnedMemberKey(forProvider: provider, in: accounts)
+                ) {
+                    guard await replaceGatewayProviderPin(providerID: provider, expected: pin, with: nil),
+                          providerPinStore.record(forProvider: provider) == nil,
+                          !gateway.isGatewayEditLocked, !Task.isCancelled else {
+                        providerPriorityRecoveryMismatch = "Couldn’t clear the \(providerName) pin."
+                        return false
+                    }
+                    gatewayActiveTracker.notePinnedMember(nil, forProvider: provider)
+                }
+                continue
+            }
+            let accountsByKey = Dictionary(accounts.map { ($0.stableGroupKey, $0) }, uniquingKeysWith: { first, _ in first })
+            let prioritiesMatch = recovery.expectedPriorities.allSatisfy { key, expected in
+                accountsByKey[key].map { max(0, $0.priority ?? 0) == expected } == true
+            }
+            let disabledStatesMatch = recovery.expectedDisabled.allSatisfy { key, expected in
+                accountsByKey[key].map { ($0.disabled == true) == expected } == true
+            }
+            if !prioritiesMatch || !disabledStatesMatch || !recovery.expectedPin.matches(pin) {
+                mismatchedProviders.insert(providerName)
+            }
+        }
+        guard !mismatchedProviders.isEmpty else { return true }
+        let names = mismatchedProviders.sorted().joined(separator: ", ")
+        providerPriorityRecoveryMismatch = "Live account state differs from the expected rollback state for \(names)."
+        return false
     }
 
     private func confirmAdoptVerifiedRoutingState() -> Bool {
         guard !gateway.isGatewayEditLocked else { return false }
+        if !pendingProviderPriorityRecoveries.isEmpty {
+            let providers = Set(pendingProviderPriorityRecoveries.map(\.providerID))
+            let accounts = gateway.snapshot.accounts.filter {
+                providers.contains(GatewayProviderPinStore.normalizeProviderID($0.provider))
+            }
+            let order = accounts.map { account in
+                let identity = GatewayAccountListPresentation.identity(account)
+                let priority = max(0, account.priority ?? 0)
+                return "\(identity) · priority \(priority)\(account.disabled == true ? " · paused" : "")"
+            }.joined(separator: "\n")
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Adopt current gateway account state?"
+            alert.informativeText = "\(providerPriorityRecoveryMismatch ?? "A gateway account update needs recovery.")\n\n\(order)\n\nAdopting this state clears pins invalidated by ranking or no longer verified by the gateway."
+            alert.addButton(withTitle: "Adopt Current State")
+            alert.addButton(withTitle: "Keep Locked")
+            NSApp.activate(ignoringOtherApps: true)
+            return alert.runModal() == .alertFirstButtonReturn
+        }
         let ordered = latest.accounts.enumerated().map { idx, account in
             let pinMark = latest.stickyAlias == account.alias ? " [pinned]" : ""
             return "#\(idx + 1) \(account.alias) (priority \(account.priority))\(pinMark)"
@@ -1783,7 +1919,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !preparingToTerminate,
               !mutationLifecycle.hasInFlightOperation,
               !mutationLifecycle.hasUnresolvedRecoveryErrors else { return }
-        let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil || groupMutationTask != nil || mutationLifecycle.hasInFlightOperation)
+        let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil || rankingTask != nil || groupMutationTask != nil)
         guard gate.canBegin(
             settingsLocked: gateway.isGatewayEditLocked,
             gatewayReachable: gateway.snapshot.status == .reachable,
@@ -1792,7 +1928,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let engine = self.engine
         pinToggleTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.pinToggleTask = nil }
+            defer {
+                self.pinToggleTask = nil
+                if !self.preparingToTerminate { self.rebuildMenu() }
+            }
             guard !self.gateway.isGatewayEditLocked, let op = self.mutationLifecycle.launch(
                 operation: {
                     await engine.toggleStickyAccount(alias)
@@ -1817,6 +1956,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func toggleGatewayPinFromMenu(providerID: String, memberKey: String) {
+        if let reason = groupRoutingPreflightReason() {
+            showMenuActionError(title: "Couldn’t update pin", message: reason)
+            return
+        }
+        guard rankingTask == nil else { return }
+        let normalized = GatewayProviderPinStore.normalizeProviderID(providerID)
+        pinToggleTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.pinToggleTask = nil
+                if !self.preparingToTerminate { self.rebuildMenu() }
+            }
+            let error = await self.trackGatewayProviderMutation {
+                await self.performGatewayPinToggle(providerID: normalized, memberKey: memberKey)
+            }
+            guard !Task.isCancelled, !self.preparingToTerminate, let error else { return }
+            self.menu.cancelTracking()
+            self.showMenuActionError(title: "Couldn’t update pin", message: error)
+        }
+    }
+
+    private func trackGatewayProviderMutation(
+        _ operation: @escaping @MainActor @Sendable () async -> GatewayProviderPinError?
+    ) async -> String? {
+        let outcome = GatewayProviderMutationOutcome()
+        guard let tracked = mutationLifecycle.launch(operation: { [weak self] in
+            guard let self else { return nil }
+            let error = await operation()
+            return await MainActor.run {
+                outcome.error = error
+                guard let error, let recovery = error.recovery else { return nil }
+                self.pendingProviderPriorityRecoveries.append(recovery)
+                return error.message
+            }
+        }) else { return "Another routing change is still running or needs recovery." }
+        let recoveryError = await tracked.task.value
+        mutationLifecycle.claimFinishedOperation(tracked, errorMessage: recoveryError)
+        guard let error = outcome.error else { return nil }
+        if error.requiresRecovery, !preparingToTerminate, !Task.isCancelled {
+            let reconciled = await reconcileAuthoritativeStateAfterRecoveryFailure()
+            if !reconciled, let mismatch = providerPriorityRecoveryMismatch {
+                return "\(error.message) \(mismatch)"
+            }
+        }
+        return error.message
+    }
+
+    private func performGatewayPinToggle(providerID: String, memberKey: String) async -> GatewayProviderPinError? {
+        guard await reloadProviderPinStore() else { return .init(message: "Couldn’t read the gateway account pins.") }
+        let existingRecord = providerPinStore.record(forProvider: providerID)
+        let result = await gateway.applyGatewayProviderPinToggle(
+            providerID: providerID, memberKey: memberKey, existingRecord: existingRecord
+        ) { [weak self] record in
+            guard let self, !self.gateway.isGatewayEditLocked else { return false }
+            return await self.replaceGatewayProviderPin(providerID: providerID, expected: existingRecord, with: record)
+        }
+        switch result {
+        case .success(.pinned(let provider, let pinnedKey, _)):
+            gatewayActiveTracker.notePinnedMember(pinnedKey, forProvider: provider)
+        case .success(.unpinned(let provider, _, _)):
+            gatewayActiveTracker.notePinnedMember(nil, forProvider: provider)
+        case .failure(let failure):
+            return failure
+        }
+        return nil
+    }
+
+    private func reloadProviderPinStore() async -> Bool {
+        guard let loaded = await providerPinStore.reloaded() else { return false }
+        providerPinStore = loaded
+        return true
+    }
+
+    private func replaceGatewayProviderPin(
+        providerID: String, expected: GatewayProviderPinRecord?, with record: GatewayProviderPinRecord?
+    ) async -> Bool {
+        let saved = await Task.detached { [providerPinStore] in
+            var store = providerPinStore
+            return store.replaceRecord(forProvider: providerID, expected: expected, with: record)
+        }.value
+        _ = await reloadProviderPinStore()
+        return saved
+    }
+
+    private func clearGatewayProviderPin(providerID: String, matching memberKey: String? = nil) async -> Bool {
+        let provider = GatewayProviderPinStore.normalizeProviderID(providerID)
+        guard provider != "codex" else { return true }
+        let saved = await Task.detached { [providerPinStore] in
+            var store = providerPinStore
+            if let memberKey {
+                return store.removeIfMatches(memberKey: memberKey, providerID: provider)
+            }
+            return store.removeRecord(forProvider: provider)
+        }.value
+        _ = await reloadProviderPinStore()
+        if saved, providerPinStore.record(forProvider: provider) == nil {
+            gatewayActiveTracker.notePinnedMember(nil, forProvider: provider)
+        }
+        return saved
+    }
+
     private func setAccountCollapsedFromMenu(providerID: String, memberKey: String, collapsed: Bool) {
         let normalizedProvider = GatewayMenuPresentation.normalizeProviderID(providerID)
         let commitCollapse: () -> Void
@@ -1826,7 +2067,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     collapseStore.setCollapsed(collapsed, for: memberKey, needsLogin: account.needsLogin, windows: account.usage)
                 }
             } else if gateway.snapshot.accounts.contains(where: {
-                $0.provider.lowercased() == "codex" && $0.stableGroupKey == memberKey
+                GatewayProviderPinStore.normalizeProviderID($0.provider) == "codex" && $0.stableGroupKey == memberKey
             }) {
                 let key = Self.gatewayCollapseKey(providerID: "codex", memberKey: memberKey)
                 commitCollapse = { [self] in
@@ -1873,12 +2114,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Account Groups & Multi-Provider Routing
 
+    private func groupMetadataProvider(_ provider: String) -> String {
+        let raw = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalized = GatewayProviderPinStore.normalizeProviderID(raw)
+        if !groupStore.groups(forProvider: raw).isEmpty { return raw }
+        // Keep existing groups addressable under their stored alias.
+        return groupStore.groups.first {
+            GatewayProviderPinStore.normalizeProviderID($0.provider) == normalized
+        }?.provider ?? normalized
+    }
+
     private func groupRoutingPreflightReason() -> String? {
         if let reason = gateway.gatewayEditLockReason { return reason }
         if mutationLifecycle.hasUnresolvedRecoveryErrors {
             return "Resolve the pending routing recovery check before changing account groups."
         }
-        if groupMutationTask != nil || mutationLifecycle.hasInFlightOperation {
+        if pinToggleTask != nil || groupMutationTask != nil || mutationLifecycle.hasInFlightOperation {
             return "Another routing change is still running."
         }
         if gateway.snapshot.status != .reachable {
@@ -1935,7 +2186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func currentlyEnabledKeys(forProvider provider: String) -> Set<String> {
-        let normalized = provider.lowercased()
+        let normalized = GatewayProviderPinStore.normalizeProviderID(provider)
         if normalized == "codex" {
             return Set(AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
                 .filter(\.routingEnabled)
@@ -1943,12 +2194,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard gateway.snapshot.status == .reachable else { return [] }
         return Set(gateway.snapshot.accounts
-            .filter { $0.provider.lowercased() == normalized && $0.canManage && $0.disabled != true }
+            .filter { GatewayProviderPinStore.normalizeProviderID($0.provider) == normalized && $0.canManage && $0.disabled != true }
             .map(\.stableGroupKey))
     }
 
     private func allMemberKeys(forProvider provider: String) -> [String] {
-        let normalized = provider.lowercased()
+        let normalized = GatewayProviderPinStore.normalizeProviderID(provider)
         if normalized == "codex" {
             return AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
                 .sorted {
@@ -1960,7 +2211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard gateway.snapshot.status == .reachable else { return [] }
         return GatewayAccountListPresentation.sortedAccounts(
-            gateway.snapshot.accounts.filter { $0.provider.lowercased() == normalized && $0.canManage },
+            gateway.snapshot.accounts.filter { GatewayProviderPinStore.normalizeProviderID($0.provider) == normalized && $0.canManage },
             forProvider: normalized
         ).map(\.stableGroupKey)
     }
@@ -1975,9 +2226,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         provider: String,
         fromMenu: Bool,
         priorityOrder: [String]?,
+        invalidatesProviderPin: Bool = false,
         commit: @escaping @MainActor @Sendable () -> Bool
     ) {
-        let normalized = provider.lowercased()
+        let normalized = GatewayProviderPinStore.normalizeProviderID(provider)
         let hasDelta = !delta.membersToDisable.isEmpty || !delta.membersToEnable.isEmpty
         let targetOrder = priorityOrder ?? []
         let hasPriority = !targetOrder.isEmpty
@@ -2133,7 +2385,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        let providerAccounts = gateway.snapshot.accounts.filter { $0.provider.lowercased() == normalized && $0.canManage }
+        let providerAccounts = gateway.snapshot.accounts.filter {
+            GatewayProviderPinStore.normalizeProviderID($0.provider) == normalized && $0.canManage
+        }
         let byKey = Dictionary(providerAccounts.map { ($0.stableGroupKey, $0) }, uniquingKeysWith: { first, _ in first })
         let toDisable = delta.membersToDisable.compactMap { byKey[$0] }
         let toEnable = delta.membersToEnable.compactMap { byKey[$0] }
@@ -2152,11 +2406,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         groupMutationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.groupMutationTask = nil }
+            defer {
+                self.groupMutationTask = nil
+                if !self.preparingToTerminate { self.rebuildMenu() }
+            }
             guard !self.gateway.isGatewayEditLocked, let op = self.mutationLifecycle.launch(
                 operation: { [weak self] in
                     guard let self else { return nil }
-                    return await MainActor.run { self.gateway }.applyGatewayGroupMutation(
+                    let error = await MainActor.run { self.gateway }.applyGatewayGroupMutation(
                         disable: toDisable,
                         enable: toEnable,
                         rankedAccounts: rankedAccounts,
@@ -2165,18 +2422,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             return commit()
                         }
                     )
+                    guard error == nil, invalidatesProviderPin, !rankedAccounts.isEmpty else { return error }
+                    guard !(await self.clearGatewayProviderPin(providerID: normalized)) else { return nil }
+                    await MainActor.run {
+                        self.pendingProviderPriorityRecoveries.append(GatewayProviderPriorityRecovery(
+                            providerID: normalized, expectedPriorities: [:], expectedPin: .absent
+                        ))
+                    }
+                    return "Ranking was saved, but the manual pin could not be cleared."
                 }
-            ) else {
-                self.rebuildMenu()
-                return
-            }
+            ) else { return }
             let errorMessage = await op.task.value
             self.mutationLifecycle.claimFinishedOperation(op, errorMessage: errorMessage)
-            guard !Task.isCancelled, !self.preparingToTerminate else {
-                self.rebuildMenu()
-                return
-            }
-            self.rebuildMenu()
+            guard !Task.isCancelled, !self.preparingToTerminate else { return }
             if let errorMessage {
                 let providerName = GatewayMenuPresentation.providerName(normalized)
                 if fromMenu {
@@ -2189,7 +2447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func createAccountGroup(name: String, provider: String, memberKeys: [String]) {
-        let normalized = provider.lowercased()
+        let normalized = groupMetadataProvider(provider)
         if !memberKeys.isEmpty, let reason = groupRoutingPreflightReason() {
             presentMessage(reason)
             return
@@ -2312,7 +2570,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func assignAccountToGroup(memberKey: String, provider: String, groupID: UUID?) {
-        let normalized = provider.lowercased()
+        let normalized = groupID.flatMap { groupStore.group(id: $0)?.provider } ?? groupMetadataProvider(provider)
+        guard GatewayProviderPinStore.normalizeProviderID(normalized) == GatewayProviderPinStore.normalizeProviderID(provider) else { return }
         if let reason = groupRoutingPreflightReason() {
             presentMessage(reason)
             return
@@ -2354,7 +2613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func reorderAccountGroups(provider: String, orderedGroupIDs: [UUID], fromMenu: Bool) {
-        let normalized = provider.lowercased()
+        let normalized = groupMetadataProvider(provider)
         if let reason = groupRoutingPreflightReason() {
             if !fromMenu { presentMessage(reason) }
             rebuildMenu()
@@ -2371,6 +2630,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             provider: normalized,
             fromMenu: fromMenu,
             priorityOrder: flattened,
+            invalidatesProviderPin: true,
             commit: { [weak self] in
                 guard let self else { return false }
                 self.groupStore.reorderGroups(orderedGroupIDs: orderedGroupIDs, provider: normalized)
@@ -2419,7 +2679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         orderedMemberKeys: [String],
         fromMenu: Bool = false
     ) {
-        let normalized = provider.lowercased()
+        let normalized = GatewayProviderPinStore.normalizeProviderID(provider)
         let pendingReorder = pendingGatewayMemberReorder
         pendingGatewayMemberReorder = nil
         guard normalized != "codex" else { return }
@@ -2428,14 +2688,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             rebuildMenu()
             return
         }
-        let managed = Set(allMemberKeys(forProvider: normalized))
+        let currentOrder = allMemberKeys(forProvider: normalized)
+        let managed = Set(currentOrder)
         let filteredKeys = orderedMemberKeys.filter { managed.contains($0) }
         guard !filteredKeys.isEmpty else { return }
+        // A Settings tab may show one alias. Keep its peers in their current slots.
+        let reorderedKeys = Set(filteredKeys)
+        var reordered = filteredKeys.makeIterator()
+        let providerOrder = currentOrder.map { reorderedKeys.contains($0) ? (reordered.next() ?? $0) : $0 }
         executeGroupBackendTransaction(
             delta: .empty,
             provider: normalized,
             fromMenu: fromMenu,
-            priorityOrder: filteredKeys,
+            priorityOrder: providerOrder,
+            invalidatesProviderPin: true,
             commit: { [weak self] in
                 guard let self else { return false }
                 if let pendingReorder {
@@ -2456,7 +2722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         sections: [AccountGroupSectionInput],
         fromMenu: Bool
     ) {
-        let normalized = provider.lowercased()
+        let normalized = groupMetadataProvider(provider)
         if let reason = groupRoutingPreflightReason() {
             if !fromMenu { presentMessage(reason) }
             rebuildMenu()
@@ -2496,6 +2762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             provider: normalized,
             fromMenu: fromMenu,
             priorityOrder: flattened,
+            invalidatesProviderPin: true,
             commit: { [weak self] in
                 guard let self else { return false }
                 _ = self.groupStore.applyFlatOrder(
@@ -2510,21 +2777,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func setGatewayAccountDisabledFromMenu(memberKey: String, disabled: Bool) {
-        guard let account = gateway.snapshot.accounts.first(where: { $0.stableGroupKey == memberKey }),
-              account.canManage,
-              groupRoutingPreflightReason() == nil else {
+    private func setGatewayAccountDisabledFromMenu(providerID: String, memberKey: String, disabled: Bool) {
+        let provider = GatewayProviderPinStore.normalizeProviderID(providerID)
+        guard let account = gateway.snapshot.accounts.first(where: {
+            GatewayProviderPinStore.normalizeProviderID($0.provider) == provider && $0.stableGroupKey == memberKey && $0.canManage
+        }) else {
             rebuildMenu()
+            return
+        }
+        setGatewayAccountDisabled(disabled, for: account)
+    }
+
+    func setGatewayAccountDisabledFromSettings(_ disabled: Bool, for account: GatewayAccount, model: GatewayViewModel) -> Bool {
+        guard model === gateway else { return false }
+        setGatewayAccountDisabled(disabled, for: account)
+        return true
+    }
+
+    private func setGatewayAccountDisabled(_ disabled: Bool, for account: GatewayAccount) {
+        let identity = GatewayAccountListPresentation.identity(account)
+        if let reason = groupRoutingPreflightReason() {
+            showMenuActionError(title: "Couldn’t update \(identity)", message: reason)
             return
         }
         groupMutationTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.groupMutationTask = nil }
-            let error = await self.gateway.setGatewayAccountDisabled(disabled, for: account)
+            defer {
+                self.groupMutationTask = nil
+                if !self.preparingToTerminate { self.rebuildMenu() }
+            }
+            let error = await self.trackGatewayProviderMutation {
+                let failure = await self.gateway.disableGatewayAccountRestoringPinIfNeeded(
+                    disabled, for: account, pinStore: self.providerPinStore
+                )
+                let provider = GatewayProviderPinStore.normalizeProviderID(account.provider)
+                if await self.reloadProviderPinStore(), disabled, failure == nil,
+                   self.providerPinStore.record(forProvider: provider) == nil {
+                    self.gatewayActiveTracker.notePinnedMember(nil, forProvider: provider)
+                }
+                return failure
+            }
             guard !Task.isCancelled, !self.preparingToTerminate else { return }
-            self.rebuildMenu()
             if let error {
-                let identity = GatewayAccountListPresentation.identity(account)
                 self.showMenuActionError(title: "Couldn’t update \(identity)", message: error)
             }
         }
@@ -2550,6 +2844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // recovery error is pending, OR a prior detached op is still settling.
         let externallyFenced = preparingToTerminate
             || mutationLifecycle.hasUnresolvedRecoveryErrors
+            || pinToggleTask != nil
             || groupMutationTask != nil
             || (rankingTask == nil && mutationLifecycle.hasInFlightOperation)
         if externallyFenced {
@@ -2722,12 +3017,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await self.engine.refreshAllUsage()
             guard !self.preparingToTerminate else { return }
             if self.mutationLifecycle.hasUnresolvedRecoveryErrors {
-                await self.mutationLifecycle.reconcileManualRefresh(
+                let reconciled = await self.mutationLifecycle.reconcileManualRefresh(
                     runReadOnlyReconciliation: {
                         await self.reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: false)
                     },
                     canExplicitlyAdopt: {
                         guard !self.gateway.isGatewayEditLocked else { return false }
+                        if !self.pendingProviderPriorityRecoveries.isEmpty,
+                           self.gateway.snapshot.status == .reachable { return true }
                         return await self.engine.canExplicitlyAdoptGatewayRoutingState()
                     },
                     confirmExplicitAdoption: {
@@ -2737,6 +3034,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         await self.reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: true)
                     }
                 )
+                if !reconciled, let mismatch = self.providerPriorityRecoveryMismatch {
+                    self.presentMessage(mismatch)
+                }
             } else {
                 await self.refreshSnapshot()
             }

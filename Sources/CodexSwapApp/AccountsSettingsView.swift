@@ -18,7 +18,7 @@ struct AccountsSettingsView: View {
     }
 
     private var selectedProvider: String {
-        let selected = model.selectedAccountsProvider.lowercased()
+        let selected = GatewayMenuPresentation.normalizeProviderID(model.selectedAccountsProvider)
         return tabProviders.contains(selected) ? selected : Self.codexProvider
     }
 
@@ -104,14 +104,18 @@ struct AccountsSettingsView: View {
         if provider == Self.codexProvider {
             return "Codex (\(model.presentation.accounts.count))"
         }
-        let count = gatewayAccounts.filter { $0.provider.lowercased() == provider }.count
+        let count = GatewayAccountListPresentation.accounts(gatewayAccounts, forProvider: provider).count
         return "\(GatewayMenuPresentation.providerName(provider)) (\(count))"
     }
 
     /// Falls back to Codex once a provider tab is really gone; a gateway that is only
     /// restarting keeps the user's tab so it reappears when accounts load again.
     private func normalizeSelectedProvider() {
-        let selected = model.selectedAccountsProvider.lowercased()
+        let selected = GatewayMenuPresentation.normalizeProviderID(model.selectedAccountsProvider)
+        if selected != model.selectedAccountsProvider, tabProviders.contains(selected) {
+            model.selectedAccountsProvider = selected
+            return
+        }
         guard selected != Self.codexProvider, !tabProviders.contains(selected) else { return }
         guard !gatewayEnabled || gatewayReachable else { return }
         model.selectedAccountsProvider = Self.codexProvider
@@ -284,7 +288,7 @@ struct AccountsSettingsView: View {
     /// Gateway Codex credentials not linked to any Codex card.
     private var unlinkedCodexGatewayAccounts: [GatewayAccount] {
         let codex = GatewayAccountListPresentation.sortedAccounts(
-            gatewayAccounts.filter { $0.provider.lowercased() == Self.codexProvider },
+            GatewayAccountListPresentation.accounts(gatewayAccounts, forProvider: Self.codexProvider),
             forProvider: Self.codexProvider
         )
         guard !codex.isEmpty else { return codex }
