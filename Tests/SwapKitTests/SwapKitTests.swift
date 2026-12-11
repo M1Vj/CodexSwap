@@ -14,6 +14,8 @@ final class SettingsTests: XCTestCase {
 
         XCTAssertFalse(settings.routeCodexAutomatically)
         XCTAssertFalse(settings.automaticallyWarmAccounts)
+        XCTAssertFalse(Settings.default.warmDisabledRoutingAccounts)
+        XCTAssertFalse(settings.warmDisabledRoutingAccounts)
         XCTAssertEqual(settings.warmupExcludedAccounts, [])
         XCTAssertFalse(settings.automaticallyResetExhaustedAccounts)
         XCTAssertEqual(settings.interactiveExhaustionPolicy, .resetCurrentFirst)
@@ -73,12 +75,14 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(decoded.autoResetProtectedAccounts, ["protected-b", "protected-a"])
     }
 
-    func testWarmupExclusionsRoundTripThroughSettingsJSON() throws {
+    func testWarmupSettingsRoundTripThroughSettingsJSON() throws {
         var settings = Settings.default
+        settings.warmDisabledRoutingAccounts = true
         settings.warmupExcludedAccounts = ["protected-b", "protected-a"]
 
         let decoded = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings))
 
+        XCTAssertTrue(decoded.warmDisabledRoutingAccounts)
         XCTAssertEqual(decoded.warmupExcludedAccounts, ["protected-b", "protected-a"])
     }
 
@@ -2128,10 +2132,608 @@ private final class WarmupProcessSpy: Process, @unchecked Sendable {
 }
 
 final class WarmupEngineTests: XCTestCase {
-    func testManualWarmupUsesGatewayCredentialsAndSkipsDisabledAccounts() async throws {
+    func testTargetedProxyWarmupOptInDoesNotAffectInteractiveRouting() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+
+        let paused = Account(alias: "paused", accountID: "paused-id", accessToken: "fixture-paused", routingEnabled: false)
+        let archived = Account(alias: "archived", accessToken: paused.accessToken, routingEnabled: false, archivedAt: Date())
+        let capped = Account(
+            alias: "capped", accessToken: paused.accessToken,
+            usage: [UsageWindow(label: "5h", usedPercent: 100, windowSeconds: 18_000, resetAt: nil)],
+            routingEnabled: false, usageLimitSettings: AccountUsageLimitSettings(enabled: true)
+        )
+        XCTAssertTrue(capped.isUsageLimitReached)
+        let emptyToken = Account(alias: "empty-token", accessToken: "", routingEnabled: false)
+        let expiredClaims = Data(#"{"exp":1}"#.utf8).base64EncodedString()
+        let expiredToken = Account(alias: "expired-token", accessToken: "e30.\(expiredClaims).sig", routingEnabled: false)
+        XCTAssertTrue(expiredToken.isAccessTokenExpired())
+        let accountsByAlias = Dictionary(uniqueKeysWithValues: [paused, archived, capped, emptyToken, expiredToken].map {
+            ($0.alias, $0)
+        })
+
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(in: root, settingsStore: settingsStore) {
+            accountsByAlias[$0]
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+
+        let warmup = warmupRequest(at: baseURL, alias: paused.alias)
+        var interactive = warmup
+        interactive.setValue(nil, forHTTPHeaderField: ProxyRequestMode.warmupHeader)
+        interactive.setValue(nil, forHTTPHeaderField: "Authorization")
+
+        func assertWarmupRejected(_ request: URLRequest, _ scenario: String) async throws {
+            let (_, response) = try await session.data(for: request)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503, scenario)
+            XCTAssertEqual(upstreamRequests.hits, 0, scenario)
+        }
+
+        try await assertWarmupRejected(warmup, "Paused account with opt-in disabled")
+
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+        for (field, value) in [("id/alias", paused.id), ("accountID", paused.accountID)] {
+            _ = try await settingsStore.updatePersisting { $0.warmupExcludedAccounts = [value] }
+            try await assertWarmupRejected(warmup, "Paused account excluded by \(field)")
+        }
+        _ = try await settingsStore.updatePersisting { $0.warmupExcludedAccounts = [] }
+
+        for account in [archived, capped, emptyToken, expiredToken] {
+            var rejected = warmup
+            rejected.setValue(account.alias, forHTTPHeaderField: ProxyRequestMode.warmupHeader)
+            try await assertWarmupRejected(rejected, account.alias)
+        }
+
+        var invalidAuthorization = warmup
+        invalidAuthorization.setValue("Bearer wrong-loopback-token", forHTTPHeaderField: "Authorization")
+        try await assertWarmupRejected(invalidAuthorization, "Invalid loopback authorization")
+
+        var alternatePath = warmup
+        alternatePath.url = baseURL.appendingPathComponent("v1/responses")
+        try await assertWarmupRejected(alternatePath, "Alternate responses path")
+
+        let (_, blockedInteractive) = try await session.data(for: interactive)
+        XCTAssertEqual((blockedInteractive as? HTTPURLResponse)?.statusCode, 503)
+        XCTAssertEqual(upstreamRequests.hits, 0)
+
+        let (_, forwardedWarmup) = try await session.data(for: warmup)
+        XCTAssertEqual((forwardedWarmup as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(upstreamRequests.hits, 1)
+
+        _ = try await settingsStore.updatePersisting { $0.routeCodexAutomatically = true }
+        let (_, gatewayInteractive) = try await session.data(for: interactive)
+        XCTAssertEqual((gatewayInteractive as? HTTPURLResponse)?.statusCode, 202)
+        XCTAssertEqual(upstreamRequests.hits, 2)
+    }
+
+    func testGatewayRosterWarmupRejectsStoredArchiveAndUsageCap() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+
+        let archivedAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let cap = AccountUsageLimitSettings(enabled: true, fiveHourPercent: 50)
+        let storedUsage = [UsageWindow(label: "5h", usedPercent: 50, windowSeconds: 18_000, resetAt: nil)]
+        let archived = Account(
+            alias: "archived-legacy", accountID: "workspace-archived", routingEnabled: false,
+            archivedAt: archivedAt
+        )
+        let capped = Account(
+            alias: "capped", accountID: "workspace-capped", usage: storedUsage,
+            routingEnabled: false, usageLimitSettings: cap
+        )
+        await store.upsert(archived)
+        await store.upsert(capped)
+        try writeGatewayTestCredential(in: root, name: "archived", accountID: archived.accountID, disabled: true)
+        try writeGatewayTestCredential(in: root, name: "capped", accountID: capped.accountID, disabled: true)
+        let roster = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let accounts = await roster.all()
+        let archivedProjection = try XCTUnwrap(accounts.first { $0.accountID == archived.accountID })
+        let cappedProjection = try XCTUnwrap(accounts.first { $0.accountID == capped.accountID })
+        XCTAssertEqual(archivedProjection.alias, "archived")
+        XCTAssertEqual(archivedProjection.archivedAt, archivedAt)
+        XCTAssertEqual(cappedProjection.usageLimitSettings, cap)
+        XCTAssertTrue(cappedProjection.usage.isEmpty)
+        XCTAssertTrue(cappedProjection.isUsageLimitReached)
+
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(in: root, settingsStore: settingsStore) {
+            await roster.account($0)
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        for account in [archivedProjection, cappedProjection] {
+            XCTAssertFalse(account.routingEnabled)
+            let lookup = await roster.account(account.alias)
+            let resolved = try XCTUnwrap(lookup)
+            XCTAssertEqual(resolved.archivedAt, account.archivedAt)
+            XCTAssertEqual(resolved.usageLimitSettings, account.usageLimitSettings)
+            XCTAssertEqual(resolved.isUsageLimitReached, account.isUsageLimitReached)
+            let (_, response) = try await session.data(for: warmupRequest(at: baseURL, alias: account.alias))
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503, account.alias)
+            XCTAssertEqual(upstreamRequests.hits, 0, account.alias)
+        }
+
+        let liveUsage = [UsageWindow(label: "5h", usedPercent: 49, windowSeconds: 18_000, resetAt: nil)]
+        let refreshed = await roster.refreshUsage(using: GatewayWarmupUsage(windows: liveUsage))
+        XCTAssertEqual(refreshed.first { $0.accountID == archived.accountID }?.archivedAt, archivedAt)
+        let refreshedCap = try XCTUnwrap(refreshed.first { $0.accountID == capped.accountID })
+        XCTAssertEqual(refreshedCap.usageLimitSettings, cap)
+        XCTAssertEqual(refreshedCap.usage, liveUsage)
+        XCTAssertFalse(refreshedCap.isUsageLimitReached)
+    }
+
+    func testGatewayWarmupRejectsWeeklyCapAfterPartialUsageRefresh() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let weekly = UsageWindow(label: "Weekly", usedPercent: 75, windowSeconds: 604_800,
+                                 resetAt: now.addingTimeInterval(3_600))
+        let expiredFiveHour = UsageWindow(label: "5h", usedPercent: 100, windowSeconds: 18_000,
+                                           resetAt: now.addingTimeInterval(-3_600))
+        let capped = Account(
+            alias: "capped", accountID: "workspace-weekly-cap", usage: [expiredFiveHour, weekly],
+            routingEnabled: false, usageLimitSettings: AccountUsageLimitSettings(enabled: true, weeklyPercent: 75)
+        )
+        await store.upsert(capped)
+        try writeGatewayTestCredential(in: root, name: "capped", accountID: capped.accountID, disabled: true)
+        let roster = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+
+        let initialRoster = await roster.all()
+        let initial = try XCTUnwrap(initialRoster.first)
+        XCTAssertTrue(initial.usage.isEmpty)
+        XCTAssertEqual(initial.usageLimitReachedWindows, [.weekly])
+
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(
+            in: root, settingsStore: settingsStore, warmupTarget: (initial.accessToken, capped.accountID)
+        ) {
+            await roster.account($0)
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let request = warmupRequest(at: baseURL, alias: initial.alias)
+        let (_, beforeRefresh) = try await session.data(for: request)
+        XCTAssertEqual((beforeRefresh as? HTTPURLResponse)?.statusCode, 503)
+        XCTAssertEqual(upstreamRequests.hits, 0)
+
+        let fiveHour = UsageWindow(label: "5h", usedPercent: 0, windowSeconds: 18_000, resetAt: nil)
+        let refreshed = await roster.refreshUsage(using: GatewayWarmupUsage(windows: [fiveHour]))
+        let refreshedAccount = try XCTUnwrap(refreshed.first)
+        XCTAssertEqual(refreshedAccount.usage, [fiveHour])
+        XCTAssertTrue(refreshedAccount.isUsageLimitReached)
+
+        let projectedRoster = await roster.all()
+        let projected = try XCTUnwrap(projectedRoster.first)
+        XCTAssertEqual(projected.usage, [fiveHour])
+        XCTAssertTrue(projected.isUsageLimitReached)
+
+        let (_, afterRefresh) = try await session.data(for: request)
+        XCTAssertEqual((afterRefresh as? HTTPURLResponse)?.statusCode, 503)
+        XCTAssertEqual(upstreamRequests.hits, 0)
+    }
+
+    func testGatewayWarmupRetainsGatewayWeeklyCapAcrossSuccessivePolls() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+        let stored = Account(
+            alias: "capped", accountID: "workspace-gateway-weekly-cap", routingEnabled: false,
+            usageLimitSettings: AccountUsageLimitSettings(enabled: true, weeklyPercent: 75)
+        )
+        await store.upsert(stored)
+        try writeGatewayTestCredential(in: root, name: "capped", accountID: stored.accountID, disabled: true)
+        let roster = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+
+        let fiveHour = UsageWindow(label: "5h", usedPercent: 0, windowSeconds: 18_000, resetAt: nil)
+        let weekly = UsageWindow(label: "Weekly", usedPercent: 75, windowSeconds: 604_800,
+                                 resetAt: Date().addingTimeInterval(3_600))
+        let full = await roster.refreshUsage(using: GatewayWarmupUsage(windows: [fiveHour, weekly]))
+        let fullAccount = try XCTUnwrap(full.first)
+        XCTAssertEqual(fullAccount.usage, [fiveHour, weekly])
+        XCTAssertTrue(fullAccount.isUsageLimitReached)
+
+        let partial = await roster.refreshUsage(using: GatewayWarmupUsage(windows: [fiveHour]))
+        let currentRoster = await roster.all()
+        let warmupLookup = await roster.account(fullAccount.alias)
+        for account in [partial.first, currentRoster.first, warmupLookup] {
+            let projected = try XCTUnwrap(account)
+            XCTAssertEqual(projected.usage, [fiveHour])
+            XCTAssertEqual(projected.usageLimitReachedWindows, [.weekly])
+        }
+
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(
+            in: root, settingsStore: settingsStore, warmupTarget: (fullAccount.accessToken, stored.accountID)
+        ) {
+            await roster.account($0)
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(for: warmupRequest(at: baseURL, alias: fullAccount.alias))
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503)
+        XCTAssertEqual(upstreamRequests.hits, 0)
+
+        let belowCap = UsageWindow(label: "Weekly", usedPercent: 20, windowSeconds: 604_800, resetAt: weekly.resetAt)
+        let cleared = await roster.refreshUsage(using: GatewayWarmupUsage(windows: [belowCap]))
+        XCTAssertFalse(try XCTUnwrap(cleared.first).isUsageLimitReached)
+        let partialAfterClear = await roster.refreshUsage(using: GatewayWarmupUsage(windows: [fiveHour]))
+        XCTAssertFalse(try XCTUnwrap(partialAfterClear.first).isUsageLimitReached)
+    }
+
+    func testGatewayWarmupRetainsNewerWeeklyCapWhenOlderQuotaFetchCompletesLast() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+        let stored = Account(
+            alias: "capped", accountID: "workspace-overlapping-quota", routingEnabled: false,
+            usageLimitSettings: AccountUsageLimitSettings(enabled: true, weeklyPercent: 75)
+        )
+        await store.upsert(stored)
+        try writeGatewayTestCredential(in: root, name: stored.alias, accountID: stored.accountID, disabled: true)
+        let roster = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+
+        let fiveHour = UsageWindow(label: "5h", usedPercent: 0, windowSeconds: 18_000, resetAt: nil)
+        let resetAt = Date().addingTimeInterval(3_600)
+        let belowCap = UsageWindow(label: "Weekly", usedPercent: 20, windowSeconds: 604_800, resetAt: resetAt)
+        let capped = UsageWindow(label: "Weekly", usedPercent: 75, windowSeconds: 604_800, resetAt: resetAt)
+        let currentUsage = [fiveHour, capped]
+        let gate = WarmupLookupGate()
+        let olderUsage = GatedGatewayWarmupUsage(windows: [fiveHour, belowCap], gate: gate)
+        let older = Task { await roster.refreshUsage(using: olderUsage) }
+        addTeardownBlock {
+            await gate.release()
+            _ = await older.value
+        }
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await gate.isWaiting), .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard await gate.isWaiting else { return XCTFail("Older quota fetch did not reach the gate") }
+
+        let newer = await roster.refreshUsage(using: GatewayWarmupUsage(windows: currentUsage))
+        await gate.release()
+        let olderResult = await older.value
+        let currentRoster = await roster.all()
+        for account in [newer.first, olderResult.first, currentRoster.first] {
+            let projected = try XCTUnwrap(account)
+            XCTAssertEqual(projected.usage, currentUsage)
+            XCTAssertEqual(projected.usageLimitReachedWindows, [.weekly])
+        }
+
+        let target = try XCTUnwrap(newer.first)
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(
+            in: root, settingsStore: settingsStore, warmupTarget: (target.accessToken, stored.accountID)
+        ) {
+            await roster.account($0)
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(for: warmupRequest(at: baseURL, alias: target.alias))
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503)
+        XCTAssertEqual(upstreamRequests.hits, 0)
+    }
+
+    func testGatewayWarmupRetainsWeeklyCapFromOlderFetchWhenNewerPollOmitsWeekly() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+
+        let fiveHour = UsageWindow(label: "5h", usedPercent: 0, windowSeconds: 18_000, resetAt: nil)
+        let resetAt = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down) + 3_600)
+        let belowCap = UsageWindow(label: "Weekly", usedPercent: 20, windowSeconds: 604_800, resetAt: resetAt)
+        let capped = UsageWindow(label: "Weekly", usedPercent: 75, windowSeconds: 604_800, resetAt: resetAt)
+        let stored = Account(
+            alias: "capped", accountID: "workspace-out-of-order-partial-quota", usage: [belowCap],
+            routingEnabled: false, usageLimitSettings: AccountUsageLimitSettings(enabled: true, weeklyPercent: 75)
+        )
+        await store.upsert(stored)
+        try writeGatewayTestCredential(in: root, name: stored.alias, accountID: stored.accountID, disabled: true)
+        let roster = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+
+        let gate = WarmupLookupGate()
+        let olderUsage = GatedGatewayWarmupUsage(windows: [fiveHour, capped], gate: gate)
+        let older = Task { await roster.refreshUsage(using: olderUsage) }
+        addTeardownBlock {
+            await gate.release()
+            _ = await older.value
+        }
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await gate.isWaiting), .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard await gate.isWaiting else { return XCTFail("Older quota fetch did not reach the gate") }
+
+        let newer = await roster.refreshUsage(using: GatewayWarmupUsage(windows: [fiveHour]))
+        let newerAccount = try XCTUnwrap(newer.first)
+        XCTAssertEqual(newerAccount.usage, [fiveHour])
+        XCTAssertEqual(newerAccount.retainedCapUsage, [fiveHour, belowCap])
+        XCTAssertFalse(newerAccount.isUsageLimitReached)
+
+        await gate.release()
+        let olderResult = await older.value
+        let current = await roster.account(newerAccount.alias)
+        let target = try XCTUnwrap(current)
+        for account in [try XCTUnwrap(olderResult.first), target] {
+            XCTAssertEqual(account.usage, [fiveHour])
+            XCTAssertTrue(account.isUsageLimitReached)
+        }
+
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(
+            in: root, settingsStore: settingsStore, warmupTarget: (target.accessToken, stored.accountID)
+        ) {
+            await roster.account($0)
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(for: warmupRequest(at: baseURL, alias: target.alias))
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503)
+        XCTAssertEqual(upstreamRequests.hits, 0)
+    }
+
+    func testGatewayWarmupRetainsNewerWeeklyCapAfterQuotaResetReconciliation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+        let stored = Account(
+            alias: "capped", accountID: "workspace-reset-reconciliation", routingEnabled: false,
+            usageLimitSettings: AccountUsageLimitSettings(enabled: true, weeklyPercent: 75)
+        )
+        await store.upsert(stored)
+        try writeGatewayTestCredential(in: root, name: stored.alias, accountID: stored.accountID, disabled: true)
+        let roster = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let initialRoster = await roster.all()
+        let target = try XCTUnwrap(initialRoster.first)
+
+        let now = Date()
+        let resetAt = now.addingTimeInterval(3_600)
+        let belowCap = UsageWindow(label: "Weekly", usedPercent: 20, windowSeconds: 604_800, resetAt: resetAt)
+        let capped = UsageWindow(label: "Weekly", usedPercent: 75, windowSeconds: 604_800, resetAt: resetAt)
+        let pendingURL = root.appendingPathComponent("pending/reset.json")
+        let credit = ResetCredit(id: "weekly", resetType: "weekly", status: "available", grantedAt: now, expiresAt: resetAt)
+        let resetService = CoordinatorQuotaService(
+            snapshots: [
+                ResetCreditSnapshot(availableCount: 1, credits: [credit], fetchedAt: now),
+                ResetCreditSnapshot(availableCount: 0, credits: [], fetchedAt: now),
+            ],
+            consumeErrors: [QuotaResetClientError.transport(.timeout)], creditErrors: [],
+            consumeDelayNanoseconds: 0, blockConsume: false, pendingURL: pendingURL
+        )
+        let gate = WarmupLookupGate()
+        let coordinator = QuotaResetCoordinator(
+            accountStore: store, settings: { await settingsStore.get() }, resetService: resetService,
+            usageService: GatedGatewayWarmupUsage(windows: [belowCap], gate: gate),
+            pendingRecordURL: pendingURL, clock: { now }, gatewayAccounts: roster
+        )
+        let reconciliation = Task { await coordinator.reset(alias: target.alias, trigger: .manual) }
+        addTeardownBlock {
+            await gate.release()
+            _ = await reconciliation.value
+        }
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await gate.isWaiting), .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard await gate.isWaiting else { return XCTFail("Quota reset reconciliation did not reach the usage fetch") }
+
+        let newer = await roster.refreshUsage(using: GatewayWarmupUsage(windows: [capped]))
+        XCTAssertEqual(newer.first?.usageLimitReachedWindows, [.weekly])
+        await gate.release()
+        let outcome = await reconciliation.value
+        XCTAssertEqual(outcome, .alreadyRedeemed)
+        let current = await roster.account(target.alias)
+        XCTAssertEqual(current?.usage, [capped])
+        XCTAssertEqual(current?.usageLimitReachedWindows, [.weekly])
+
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(
+            in: root, settingsStore: settingsStore, warmupTarget: (target.accessToken, stored.accountID)
+        ) {
+            await roster.account($0)
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(for: warmupRequest(at: baseURL, alias: target.alias))
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503)
+        XCTAssertEqual(upstreamRequests.hits, 0)
+    }
+
+    func testGatewayWarmupWeeklyOnlyPollDoesNotObserveStoredFiveHourUsage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+        let fiveHour = UsageWindow(label: "5h", usedPercent: 0, windowSeconds: 18_000,
+                                   resetAt: now.addingTimeInterval(3_600))
+        let weekly = UsageWindow(label: "Weekly", usedPercent: 10, windowSeconds: 604_800,
+                                 resetAt: now.addingTimeInterval(604_800))
+        let stored = Account(
+            alias: "paused", accountID: "workspace-weekly-only", usage: [fiveHour],
+            routingEnabled: false, usageLimitSettings: AccountUsageLimitSettings(enabled: true)
+        )
+        await store.upsert(stored)
+        try writeGatewayTestCredential(in: root, name: "paused", accountID: stored.accountID, disabled: true)
+        let roster = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+
+        let ledger = WarmupLedgerStore(url: root.appendingPathComponent("warmup.json"))
+        let service = QuotaWarmupService(runner: FakeWarmupRunner(), ledger: ledger)
+        await ledger.setRecord(WarmupRecord(
+            succeededAt: now, primaryResetAt: nil, secondaryResetAt: nil, outcome: .pending, attemptedAt: now
+        ), for: stored.alias)
+
+        for offset in [0.0, 1.0] {
+            let refreshed = await roster.refreshUsage(using: GatewayWarmupUsage(windows: [weekly]))
+            let account = try XCTUnwrap(refreshed.first)
+            XCTAssertEqual(account.id, stored.alias)
+            XCTAssertEqual(account.usage, [weekly])
+            XCTAssertFalse(QuotaWarmupService.usageAllowsWarmup(account))
+            await service.observeUsage(for: account, now: now.addingTimeInterval(offset))
+            let record = await ledger.record(for: account.id)
+            let updated = try XCTUnwrap(record)
+            XCTAssertEqual(updated.outcome, .pending)
+            XCTAssertNil(updated.observedPrimaryResetAt)
+            XCTAssertEqual(updated.stableObservationCount, 0)
+            XCTAssertEqual(updated.primaryResetAt, weekly.resetAt)
+        }
+    }
+
+    func testGatewayWarmupAllowsPausedWorkspaceSharingAnArchivedAccountOwner() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+
+        let archived = Account(
+            alias: "archived", accountID: "ws-a", credentialAccountID: "owner-shared",
+            usage: [UsageWindow(label: "Weekly", usedPercent: 100, windowSeconds: 604_800, resetAt: nil)],
+            routingEnabled: false, archivedAt: Date(), usageLimitSettings: AccountUsageLimitSettings(enabled: true)
+        )
+        await store.upsert(archived)
+        try writeGatewayTestCredential(in: root, name: "paused", accountID: "ws-b",
+                                       credentialOwner: "owner-shared", disabled: true)
+        let roster = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let accounts = await roster.all()
+        let projected = try XCTUnwrap(accounts.first { $0.accountID == "ws-b" })
+        XCTAssertEqual(projected.credentialAccountID, "owner-shared")
+        XCTAssertFalse(projected.routingEnabled)
+        XCTAssertNil(projected.archivedAt)
+        XCTAssertEqual(projected.usageLimitSettings, .disabled)
+        XCTAssertTrue(projected.usage.isEmpty)
+        XCTAssertFalse(projected.isUsageLimitReached)
+        let settings = await settingsStore.get()
+        XCTAssertTrue(AppEngine.quotaWarmupEligible(projected, settings: settings))
+
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(
+            in: root, settingsStore: settingsStore, warmupTarget: (projected.accessToken, "ws-b")
+        ) {
+            await roster.account($0)
+        }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (_, response) = try await session.data(for: warmupRequest(at: baseURL, alias: projected.alias))
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(upstreamRequests.hits, 1)
+    }
+
+    func testGatewayWarmupRejectsExclusionSavedWhileLookupIsPending() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: root) }
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+        let paused = Account(alias: "paused", accountID: "paused-id", accessToken: "fixture-paused", routingEnabled: false)
+        let gate = WarmupLookupGate()
+        let (baseURL, upstreamRequests) = try await startWarmupProxy(in: root, settingsStore: settingsStore) { alias in
+            guard alias == paused.alias else { return nil }
+            await gate.wait()
+            return paused
+        }
+        addTeardownBlock { await gate.release() }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let request = warmupRequest(at: baseURL, alias: paused.alias)
+        let pending = Task { try await session.data(for: request) }
+        defer { pending.cancel() }
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await gate.isWaiting), .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard await gate.isWaiting else {
+            return XCTFail("Warm-up request did not reach account lookup")
+        }
+        _ = try await settingsStore.updatePersisting { $0.warmupExcludedAccounts = [paused.alias] }
+        await gate.release()
+        let (_, response) = try await pending.value
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 503)
+        XCTAssertEqual(upstreamRequests.hits, 0)
+    }
+
+    private func startWarmupProxy(
+        in root: URL,
+        settingsStore: SettingsStore,
+        warmupTarget: (token: String, accountID: String) = ("fixture-paused", "paused-id"),
+        lookup: @escaping @Sendable (String) async -> Account?
+    ) async throws -> (URL, WarmupProxyTestUpstream.RequestCounter) {
+        let upstreamRequests = WarmupProxyTestUpstream.RequestCounter()
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        addTeardownBlock { try await group.shutdownGracefully() }
+        let upstream = try await ServerBootstrap(group: group)
+            .childChannelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.configureHTTPServerPipeline()
+                    try channel.pipeline.syncOperations.addHandler(
+                        WarmupProxyTestUpstream(requests: upstreamRequests, warmupTarget: warmupTarget)
+                    )
+                }
+            }
+            .bind(host: "127.0.0.1", port: 0).get()
+        addTeardownBlock { try await upstream.close() }
+        let upstreamPort = try XCTUnwrap(upstream.localAddress?.port)
+
+        var config = ProxyServer.Config()
+        config.upstream = URL(string: "http://127.0.0.1:\(upstreamPort)")!
+        config.gatewayRoute = { .gateway(.init(port: upstreamPort, clientAPIKey: "fixture-gateway")) }
+        config.dispatcherCatalog = DispatcherCatalogCache(
+            ttlSeconds: 60,
+            upstream: DispatcherUpstream(baseURL: "invalid"),
+            codexSlugs: CodexCatalogSlugCache(loader: { ["synthetic-native"] })
+        )
+        let diagnostics = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
+        let proxy = ProxyServer(
+            config: config,
+            settingsProvider: { await settingsStore.get() },
+            routingEnabledProvider: { await settingsStore.get().routeCodexAutomatically },
+            diagnosticsLog: diagnostics,
+            routingLog: RoutingDecisionLog(url: root.appendingPathComponent("routing.jsonl"), diagnosticsLog: diagnostics),
+            gatewayWarmupAccount: lookup
+        )
+        addTeardownBlock { await proxy.stop() }
+        try await proxy.start()
+        let proxyURL = await proxy.proxyURL()
+        return (try XCTUnwrap(proxyURL), upstreamRequests)
+    }
+
+    private func warmupRequest(at baseURL: URL, alias: String) -> URLRequest {
+        let url = baseURL.appendingPathComponent("backend-api/codex/responses")
+        var request = URLRequest(url: url, timeoutInterval: 4)
+        request.httpMethod = "POST"
+        request.httpBody = Data(#"{"model":"synthetic-native","input":"test"}"#.utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(alias, forHTTPHeaderField: ProxyRequestMode.warmupHeader)
+        request.setValue("Bearer local-loopback-only", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    func testManualAndAutomaticWarmupRequireOptInForDisabledGatewayAccounts() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settingsStore = SettingsStore(url: root.appendingPathComponent("settings.json"))
         try writeGatewayTestCredential(in: root, name: "paused", accountID: "ws-opaque-paused", disabled: true)
         try writeGatewayTestCredential(in: root, name: "enabled", accountID: "ws-opaque-enabled")
         let runner = FakeWarmupRunner()
@@ -2141,14 +2743,15 @@ final class WarmupEngineTests: XCTestCase {
             "ws-opaque-enabled": [UsageWindow(label: "5h", usedPercent: 0, windowSeconds: 18_000, resetAt: nil)],
         ])
         let engine = AppEngine(
-            store: store, settingsStore: SettingsStore(url: root.appendingPathComponent("settings.json")),
+            store: store, settingsStore: settingsStore,
             usage: usage, warmupService: QuotaWarmupService(
-                runner: runner, ledger: ledger, lockURL: root.appendingPathComponent("warmup.lock")
+                runner: runner, ledger: ledger, lockURL: root.appendingPathComponent("warmup.lock"), networkCheck: { true }
             ),
             supportDir: root, networkCheck: { true }
         )
 
-        let summary = await engine.warmAllAccountsNow(proxyURL: URL(string: "http://127.0.0.1:58432")!)
+        let proxyURL = URL(string: "http://127.0.0.1:58432")!
+        let summary = await engine.warmAllAccountsNow(proxyURL: proxyURL)
         let calls = await runner.calls()
         let snapshot = await engine.snapshot()
         let persisted = await ledger.lastSummary()
@@ -2160,6 +2763,44 @@ final class WarmupEngineTests: XCTestCase {
         XCTAssertEqual(snapshot.warmupSummary, summary)
         XCTAssertEqual(persisted, summary)
         XCTAssertFalse(snapshot.warmupInProgress)
+
+        _ = try await settingsStore.updatePersisting { $0.automaticallyWarmAccounts = true }
+        let defaultAutomatic = await engine.automaticWarmupTick(proxyURL: proxyURL)
+        XCTAssertNil(defaultAutomatic)
+
+        _ = try await settingsStore.updatePersisting { $0.warmDisabledRoutingAccounts = true }
+        let optedInAutomatic = await engine.automaticWarmupTick(proxyURL: proxyURL)
+        XCTAssertEqual(optedInAutomatic?.attempted, ["paused"])
+        let optedInManual = await engine.warmAllAccountsNow(proxyURL: proxyURL)
+        XCTAssertEqual(Set(optedInManual.attempted), ["enabled", "paused"])
+        XCTAssertNil(optedInManual.skipped["paused"])
+    }
+
+    func testWarmupOptInPreservesExclusionsArchiveAndUsageCap() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let paused = Account(alias: "paused", accountID: "paused-id", accessToken: "fixture", routingEnabled: false)
+        var archived = paused
+        archived.archivedAt = now
+        var capped = paused
+        capped.usageLimitSettings = AccountUsageLimitSettings(enabled: true, fiveHourPercent: 50)
+        capped.usage = [UsageWindow(label: "5h", usedPercent: 50, windowSeconds: 18_000, resetAt: nil)]
+        var settings = Settings.default
+        settings.warmDisabledRoutingAccounts = true
+
+        XCTAssertTrue(capped.isUsageLimitReached)
+        for account in [archived, capped] {
+            XCTAssertFalse(AppEngine.quotaWarmupEligible(account, settings: settings))
+            XCTAssertFalse(AppEngine.autoWarmupEligible(account, settings: settings))
+        }
+        XCTAssertEqual(AppEngine.warmupSkipReason(archived, settings: settings, now: now), "archived")
+        XCTAssertEqual(AppEngine.warmupSkipReason(capped, settings: settings, now: now), "account usage cap reached")
+
+        for reference in [paused.alias, paused.accountID] {
+            settings.warmupExcludedAccounts = [reference]
+            XCTAssertFalse(AppEngine.quotaWarmupEligible(paused, settings: settings))
+            XCTAssertFalse(AppEngine.autoWarmupEligible(paused, settings: settings))
+            XCTAssertEqual(AppEngine.warmupSkipReason(paused, settings: settings, now: now), "warm-up excluded")
+        }
     }
 
     func testAutomaticWarmupPreferencePersistsIndependently() async {
@@ -2216,6 +2857,80 @@ final class WarmupEngineTests: XCTestCase {
         _ = await first.value
         let afterCompletion = await engine.snapshot()
         XCTAssertFalse(afterCompletion.warmupInProgress)
+    }
+}
+
+private struct GatedGatewayWarmupUsage: UsageFetching {
+    let windows: [UsageWindow]
+    let gate: WarmupLookupGate
+
+    func fetch(accessToken: String, accountID: String) async throws -> [UsageWindow] {
+        await gate.wait()
+        return windows
+    }
+}
+
+private actor WarmupLookupGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    var isWaiting: Bool { continuation != nil }
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private final class WarmupProxyTestUpstream: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = HTTPServerRequestPart
+    typealias OutboundOut = HTTPServerResponsePart
+
+    final class RequestCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        var hits: Int { lock.withLock { count } }
+
+        func recordHit() {
+            lock.withLock { count += 1 }
+        }
+    }
+
+    private let requests: RequestCounter
+    private let warmupTarget: (token: String, accountID: String)
+    private var status = HTTPResponseStatus.unauthorized
+
+    init(requests: RequestCounter, warmupTarget: (token: String, accountID: String)) {
+        self.requests = requests
+        self.warmupTarget = warmupTarget
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        switch unwrapInboundIn(data) {
+        case .head(let head):
+            requests.recordHit()
+            switch head.headers.first(name: "Authorization") {
+            case "Bearer \(warmupTarget.token)" where head.headers.first(name: "ChatGPT-Account-Id") == warmupTarget.accountID:
+                status = .ok
+            case "Bearer fixture-gateway" where head.headers.first(name: "ChatGPT-Account-Id") == nil:
+                status = .accepted
+            default:
+                status = .unauthorized
+            }
+        case .body:
+            break
+        case .end:
+            let head = HTTPResponseHead(version: .http1_1, status: status, headers: HTTPHeaders([("Content-Length", "0")]))
+            context.write(wrapOutboundOut(.head(head)), promise: nil)
+            context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+        }
     }
 }
 

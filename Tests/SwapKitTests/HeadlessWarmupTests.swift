@@ -180,6 +180,51 @@ final class HeadlessWarmupTests: XCTestCase {
         XCTAssertEqual(calls, [])
     }
 
+    func testDisabledRoutingWarmupRequiresOptInAndPreservesExclusions() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        try writeGatewayTestCredential(in: root, name: "paused", accountID: "ws-opaque-001", disabled: true)
+        let gateway = GatewayCodexAccounts(supportDirectory: root, legacyStore: store)
+        let runner = RecordingWarmupRunner()
+        let service = QuotaWarmupService(
+            runner: runner,
+            ledger: WarmupLedgerStore(url: root.appendingPathComponent("warmup.json")),
+            lockURL: root.appendingPathComponent("warmup.lock"),
+            networkCheck: { true }
+        )
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        func run(_ settings: Settings) async -> HeadlessWarmupReport {
+            await HeadlessWarmup.run(
+                proxyURL: URL(string: "http://127.0.0.1:58432"),
+                settings: settings,
+                warmupService: service,
+                now: now,
+                gatewayAccounts: gateway,
+                usageService: GatewayWarmupUsage(windows: warmupUsage(now: now))
+            )
+        }
+
+        var settings = Settings.default
+        let disabled = await run(settings)
+        XCTAssertEqual(disabled.accounts.map(\.status), [.skippedRoutingDisabled])
+        let callsWhileDisabled = await runner.calls()
+        XCTAssertTrue(callsWhileDisabled.isEmpty)
+
+        settings.warmDisabledRoutingAccounts = true
+        let optedIn = await run(settings)
+        let callsWithOptIn = await runner.calls()
+        XCTAssertEqual(callsWithOptIn, ["paused"])
+        XCTAssertEqual(optedIn.accounts.map(\.status), [.skipped], "The command ran but its reset cycle is still unverified")
+
+        settings.warmupExcludedAccounts = ["ws-opaque-001"]
+        let excluded = await run(settings)
+        XCTAssertEqual(excluded.accounts.map(\.status), [.skippedExcluded])
+        let callsWithExclusion = await runner.calls()
+        XCTAssertEqual(callsWithExclusion, callsWithOptIn)
+    }
+
 }
 
 private func warmupUsage(now: Date) -> [UsageWindow] {

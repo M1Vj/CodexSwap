@@ -220,7 +220,7 @@ public enum HeadlessWarmup {
         settings: Settings,
         summary: WarmupSummary
     ) -> HeadlessWarmupAccountStatus {
-        if !account.routingEnabled { return .skippedRoutingDisabled }
+        if !account.routingEnabled && !settings.warmDisabledRoutingAccounts { return .skippedRoutingDisabled }
         if settings.warmupExcludedAccounts.contains(account.id)
             || settings.warmupExcludedAccounts.contains(account.alias)
             || (!account.accountID.isEmpty && settings.warmupExcludedAccounts.contains(account.accountID)) {

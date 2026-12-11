@@ -1556,6 +1556,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             reorderGatewayProviderAccounts: { [weak self] provider, orderedMemberKeys in
                 self?.reorderGatewayProviderAccounts(provider: provider, orderedMemberKeys: orderedMemberKeys)
+            },
+            setWarmDisabledRoutingAccounts: { [weak self] enabled in
+                self?.setWarmDisabledRoutingAccounts(enabled)
             }
         )
     }
@@ -3126,16 +3129,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        guard confirmWarmup(
-            title: "Automatically warm allowed accounts?",
-            message: "CodexSwap will send one small, real Codex request per allowed and eligible account when a new 5-hour cycle is available. Protected accounts are never warmed. This consumes a small amount of quota. OpenAI does not guarantee that one request starts every displayed quota window.",
-            button: "Enable Automatic Warm-up"
-        ) else { return }
+        guard confirmWarmup(WarmupConfirmationCopy.automatic(
+            warmDisabledRoutingAccounts: settings.warmDisabledRoutingAccounts
+        )) else { return }
 
         Task { @MainActor in
             await engine.setAutomaticWarmup(true)
             await refreshSnapshot()
         }
+    }
+
+    private func setWarmDisabledRoutingAccounts(_ enabled: Bool) {
+        // Automatic warm-up was consented to without paused accounts; widening its
+        // scope sends real requests, so ask again. Turning it off needs no consent.
+        if enabled && settings.automaticallyWarmAccounts {
+            guard confirmWarmup(.warmPausedWhileAutomaticEnabled) else { return }
+        }
+        updateSettings { $0.warmDisabledRoutingAccounts = enabled }
     }
 
     @objc private func warmAllAccountsNow() {
@@ -3152,11 +3162,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func requestWarmAllAccounts() {
-        guard confirmWarmup(
-            title: "Warm all allowed accounts now?",
-            message: "This forces one small, real Codex request through each allowed and eligible account, even if it was already warmed during the current cycle. Protected accounts are never warmed.",
-            button: "Warm Accounts"
-        ) else { return }
+        guard confirmWarmup(WarmupConfirmationCopy.manual(
+            warmDisabledRoutingAccounts: settings.warmDisabledRoutingAccounts
+        )) else { return }
 
         Task { @MainActor in
             let summary = await engine.warmAllAccountsNow()
@@ -3165,12 +3173,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func confirmWarmup(title: String, message: String, button: String) -> Bool {
+    private func confirmWarmup(_ copy: WarmupConfirmationCopy) -> Bool {
         let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
+        alert.messageText = copy.title
+        alert.informativeText = copy.message
         alert.alertStyle = .warning
-        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: copy.button)
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn
     }

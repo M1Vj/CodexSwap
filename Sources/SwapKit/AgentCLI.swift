@@ -1153,16 +1153,21 @@ public struct AgentCLI: Sendable {
     private func quotaReport(_ command: AgentCLICommand) async throws -> AgentCLIResult {
         let accounts = await gatewayAccounts.all()
         let service = QuotaReportService(usageService: usageService, resetService: resetService)
-        let report = try await service.fetch(accounts: accounts, activeAlias: nil)
-        let reportOrder = accounts.sorted { lhs, rhs in
+        let reportOrder = accounts.filter { !$0.isArchived }.sorted { lhs, rhs in
             let l = lhs.alias.lowercased(); let r = rhs.alias.lowercased()
             if l != r { return l < r }
             return lhs.alias < rhs.alias
         }
+        var usageSequences: [UUID: UInt64] = [:]
+        for account in reportOrder {
+            usageSequences[account.telemetryID] = await gatewayAccounts.beginUsageSequence(for: account)
+        }
+        let report = try await service.fetch(accounts: accounts, activeAlias: nil)
         let fetchedAt = Date()
         for (account, accountReport) in zip(reportOrder, report.accounts) where accountReport.usageStatus == .ok && !accountReport.windows.isEmpty {
+            guard let usageSequence = usageSequences[account.telemetryID] else { continue }
             let usageWindows = accountReport.windows.map(UsageWindow.init)
-            await gatewayAccounts.observe(account, windows: usageWindows)
+            await gatewayAccounts.observe(account, windows: usageWindows, sequence: usageSequence)
             var observed = account
             observed.usage = usageWindows
             await warmupService.observeUsage(for: observed, now: fetchedAt)
@@ -1553,6 +1558,7 @@ public struct AgentCLI: Sendable {
         "notifyOnWindowReset": .bool,
         "launchAtLogin": .bool,
         "automaticallyWarmAccounts": .bool,
+        "warmDisabledRoutingAccounts": .bool,
         "automaticallyResetExhaustedAccounts": .bool,
         "automaticallyResetExpiringCredits": .bool,
         "interactiveExhaustionPolicy": .exhaustionPolicy,
@@ -1659,6 +1665,7 @@ public struct AgentCLI: Sendable {
         case "notifyOnWindowReset": return .bool(settings.notifyOnWindowReset)
         case "launchAtLogin": return .bool(settings.launchAtLogin)
         case "automaticallyWarmAccounts": return .bool(settings.automaticallyWarmAccounts)
+        case "warmDisabledRoutingAccounts": return .bool(settings.warmDisabledRoutingAccounts)
         case "automaticallyResetExhaustedAccounts": return .bool(settings.automaticallyResetExhaustedAccounts)
         case "automaticallyResetExpiringCredits": return .bool(settings.automaticallyResetExpiringCredits)
         case "interactiveExhaustionPolicy": return .string(settings.interactiveExhaustionPolicy.rawValue)
@@ -1683,6 +1690,7 @@ public struct AgentCLI: Sendable {
         case "notifyOnWindowReset": if case .bool(let value) = value { settings.notifyOnWindowReset = value }
         case "launchAtLogin": if case .bool(let value) = value { settings.launchAtLogin = value }
         case "automaticallyWarmAccounts": if case .bool(let value) = value { settings.automaticallyWarmAccounts = value }
+        case "warmDisabledRoutingAccounts": if case .bool(let value) = value { settings.warmDisabledRoutingAccounts = value }
         case "automaticallyResetExhaustedAccounts": if case .bool(let value) = value { settings.automaticallyResetExhaustedAccounts = value }
         case "automaticallyResetExpiringCredits": if case .bool(let value) = value { settings.automaticallyResetExpiringCredits = value }
         case "interactiveExhaustionPolicy":

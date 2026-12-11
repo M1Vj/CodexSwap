@@ -44,6 +44,11 @@ public actor GatewayCodexAccounts {
     private let legacyStore: AccountStore
     private let managementProvider: ManagementProvider
     private var windows: [UUID: [UsageWindow]] = [:]
+    private var capWindows: [UUID: [UsageWindow]] = [:]
+    // Keep sequence watermarks when pruning caches, since a fetch may still be in flight.
+    private var nextUsageSequence: [UUID: UInt64] = [:]
+    private var latestAppliedUsageSequence: [UUID: UInt64] = [:]
+    private var latestAppliedCapWindowSequence: [UUID: [String: UInt64]] = [:]
     private var unauthorizedTokens: [UUID: String] = [:]
     private var refreshAttemptedTokens: [UUID: String] = [:]
     private static let pinFileName = "gateway-pin.json"
@@ -679,6 +684,7 @@ public actor GatewayCodexAccounts {
         if !allEntries.isEmpty {
             let liveIDs = Set(allEntries.map(\.account.telemetryID))
             windows = windows.filter { liveIDs.contains($0.key) }
+            capWindows = capWindows.filter { liveIDs.contains($0.key) }
             unauthorizedTokens = unauthorizedTokens.filter { liveIDs.contains($0.key) }
             refreshAttemptedTokens = refreshAttemptedTokens.filter { liveIDs.contains($0.key) }
         }
@@ -692,17 +698,15 @@ public actor GatewayCodexAccounts {
                 continue
             }
             let initialToken = initialDisk.accessToken
-            var account = Self.account(from: initialDisk, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken)
+            let needsLogin = JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken
 
-            if !inFlightRefreshIDs.contains(id) && account.needsLogin && refreshAttemptedTokens[id] == initialToken {
+            if !inFlightRefreshIDs.contains(id) && needsLogin && refreshAttemptedTokens[id] == initialToken {
                 windows[id] = []
-                account.usage = []
-                account.needsLogin = true
-                accounts.append(account)
+                accounts.append(account(from: initialDisk, entry: entry, windows: [], needsLogin: true))
                 continue
             }
 
-            if JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken {
+            if needsLogin {
                 if let refreshedAccount = (await attemptGatewayRefreshAndUsageFetch(
                     entry: entry,
                     initialToken: initialToken,
@@ -714,6 +718,7 @@ public actor GatewayCodexAccounts {
                 continue
             }
 
+            let sequence = beginUsageSequence(for: id)
             do {
                 let fetched = try await usage.fetch(accessToken: initialToken, accountID: initialDisk.accountID)
                 guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
@@ -722,13 +727,14 @@ public actor GatewayCodexAccounts {
                 }
                 clearUnauthorized(for: id, matching: initialToken)
                 clearRefreshAttempted(for: id, matching: initialToken)
+                let account: Account
                 if current.accessToken == initialToken {
-                    windows[id] = fetched
-                    account = Self.account(from: current, alias: entry.account.alias, windows: fetched, needsLogin: false)
+                    let currentUsage = cacheUsage(fetched, for: id, sequence: sequence, storedCapUsage: entry.storedCapUsage)
+                    account = self.account(from: current, entry: entry, windows: currentUsage, needsLogin: false)
                 } else {
-                    account = Self.account(
+                    account = self.account(
                         from: current,
-                        alias: entry.account.alias,
+                        entry: entry,
                         windows: windows[id] ?? [],
                         needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
                     )
@@ -750,13 +756,12 @@ public actor GatewayCodexAccounts {
                     pruneCaches(for: id)
                     continue
                 }
-                account = Self.account(
+                accounts.append(account(
                     from: current,
-                    alias: entry.account.alias,
+                    entry: entry,
                     windows: windows[id] ?? [],
                     needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
-                )
-                accounts.append(account)
+                ))
             }
         }
         return accounts
@@ -790,6 +795,7 @@ public actor GatewayCodexAccounts {
             return Self.mapLiveFetchOutcome(outcome)
         }
 
+        let sequence = beginUsageSequence(for: id)
         do {
             let fetched = try await usage.fetch(accessToken: initialToken, accountID: initialDisk.accountID)
             guard let current = readCurrentCredential(name: entry.name, expectedID: id) else {
@@ -800,8 +806,8 @@ public actor GatewayCodexAccounts {
             clearRefreshAttempted(for: id, matching: initialToken)
             guard !fetched.isEmpty else { return .failed }
             if current.accessToken == initialToken {
-                windows[id] = fetched
-                return .ok(Self.account(from: current, alias: entry.account.alias, windows: fetched, needsLogin: false))
+                let currentUsage = cacheUsage(fetched, for: id, sequence: sequence, storedCapUsage: entry.storedCapUsage)
+                return .ok(self.account(from: current, entry: entry, windows: currentUsage, needsLogin: false))
             }
             // Token rotated while usage.fetch was in flight: never attach `needsLogin: false`
             // to an unvalidated rotated token or cache under it.
@@ -815,7 +821,7 @@ public actor GatewayCodexAccounts {
             }
             // Return keyed to `initialDisk` so QuotaHubBridge caches under `initialToken` and
             // validates the newly rotated `current` token cleanly on the next poll.
-            return .ok(Self.account(from: initialDisk, alias: entry.account.alias, windows: fetched, needsLogin: false))
+            return .ok(self.account(from: initialDisk, entry: entry, windows: fetched, needsLogin: false))
         } catch UsageClient.UsageError.unauthorized {
             let outcome = await attemptGatewayRefreshAndUsageFetch(
                 entry: entry,
@@ -857,11 +863,11 @@ public actor GatewayCodexAccounts {
            isHealthyCredentialToken(initialToken, for: id) {
             clearUnauthorized(for: id, matching: failedAccessToken)
             clearRefreshAttempted(for: id, matching: failedAccessToken)
-            return .ready(Self.account(from: initialDisk, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+            return .ready(self.account(from: initialDisk, entry: entry, windows: windows[id] ?? [], needsLogin: false))
         }
         let needsRefresh = forceRefresh || JWT.isStale(initialToken) || unauthorizedTokens[id] == initialToken
         if !needsRefresh {
-            return .ready(Self.account(from: initialDisk, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+            return .ready(self.account(from: initialDisk, entry: entry, windows: windows[id] ?? [], needsLogin: false))
         }
         if !forceRefresh && !inFlightRefreshIDs.contains(id) && refreshAttemptedTokens[id] == initialToken {
             return .unauthorized
@@ -883,7 +889,7 @@ public actor GatewayCodexAccounts {
            isHealthyCredentialToken(beforeRefresh.accessToken, for: id) {
             clearUnauthorized(for: id, matching: expectedFailedToken)
             clearRefreshAttempted(for: id, matching: expectedFailedToken)
-            return .ready(Self.account(from: beforeRefresh, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+            return .ready(self.account(from: beforeRefresh, entry: entry, windows: windows[id] ?? [], needsLogin: false))
         }
         let tokenToRefresh = beforeRefresh.accessToken
         if !forceRefresh && refreshAttemptedTokens[id] == tokenToRefresh
@@ -911,7 +917,7 @@ public actor GatewayCodexAccounts {
                isHealthyCredentialToken(current.accessToken, for: id) {
                 clearUnauthorized(for: id, matching: tokenToRefresh)
                 clearRefreshAttempted(for: id, matching: tokenToRefresh)
-                return .ready(Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+                return .ready(self.account(from: current, entry: entry, windows: windows[id] ?? [], needsLogin: false))
             }
             return .unauthorized
         }
@@ -924,7 +930,7 @@ public actor GatewayCodexAccounts {
            isHealthyCredentialToken(preCall.accessToken, for: id) {
             clearUnauthorized(for: id, matching: tokenToRefresh)
             clearRefreshAttempted(for: id, matching: tokenToRefresh)
-            return .ready(Self.account(from: preCall, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+            return .ready(self.account(from: preCall, entry: entry, windows: windows[id] ?? [], needsLogin: false))
         }
 
         let refreshedTokenSource = preCall.accessToken
@@ -941,7 +947,7 @@ public actor GatewayCodexAccounts {
                isHealthyCredentialToken(current.accessToken, for: id) {
                 clearUnauthorized(for: id, matching: refreshedTokenSource)
                 clearRefreshAttempted(for: id, matching: refreshedTokenSource)
-                return .ready(Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+                return .ready(self.account(from: current, entry: entry, windows: windows[id] ?? [], needsLogin: false))
             }
             unauthorizedTokens[id] = refreshedTokenSource
             refreshAttemptedTokens[id] = refreshedTokenSource
@@ -960,7 +966,7 @@ public actor GatewayCodexAccounts {
         }
         clearUnauthorized(for: id, matching: refreshedTokenSource)
         clearRefreshAttempted(for: id, matching: refreshedTokenSource)
-        return .ready(Self.account(from: refreshed, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: false))
+        return .ready(self.account(from: refreshed, entry: entry, windows: windows[id] ?? [], needsLogin: false))
     }
 
     private static func mapLiveFetchOutcome(
@@ -998,11 +1004,11 @@ public actor GatewayCodexAccounts {
         if beforeRefresh.accessToken != initialToken && !JWT.isStale(beforeRefresh.accessToken) {
             if unauthorizedTokens[id] == beforeRefresh.accessToken && refreshAttemptedTokens[id] == beforeRefresh.accessToken {
                 windows[id] = []
-                return (Self.account(from: beforeRefresh, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
+                return (self.account(from: beforeRefresh, entry: entry, windows: [], needsLogin: true), false, false)
             }
             let r = await fetchUsageForRotatedCredential(
                 beforeRefresh,
-                alias: entry.account.alias,
+                entry: entry,
                 previousToken: initialToken,
                 using: usage
             )
@@ -1013,7 +1019,7 @@ public actor GatewayCodexAccounts {
         if refreshAttemptedTokens[id] == tokenToRefresh
             && (JWT.isStale(tokenToRefresh) || unauthorizedTokens[id] == tokenToRefresh) {
             windows[id] = []
-            return (Self.account(from: beforeRefresh, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
+            return (self.account(from: beforeRefresh, entry: entry, windows: [], needsLogin: true), false, false)
         }
 
         let snapshot: GatewaySnapshot
@@ -1025,9 +1031,9 @@ public actor GatewayCodexAccounts {
                 pruneCaches(for: id)
                 return (nil, false, true)
             }
-            return (Self.account(
+            return (self.account(
                 from: current,
-                alias: entry.account.alias,
+                entry: entry,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
             ), false, true)
@@ -1039,20 +1045,20 @@ public actor GatewayCodexAccounts {
             if current.accessToken == tokenToRefresh {
                 unauthorizedTokens[id] = tokenToRefresh
                 windows[id] = []
-                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, true)
+                return (self.account(from: current, entry: entry, windows: [], needsLogin: true), false, true)
             }
             if !JWT.isStale(current.accessToken) {
                 let r = await fetchUsageForRotatedCredential(
                     current,
-                    alias: entry.account.alias,
+                    entry: entry,
                     previousToken: tokenToRefresh,
                     using: usage
                 )
                 return (r.account, r.liveFetched, false)
             }
-            return (Self.account(
+            return (self.account(
                 from: current,
-                alias: entry.account.alias,
+                entry: entry,
                 windows: windows[id] ?? [],
                 needsLogin: true
             ), false, true)
@@ -1066,20 +1072,20 @@ public actor GatewayCodexAccounts {
             if current.accessToken == tokenToRefresh {
                 unauthorizedTokens[id] = tokenToRefresh
                 windows[id] = []
-                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, true)
+                return (self.account(from: current, entry: entry, windows: [], needsLogin: true), false, true)
             }
             if !JWT.isStale(current.accessToken) {
                 let r = await fetchUsageForRotatedCredential(
                     current,
-                    alias: entry.account.alias,
+                    entry: entry,
                     previousToken: tokenToRefresh,
                     using: usage
                 )
                 return (r.account, r.liveFetched, false)
             }
-            return (Self.account(
+            return (self.account(
                 from: current,
-                alias: entry.account.alias,
+                entry: entry,
                 windows: windows[id] ?? [],
                 needsLogin: true
             ), false, true)
@@ -1100,18 +1106,18 @@ public actor GatewayCodexAccounts {
             if current.accessToken == tokenToRefresh {
                 unauthorizedTokens[id] = tokenToRefresh
                 windows[id] = []
-                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
+                return (self.account(from: current, entry: entry, windows: [], needsLogin: true), false, false)
             }
             if !JWT.isStale(current.accessToken) {
                 let r = await fetchUsageForRotatedCredential(
                     current,
-                    alias: entry.account.alias,
+                    entry: entry,
                     previousToken: tokenToRefresh,
                     using: usage
                 )
                 return (r.account, r.liveFetched, false)
             }
-            return (Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true), false, false)
+            return (self.account(from: current, entry: entry, windows: windows[id] ?? [], needsLogin: true), false, false)
         }
 
         guard credential.canManage else {
@@ -1123,18 +1129,18 @@ public actor GatewayCodexAccounts {
                 unauthorizedTokens[id] = tokenToRefresh
                 refreshAttemptedTokens[id] = tokenToRefresh
                 windows[id] = []
-                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
+                return (self.account(from: current, entry: entry, windows: [], needsLogin: true), false, false)
             }
             if !JWT.isStale(current.accessToken) {
                 let r = await fetchUsageForRotatedCredential(
                     current,
-                    alias: entry.account.alias,
+                    entry: entry,
                     previousToken: tokenToRefresh,
                     using: usage
                 )
                 return (r.account, r.liveFetched, false)
             }
-            return (Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true), false, false)
+            return (self.account(from: current, entry: entry, windows: windows[id] ?? [], needsLogin: true), false, false)
         }
 
         // Re-verify immediately before invoking management.refresh(credential).
@@ -1145,11 +1151,11 @@ public actor GatewayCodexAccounts {
         if preCall.accessToken != tokenToRefresh && !JWT.isStale(preCall.accessToken) {
             if unauthorizedTokens[id] == preCall.accessToken && refreshAttemptedTokens[id] == preCall.accessToken {
                 windows[id] = []
-                return (Self.account(from: preCall, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
+                return (self.account(from: preCall, entry: entry, windows: [], needsLogin: true), false, false)
             }
             let r = await fetchUsageForRotatedCredential(
                 preCall,
-                alias: entry.account.alias,
+                entry: entry,
                 previousToken: tokenToRefresh,
                 using: usage
             )
@@ -1165,9 +1171,9 @@ public actor GatewayCodexAccounts {
                 return (nil, false, true)
             }
             clearRefreshAttempted(for: id, matching: refreshedTokenSource)
-            return (Self.account(
+            return (self.account(
                 from: current,
-                alias: entry.account.alias,
+                entry: entry,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
             ), false, true)
@@ -1180,20 +1186,20 @@ public actor GatewayCodexAccounts {
                 unauthorizedTokens[id] = refreshedTokenSource
                 refreshAttemptedTokens[id] = refreshedTokenSource
                 windows[id] = []
-                return (Self.account(from: current, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
+                return (self.account(from: current, entry: entry, windows: [], needsLogin: true), false, false)
             }
             clearUnauthorized(for: id, matching: refreshedTokenSource)
             clearRefreshAttempted(for: id, matching: refreshedTokenSource)
             if !JWT.isStale(current.accessToken) {
                 let r = await fetchUsageForRotatedCredential(
                     current,
-                    alias: entry.account.alias,
+                    entry: entry,
                     previousToken: refreshedTokenSource,
                     using: usage
                 )
                 return (r.account, r.liveFetched, false)
             }
-            return (Self.account(from: current, alias: entry.account.alias, windows: windows[id] ?? [], needsLogin: true), false, false)
+            return (self.account(from: current, entry: entry, windows: windows[id] ?? [], needsLogin: true), false, false)
         }
 
         guard let refreshed = readCurrentCredential(name: entry.name, expectedID: id) else {
@@ -1207,12 +1213,12 @@ public actor GatewayCodexAccounts {
             unauthorizedTokens[id] = finalToken
             refreshAttemptedTokens[id] = finalToken
             windows[id] = []
-            return (Self.account(from: refreshed, alias: entry.account.alias, windows: [], needsLogin: true), false, false)
+            return (self.account(from: refreshed, entry: entry, windows: [], needsLogin: true), false, false)
         }
 
         let r = await fetchUsageForRotatedCredential(
             refreshed,
-            alias: entry.account.alias,
+            entry: entry,
             previousToken: refreshedTokenSource,
             using: usage
         )
@@ -1221,7 +1227,7 @@ public actor GatewayCodexAccounts {
 
     private func fetchUsageForRotatedCredential(
         _ refreshed: DiskCredentialState,
-        alias: String,
+        entry: Entry,
         previousToken: String,
         using usage: any UsageFetching
     ) async -> (account: Account?, liveFetched: Bool) {
@@ -1229,6 +1235,7 @@ public actor GatewayCodexAccounts {
         let rotatedToken = refreshed.accessToken
         clearUnauthorized(for: id, matching: previousToken)
         clearRefreshAttempted(for: id, matching: previousToken)
+        let sequence = beginUsageSequence(for: id)
         do {
             let fetched = try await usage.fetch(
                 accessToken: rotatedToken,
@@ -1241,12 +1248,12 @@ public actor GatewayCodexAccounts {
             clearUnauthorized(for: id, matching: rotatedToken)
             clearRefreshAttempted(for: id, matching: rotatedToken)
             if current.accessToken == rotatedToken {
-                windows[id] = fetched
-                return (Self.account(from: current, alias: alias, windows: fetched, needsLogin: false), !fetched.isEmpty)
+                let currentUsage = cacheUsage(fetched, for: id, sequence: sequence, storedCapUsage: entry.storedCapUsage)
+                return (self.account(from: current, entry: entry, windows: currentUsage, needsLogin: false), !currentUsage.isEmpty)
             }
-            return (Self.account(
+            return (self.account(
                 from: current,
-                alias: alias,
+                entry: entry,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
             ), false)
@@ -1259,11 +1266,11 @@ public actor GatewayCodexAccounts {
                 unauthorizedTokens[id] = rotatedToken
                 refreshAttemptedTokens[id] = rotatedToken
                 windows[id] = []
-                return (Self.account(from: current, alias: alias, windows: [], needsLogin: true), false)
+                return (self.account(from: current, entry: entry, windows: [], needsLogin: true), false)
             }
-            return (Self.account(
+            return (self.account(
                 from: current,
-                alias: alias,
+                entry: entry,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
             ), false)
@@ -1273,9 +1280,9 @@ public actor GatewayCodexAccounts {
                 return (nil, false)
             }
             clearRefreshAttempted(for: id, matching: rotatedToken)
-            return (Self.account(
+            return (self.account(
                 from: current,
-                alias: alias,
+                entry: entry,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
             ), false)
@@ -1285,9 +1292,9 @@ public actor GatewayCodexAccounts {
                 return (nil, false)
             }
             clearRefreshAttempted(for: id, matching: rotatedToken)
-            return (Self.account(
+            return (self.account(
                 from: current,
-                alias: alias,
+                entry: entry,
                 windows: windows[id] ?? [],
                 needsLogin: JWT.isStale(current.accessToken) || unauthorizedTokens[id] == current.accessToken
             ), false)
@@ -1296,6 +1303,7 @@ public actor GatewayCodexAccounts {
 
     private func pruneCaches(for id: UUID) {
         windows.removeValue(forKey: id)
+        capWindows.removeValue(forKey: id)
         unauthorizedTokens.removeValue(forKey: id)
         refreshAttemptedTokens.removeValue(forKey: id)
     }
@@ -1374,12 +1382,44 @@ public actor GatewayCodexAccounts {
         }
     }
 
-    func observe(_ account: Account, windows: [UsageWindow]) {
+    func beginUsageSequence(for account: Account) -> UInt64 {
+        beginUsageSequence(for: account.telemetryID)
+    }
+
+    func observe(_ account: Account, windows: [UsageWindow], sequence: UInt64? = nil) {
         let id = account.telemetryID
-        self.windows[id] = windows
-        guard !windows.isEmpty else { return }
+        let appliedSequence = sequence ?? beginUsageSequence(for: id)
+        cacheUsage(windows, for: id, sequence: appliedSequence, storedCapUsage: account.retainedCapUsage)
+        guard latestAppliedUsageSequence[id] == appliedSequence, !windows.isEmpty else { return }
         clearUnauthorized(for: id, matching: account.accessToken)
         clearRefreshAttempted(for: id, matching: account.accessToken)
+    }
+
+    private func beginUsageSequence(for id: UUID) -> UInt64 {
+        nextUsageSequence[id, default: 0] += 1
+        return nextUsageSequence[id, default: 0]
+    }
+
+    @discardableResult
+    private func cacheUsage(
+        _ fetched: [UsageWindow], for id: UUID, sequence: UInt64, storedCapUsage: [UsageWindow]
+    ) -> [UsageWindow] {
+        let acceptedCapWindows = fetched.filter { window in
+            let key = Self.usageWindowIdentity(window)
+            guard sequence >= (latestAppliedCapWindowSequence[id]?[key] ?? 0) else { return false }
+            latestAppliedCapWindowSequence[id, default: [:]][key] = sequence
+            return true
+        }
+        if !acceptedCapWindows.isEmpty {
+            capWindows[id] = Self.mergeRetainedCapWindows(
+                previous: capWindows[id] ?? storedCapUsage,
+                current: acceptedCapWindows
+            )
+        }
+        guard sequence >= latestAppliedUsageSequence[id, default: 0] else { return windows[id] ?? [] }
+        latestAppliedUsageSequence[id] = sequence
+        windows[id] = fetched
+        return fetched
     }
 
     func setDisabled(_ disabled: Bool, alias: String) async throws {
@@ -2096,6 +2136,7 @@ public actor GatewayCodexAccounts {
     private struct Entry {
         let name: String
         let account: Account
+        let storedCapUsage: [UsageWindow]
     }
 
     private struct DiskCredentialState {
@@ -2126,6 +2167,7 @@ public actor GatewayCodexAccounts {
         let email: String
         let planType: String?
         let previousAccount: Account?
+        let protectionAccount: Account?
         let telemetryID: UUID
         let shortID: String
         let priority: Int
@@ -2235,6 +2277,10 @@ public actor GatewayCodexAccounts {
                 ($0.credentialAccountID ?? $0.accountID) == credentialOwnerID || $0.accountID == accountID
             }
             let previousAccount = matches.count == 1 ? matches.first : nil
+            let protectionMatches = exactMatches.isEmpty ? compatiblePrevious.filter {
+                $0.accountID == accountID
+            } : exactMatches
+            let protectionAccount = protectionMatches.count == 1 ? protectionMatches.first : nil
             let digest = Array(SHA256.hash(data: Data("CodexSwap gateway credential v1\n\(name)\n\(accountID)\n\(identity.userID ?? "")".utf8)))
             let id = UUID(uuid: (digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
                                  digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15]))
@@ -2249,6 +2295,7 @@ public actor GatewayCodexAccounts {
                 email: identity.email ?? credential.email ?? "",
                 planType: identity.planType ?? credential.plan_type,
                 previousAccount: previousAccount,
+                protectionAccount: protectionAccount,
                 telemetryID: id,
                 shortID: shortID,
                 priority: max(0, credential.priority ?? 0),
@@ -2338,6 +2385,9 @@ public actor GatewayCodexAccounts {
                 usedAliases: &usedAliases
             )
 
+            let usageLimitSettings = item.protectionAccount?.usageLimitSettings ?? .disabled
+            let storedCapUsage = usageLimitSettings.enabled ? (item.protectionAccount?.usage ?? []) : []
+            let gatewayUsage = windows[item.telemetryID] ?? []
             var account = Account(
                 alias: alias,
                 email: item.email,
@@ -2347,12 +2397,18 @@ public actor GatewayCodexAccounts {
                 planType: item.planType,
                 accessToken: item.credential.access_token,
                 needsLogin: item.needsLogin,
-                usage: windows[item.telemetryID] ?? [],
+                usage: gatewayUsage,
+                retainedCapUsage: Self.mergeRetainedCapWindows(
+                    previous: capWindows[item.telemetryID] ?? storedCapUsage,
+                    current: gatewayUsage
+                ),
                 routingEnabled: item.routingEnabled,
-                telemetryID: item.telemetryID
+                archivedAt: item.protectionAccount?.archivedAt,
+                telemetryID: item.telemetryID,
+                usageLimitSettings: usageLimitSettings
             )
             account.priority = item.priority
-            return Entry(name: item.name, account: account)
+            return Entry(name: item.name, account: account, storedCapUsage: storedCapUsage)
         }.sorted { lhs, rhs in
             if lhs.account.priority != rhs.account.priority {
                 return lhs.account.priority > rhs.account.priority
@@ -2406,14 +2462,14 @@ public actor GatewayCodexAccounts {
         )
     }
 
-    private static func account(
+    private func account(
         from state: DiskCredentialState,
-        alias: String,
+        entry: Entry,
         windows: [UsageWindow],
         needsLogin: Bool
     ) -> Account {
         var account = Account(
-            alias: alias,
+            alias: entry.account.alias,
             email: state.email,
             accountID: state.accountID,
             userID: state.userID,
@@ -2422,11 +2478,37 @@ public actor GatewayCodexAccounts {
             accessToken: state.accessToken,
             needsLogin: needsLogin,
             usage: windows,
+            retainedCapUsage: Self.mergeRetainedCapWindows(
+                previous: capWindows[state.telemetryID] ?? entry.storedCapUsage,
+                current: windows
+            ),
             routingEnabled: state.routingEnabled,
-            telemetryID: state.telemetryID
+            archivedAt: entry.account.archivedAt,
+            telemetryID: state.telemetryID,
+            usageLimitSettings: entry.account.usageLimitSettings
         )
         account.priority = state.priority
         return account
+    }
+
+    private static func mergeRetainedCapWindows(
+        previous: [UsageWindow],
+        current: [UsageWindow],
+        now: Date = Date()
+    ) -> [UsageWindow] {
+        let currentIdentities = Set(current.map(usageWindowIdentity))
+        let retained = previous.filter { window in
+            !currentIdentities.contains(usageWindowIdentity(window)) && (window.resetAt.map { $0 > now } ?? true)
+        }
+        return current + retained
+    }
+
+    private static func usageWindowIdentity(_ window: UsageWindow) -> String {
+        if window.isFiveHourUsageWindow { return "5h" }
+        if window.isWeeklyUsageWindow { return "weekly" }
+        if window.windowSeconds > 0 { return "seconds:\(window.windowSeconds)" }
+        let label = window.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "label:\(label)"
     }
 
     private static func isPreferredDuplicate(_ lhs: ParsedCredential, over rhs: ParsedCredential) -> Bool {

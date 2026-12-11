@@ -933,11 +933,7 @@ public actor ProxyServer {
             try await connectionCancellation.run {
                 let request: HTTPClientRequest
                 if case .warmup(let alias) = mode {
-                    guard rawPath == "/backend-api/codex/responses",
-                          head.headers.first(name: "Authorization") == "Bearer local-loopback-only",
-                          let account = await self.gatewayWarmupAccount?(alias),
-                          account.routingEnabled, !account.accessToken.isEmpty,
-                          !account.isAccessTokenExpired(now: Date()) else {
+                    guard let account = await self.eligibleGatewayWarmupAccount(alias: alias, head: head, path: rawPath) else {
                         await self.recordGatewayRoutingTerminalIfNeeded(
                             rootRequestID: rootRequestID,
                             attemptCount: 0,
@@ -1064,6 +1060,17 @@ public actor ProxyServer {
             )
             throw error
         }
+    }
+
+    private nonisolated func eligibleGatewayWarmupAccount(alias: String, head: HTTPRequestHead, path: String) async -> Account? {
+        guard path == "/backend-api/codex/responses",
+              head.headers.first(name: "Authorization") == "Bearer local-loopback-only",
+              let account = await gatewayWarmupAccount?(alias),
+              !account.accessToken.isEmpty,
+              !account.isAccessTokenExpired(now: Date()) else { return nil }
+
+        let currentSettings = await settingsProvider()
+        return AppEngine.quotaWarmupEligible(account, settings: currentSettings) ? account : nil
     }
 
     private nonisolated func warmupURL(path: String, query: String?) -> URL {

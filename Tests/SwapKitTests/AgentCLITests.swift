@@ -290,6 +290,40 @@ final class AgentCLITests: XCTestCase {
         XCTAssertEqual(telemetryValue["restartRequired"], .bool(true))
     }
 
+    func testSettingsGetAndSetWarmDisabledRoutingAccounts() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let settingsURL = directory.appendingPathComponent("settings.json")
+        let cli = AgentCLI(
+            settingsStore: SettingsStore(url: settingsURL),
+            supportDir: directory,
+            runtimeURLProvider: { nil }
+        )
+        let key = "warmDisabledRoutingAccounts"
+        let initial = await cli.run(["agent", "settings", "get", "--json"])
+        guard case .object(let payload)? = initial.envelope.data,
+              case .object(let settings)? = payload["settings"] else {
+            return XCTFail("missing settings data")
+        }
+        XCTAssertEqual(initial.exitCode, AgentCLIExitCode.ok.rawValue)
+        XCTAssertEqual(settings[key], .bool(false))
+
+        for enabled in [true, false] {
+            let set = await cli.run(["agent", "settings", "set", key, String(enabled), "--json"])
+            XCTAssertEqual(set.exitCode, AgentCLIExitCode.ok.rawValue)
+            guard case .object(let change)? = set.envelope.data else { return XCTFail("missing settings change") }
+            XCTAssertEqual(change["value"], .bool(enabled))
+            XCTAssertEqual(change["persisted"], .bool(true))
+            XCTAssertEqual(change["restartRequired"], .bool(false))
+
+            let get = await cli.run(["agent", "settings", "get", key, "--json"])
+            XCTAssertEqual(get.exitCode, AgentCLIExitCode.ok.rawValue)
+            XCTAssertEqual(get.envelope.data, .object(["key": .string(key), "value": .bool(enabled)]))
+            let persisted = try JSONDecoder().decode(Settings.self, from: Data(contentsOf: settingsURL))
+            XCTAssertEqual(persisted.warmDisabledRoutingAccounts, enabled)
+        }
+    }
+
     private func accountRows(from data: Data) throws -> [[String: Any]] {
         let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         let payload = try XCTUnwrap(root["data"] as? [String: Any])

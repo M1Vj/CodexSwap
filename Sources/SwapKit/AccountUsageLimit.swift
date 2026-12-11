@@ -48,14 +48,12 @@ public enum AccountUsageLimitWindow: String, Codable, Sendable, Equatable, Hasha
 }
 
 public extension Account {
-    /// Configured windows that have reached their hard cap using the latest
-    /// retained usage reading. Unknown/missing windows do not invent a cap hit;
-    /// AccountStore preserves the previous reading when a provider response is
-    /// incomplete or empty.
+    /// Configured windows that have reached their hard cap using live readings
+    /// and unexpired fallback readings for omitted gateway windows.
     var usageLimitReachedWindows: Set<AccountUsageLimitWindow> {
         guard usageLimitSettings.enabled else { return [] }
         var reached = Set<AccountUsageLimitWindow>()
-        for window in usage {
+        for window in usageLimitEvaluationWindows() {
             if window.isFiveHourUsageWindow,
                window.usedPercent >= usageLimitSettings.fiveHourPercent {
                 reached.insert(.fiveHour)
@@ -71,7 +69,18 @@ public extension Account {
     var isUsageLimitReached: Bool {
         !usageLimitReachedWindows.isEmpty
     }
+}
 
+extension Account {
+    func usageLimitEvaluationWindows(now: Date = Date()) -> [UsageWindow] {
+        guard !retainedCapUsage.isEmpty else { return usage }
+        let reportsFiveHour = usage.contains(where: \.isFiveHourUsageWindow)
+        let reportsWeekly = usage.contains(where: \.isWeeklyUsageWindow)
+        return usage + retainedCapUsage.filter { window in
+            ((window.isFiveHourUsageWindow && !reportsFiveHour) || (window.isWeeklyUsageWindow && !reportsWeekly))
+                && (window.resetAt.map { $0 > now } ?? true)
+        }
+    }
 }
 
 /// Window-kind classification shared by the hard-cap gate above and the proxy's

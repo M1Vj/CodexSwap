@@ -102,11 +102,11 @@ For future incidents, the bounded privacy-safe routing log records authenticatio
 
 You paused this account in **Settings → Accounts**. The pause persists until you choose **Enable Routing**. CodexSwap retains its OAuth credentials, account record, and saved Task Board account choices.
 
-The account cannot serve new chats, the next request on an existing interactive or Task Board run pin, an actual-429 alternative, Task Board scheduling, warm-up, or automatic reset. This administrative pause overrides a sticky pin on the next request. Percentage and quota displays still do not switch pins.
+Paused accounts are excluded from normal routing, including existing pins and actual-429 fallback, as well as Task Board scheduling and automatic reset. Warm-up skips them by default unless you enable **Warm Accounts with Routing Paused** in **Settings → Automation → Quota & Resets** (under **Quota Windows**).
 
 CodexSwap does not cancel a request that reached the upstream service before the pause or a Task Board runner that already started. On its next request, the proxy rebinds to an eligible account or reports that no account is eligible. The runner can remain alive while its requests use another eligible account.
 
-You can still choose **Use Reset…** and confirm a manual reset for the paused account. Automatic reset remains opt-in and skips paused accounts. **Warm all accounts now…** also skips them.
+You can still choose **Use Reset…** and confirm a manual reset for the paused account. **Warm Allowed Accounts Now…** (and **Warm Quota Windows…** in the menu) skips paused accounts unless **Warm Accounts with Routing Paused** is enabled. To keep a specific paused account out of warm-up even with that option enabled, protect it under **Quota warm-up access**.
 
 ## Quota information looks stale
 

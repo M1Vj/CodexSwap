@@ -13,13 +13,19 @@ struct QuotaResetsSettingsView: View {
                 Text("Sends one small real request per allowed and eligible account when a new five-hour cycle is observed. Protected accounts are always skipped.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                if !model.snapshot.accounts.isEmpty {
+                Toggle("Warm Accounts with Routing Paused", isOn: warmDisabledRoutingAccountsBinding)
+                    .disabled(model.snapshot.warmupInProgress)
+                Text("Allows automatic and manual warm-up to start five-hour cycles on paused accounts that aren’t protected below. Paused accounts remain excluded from normal routing.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                if !warmupAccountRows.isEmpty {
                     Text("Quota warm-up access")
                         .font(.callout.weight(.semibold))
                     ForEach(warmupAccountRows) { row in
                         WarmupAccountAccessRow(
                             account: row.account,
-                            isAllowed: warmupAllowedBinding(row.account)
+                            isAllowed: warmupAllowedBinding(row.account),
+                            warmsWhenRoutingPaused: model.settings.warmDisabledRoutingAccounts
                         )
                     }
                 }
@@ -76,6 +82,13 @@ struct QuotaResetsSettingsView: View {
         Binding(get: { model.settings.automaticallyWarmAccounts }, set: { value in model.actions.setAutomaticWarmup(value) })
     }
 
+    private var warmDisabledRoutingAccountsBinding: Binding<Bool> {
+        Binding(
+            get: { model.settings.warmDisabledRoutingAccounts },
+            set: { model.actions.setWarmDisabledRoutingAccounts($0) }
+        )
+    }
+
     private var automaticResetBinding: Binding<Bool> {
         Binding(get: { model.settings.automaticallyResetExhaustedAccounts }, set: { model.actions.setAutomaticReset($0) })
     }
@@ -86,6 +99,7 @@ struct QuotaResetsSettingsView: View {
 
     private var warmupAccountRows: [WarmupAccountRow] {
         model.snapshot.accounts
+            .filter { !$0.isArchived }
             .sorted { $0.alias.localizedStandardCompare($1.alias) == .orderedAscending }
             .map(WarmupAccountRow.init(account:))
     }
@@ -210,24 +224,118 @@ private struct WarmupAccountRow: Identifiable {
     var id: String { account.alias }
 }
 
+enum WarmupAccountAccessPresentation: Equatable {
+    case protected
+    case archived
+    case allowed
+    case routingPausedWillWarm
+    case routingPausedSkipped
+
+    init(isAllowed: Bool, isArchived: Bool = false, routingEnabled: Bool, warmsWhenRoutingPaused: Bool) {
+        if !isAllowed {
+            self = .protected
+        } else if isArchived {
+            self = .archived
+        } else if routingEnabled {
+            self = .allowed
+        } else {
+            self = warmsWhenRoutingPaused ? .routingPausedWillWarm : .routingPausedSkipped
+        }
+    }
+
+    var statusText: String {
+        switch self {
+        case .protected: "Protected — no warm-up requests"
+        case .archived: "Archived — skipped"
+        case .allowed: "Allowed"
+        case .routingPausedWillWarm: "Routing paused · warm-up allowed"
+        case .routingPausedSkipped: "Routing paused · skipped (turn on paused warm-up above)"
+        }
+    }
+
+    var accessibilityStatusText: String {
+        switch self {
+        case .protected: "Protected, no warm-up requests"
+        case .archived: "Archived, skipped"
+        case .allowed: "Allowed"
+        case .routingPausedWillWarm: "Routing paused, warm-up allowed"
+        case .routingPausedSkipped: "Routing paused, skipped, turn on paused warm-up above"
+        }
+    }
+
+    var accessibilityHint: String {
+        switch self {
+        case .protected: "Protected. No warm-up requests are sent."
+        case .archived: "Archived. Warm-up requests are never sent."
+        case .allowed: "Allowed."
+        case .routingPausedWillWarm: "Routing paused. Eligible for warm-up."
+        case .routingPausedSkipped: "Routing paused. Skipped. Turn on Warm Accounts with Routing Paused above to include it."
+        }
+    }
+}
+
+struct WarmupConfirmationCopy: Equatable {
+    let title: String
+    let message: String
+    let button: String
+
+    private static let pausedAccountsNote = " Accounts with routing paused that aren’t protected will also be warmed and stay excluded from normal routing."
+
+    static func automatic(warmDisabledRoutingAccounts: Bool) -> WarmupConfirmationCopy {
+        WarmupConfirmationCopy(
+            title: "Automatically warm allowed accounts?",
+            message: "CodexSwap will send one small, real Codex request per allowed and eligible account when a new 5-hour cycle is available. Protected accounts are never warmed."
+                + (warmDisabledRoutingAccounts ? pausedAccountsNote : "")
+                + " This consumes a small amount of quota. OpenAI does not guarantee that one request starts every displayed quota window.",
+            button: "Enable Automatic Warm-up"
+        )
+    }
+
+    static func manual(warmDisabledRoutingAccounts: Bool) -> WarmupConfirmationCopy {
+        WarmupConfirmationCopy(
+            title: "Warm all allowed accounts now?",
+            message: "This forces one small, real Codex request through each allowed and eligible account, even if it was already warmed during the current cycle. Protected accounts are never warmed."
+                + (warmDisabledRoutingAccounts ? pausedAccountsNote : ""),
+            button: "Warm Accounts"
+        )
+    }
+
+    static let warmPausedWhileAutomaticEnabled = WarmupConfirmationCopy(
+        title: "Warm accounts with routing paused?",
+        message: "Automatic warm-up is already enabled, so allowed accounts with routing paused will begin receiving one small, real Codex warm-up request per new 5-hour cycle while remaining excluded from normal routing. Protected accounts are never warmed. This consumes a small amount of quota.",
+        button: "Enable for Paused Accounts"
+    )
+}
+
 private struct WarmupAccountAccessRow: View {
     let account: Account
     @Binding var isAllowed: Bool
+    let warmsWhenRoutingPaused: Bool
+
+    private var presentation: WarmupAccountAccessPresentation {
+        WarmupAccountAccessPresentation(
+            isAllowed: isAllowed,
+            isArchived: account.isArchived,
+            routingEnabled: account.routingEnabled,
+            warmsWhenRoutingPaused: warmsWhenRoutingPaused
+        )
+    }
 
     var body: some View {
         Toggle(isOn: $isAllowed) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(account.email.isEmpty ? account.alias : account.email)
                     .lineLimit(1)
-                if isAllowed {
-                    Text("Allowed")
+                if presentation == .protected {
+                    TintedStatusLabel(presentation.statusText, systemImage: "shield.fill", tint: .orange)
+                } else {
+                    Text(presentation.statusText)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                } else {
-                    TintedStatusLabel("Protected — no warm-up requests", systemImage: "shield.fill", tint: .orange)
                 }
             }
         }
-        .accessibilityLabel("Allow quota warm-up for \(account.alias)")
+        .accessibilityLabel("Allow quota warm-up for \(account.alias), \(presentation.accessibilityStatusText)")
+        .accessibilityHint(presentation.accessibilityHint)
     }
 }
