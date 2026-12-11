@@ -477,42 +477,69 @@ public struct MenuAccountCollapseStore: Sendable {
     }
 
     public func isCollapsed(alias: String, needsLogin: Bool, windows: [UsageWindow]) -> Bool {
-        if Self.shouldAutoCollapse(needsLogin: needsLogin, windows: windows) {
-            return !explicitlyExpanded.contains(alias)
-        }
-        return explicitlyCollapsed.contains(alias)
+        isCollapsed(key: alias, autoCollapse: Self.shouldAutoCollapse(needsLogin: needsLogin, windows: windows))
     }
 
     public mutating func setCollapsed(_ collapsed: Bool, for alias: String, needsLogin: Bool, windows: [UsageWindow]) {
-        let auto = Self.shouldAutoCollapse(needsLogin: needsLogin, windows: windows)
-        mutateAndPersist { collapsedSet, expandedSet in
-            let beforeCollapsed = collapsedSet
-            let beforeExpanded = expandedSet
-            if auto {
-                collapsedSet.remove(alias)
-                if collapsed {
-                    expandedSet.remove(alias)
-                } else {
-                    expandedSet.insert(alias)
-                }
-            } else {
-                expandedSet.remove(alias)
-                if collapsed {
-                    collapsedSet.insert(alias)
-                } else {
-                    collapsedSet.remove(alias)
-                }
-            }
-            return collapsedSet != beforeCollapsed || expandedSet != beforeExpanded
-        }
+        setCollapsed(collapsed, for: alias, autoCollapse: Self.shouldAutoCollapse(needsLogin: needsLogin, windows: windows))
     }
 
     @discardableResult
     public mutating func toggle(alias: String, needsLogin: Bool, windows: [UsageWindow]) -> Bool {
-        reload()
-        let nextCollapsed = !isCollapsed(alias: alias, needsLogin: needsLogin, windows: windows)
-        setCollapsed(nextCollapsed, for: alias, needsLogin: needsLogin, windows: windows)
-        return nextCollapsed
+        toggle(key: alias, autoCollapse: Self.shouldAutoCollapse(needsLogin: needsLogin, windows: windows))
+    }
+
+    public func isCollapsed(key: String, autoCollapse: Bool) -> Bool {
+        if autoCollapse {
+            return !explicitlyExpanded.contains(key)
+        }
+        return explicitlyCollapsed.contains(key)
+    }
+
+    public mutating func setCollapsed(_ collapsed: Bool, for key: String, autoCollapse: Bool) {
+        mutateAndPersist { collapsedSet, expandedSet in
+            Self.applyCollapse(
+                collapsed, key: key, autoCollapse: autoCollapse, collapsedSet: &collapsedSet, expandedSet: &expandedSet
+            )
+        }
+    }
+
+    @discardableResult
+    public mutating func toggle(key: String, autoCollapse: Bool) -> Bool {
+        var nextCollapsed: Bool?
+        mutateAndPersist { collapsedSet, expandedSet in
+            let collapsed = autoCollapse ? expandedSet.contains(key) : !collapsedSet.contains(key)
+            nextCollapsed = collapsed
+            return Self.applyCollapse(
+                collapsed, key: key, autoCollapse: autoCollapse, collapsedSet: &collapsedSet, expandedSet: &expandedSet
+            )
+        }
+        return nextCollapsed ?? isCollapsed(key: key, autoCollapse: autoCollapse)
+    }
+
+    private static func applyCollapse(
+        _ collapsed: Bool, key: String, autoCollapse: Bool,
+        collapsedSet: inout Set<String>, expandedSet: inout Set<String>
+    ) -> Bool {
+        if autoCollapse {
+            let removed = collapsedSet.remove(key) != nil
+            let changed = collapsed ? expandedSet.remove(key) != nil : expandedSet.insert(key).inserted
+            return removed || changed
+        }
+        let removed = expandedSet.remove(key) != nil
+        let changed = collapsed ? collapsedSet.insert(key).inserted : collapsedSet.remove(key) != nil
+        return removed || changed
+    }
+
+    public mutating func reconcile(confirmedRecoveryKeys: Set<String>, removedKeys: Set<String> = []) {
+        mutateAndPersist { collapsedSet, expandedSet in
+            let nextCollapsed = collapsedSet.subtracting(removedKeys)
+            let nextExpanded = expandedSet.subtracting(removedKeys).subtracting(confirmedRecoveryKeys)
+            guard nextCollapsed != collapsedSet || nextExpanded != expandedSet else { return false }
+            collapsedSet = nextCollapsed
+            expandedSet = nextExpanded
+            return true
+        }
     }
 
     /// Clears explicit-expand overrides once an account has a confirmed recovery
@@ -544,6 +571,27 @@ public struct MenuAccountCollapseStore: Sendable {
             let removedCollapsed = collapsedSet.remove(alias) != nil
             let removedExpanded = expandedSet.remove(alias) != nil
             return removedCollapsed || removedExpanded
+        }
+    }
+
+    /// Migrates any persisted collapse/expand override stored under a legacy key
+    /// (for example `"provider:anthropic:<memberKey>"`) to its canonical key
+    /// (`"provider:claude:<memberKey>"`) without writing when absent.
+    public mutating func migrateKey(from legacyKey: String, to canonicalKey: String) {
+        guard legacyKey != canonicalKey,
+              explicitlyCollapsed.contains(legacyKey) || explicitlyExpanded.contains(legacyKey) else {
+            return
+        }
+        mutateAndPersist { collapsedSet, expandedSet in
+            let hadCollapsed = collapsedSet.remove(legacyKey) != nil
+            let hadExpanded = expandedSet.remove(legacyKey) != nil
+            guard hadCollapsed || hadExpanded else { return false }
+            let canonicalExists = collapsedSet.contains(canonicalKey) || expandedSet.contains(canonicalKey)
+            if !canonicalExists {
+                if hadCollapsed { collapsedSet.insert(canonicalKey) }
+                if hadExpanded { expandedSet.insert(canonicalKey) }
+            }
+            return true
         }
     }
 

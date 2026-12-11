@@ -224,6 +224,12 @@ struct MenuGatewayAccountRow: View {
     var isCollapsed: Bool = false
     var disabledReason: String? = nil
     var resetContext: UsageResetPresentation = .init()
+    /// Provider-chosen collapsed bars (Antigravity model families); nil keeps 5h/Weekly pairing.
+    var compactPair: (primary: UsageWindow?, secondary: UsageWindow?)? = nil
+    var needsLogin: Bool = false
+    var quotaNoticeText: String? = nil
+
+    static let signInGuidance = "Sign-in required · re-authenticate in Providers"
 
     /// True when the trailing pill is an interactive routing toggle.
     var allowsRoutingToggle: Bool { canManage && isEnabled && !isDisabledByGroup }
@@ -255,13 +261,26 @@ struct MenuGatewayAccountRow: View {
         .accessibilityLabel(accessibilitySummary)
     }
 
+    var resolvedCompactPair: (primary: UsageWindow?, secondary: UsageWindow?)? {
+        if let compactPair {
+            return (compactPair.primary != nil || compactPair.secondary != nil || needsLogin) ? compactPair : nil
+        }
+        guard !windows.isEmpty || needsLogin else { return nil }
+        let pair = MenuAccountPresentation.compactWindowPair(from: windows)
+        return (pair.fiveHour, pair.weekly)
+    }
+
     private var collapsedBody: some View {
         HStack(spacing: 5) {
             identityPrefix(compact: true)
             Spacer(minLength: 6)
-            if !windows.isEmpty {
-                MenuCompactQuotaLines(windows: windows, needsLogin: statusTone == .critical)
-                    .layoutPriority(2)
+            if let pair = resolvedCompactPair {
+                MenuCompactQuotaLines(
+                    primary: pair.primary,
+                    secondary: pair.secondary,
+                    needsLogin: compactTrackAlert
+                )
+                .layoutPriority(2)
             } else if let observedPercent {
                 MenuGatewayObservedBar(percent: observedPercent)
                     .frame(width: MenuCompactQuotaLines.barWidth * 2 + 4)
@@ -279,15 +298,58 @@ struct MenuGatewayAccountRow: View {
                 routingPill
             }
             if !windows.isEmpty {
-                HStack(alignment: .top, spacing: 12) {
-                    ForEach(windows, id: \.label) { window in
-                        MenuGatewayUsageWindow(window: window, context: resetContext)
-                    }
-                }
+                usageGrid
+            } else if needsLogin {
+                Text(Self.signInGuidance)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 detailLine
             }
         }
+    }
+
+    /// Two columns per row; a single row for up to two windows (Codex parity), wrapped
+    /// rows padded with an empty cell so the columns line up for 3+ buckets.
+    @ViewBuilder
+    private var usageGrid: some View {
+        if windows.count <= 2 {
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
+                    MenuGatewayUsageWindow(window: window, context: resetContext)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(stride(from: 0, to: windows.count, by: 2)), id: \.self) { start in
+                    HStack(alignment: .top, spacing: 12) {
+                        MenuGatewayUsageWindow(window: windows[start], context: resetContext)
+                        if start + 1 < windows.count {
+                            MenuGatewayUsageWindow(window: windows[start + 1], context: resetContext)
+                        } else {
+                            Color.clear.frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var compactTrackAlert: Bool { needsLogin || statusTone == .critical }
+
+    private var windowSummaries: [String] {
+        windows.map {
+            "\($0.label) \($0.usedPercent)% used, \(MenuAccountPresentation.resetHelp(for: $0, context: resetContext))"
+        }
+    }
+
+    /// Sign-in guidance wins; otherwise the live-quota notice explains an empty quota area.
+    private var quotaAlertText: String? {
+        if needsLogin { return Self.signInGuidance }
+        guard windows.isEmpty, let quotaNoticeText, !quotaNoticeText.isEmpty else { return nil }
+        return quotaNoticeText
     }
 
     @ViewBuilder
@@ -307,7 +369,15 @@ struct MenuGatewayAccountRow: View {
                 .fixedSize()
                 .layoutPriority(2)
         }
-        if compact {
+        if needsLogin {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.red)
+                .fixedSize()
+                .layoutPriority(2)
+                .help(Self.signInGuidance)
+                .accessibilityHidden(true)
+        } else if compact {
             Circle()
                 .fill(statusTone.color)
                 .frame(width: 6, height: 6)
@@ -341,6 +411,10 @@ struct MenuGatewayAccountRow: View {
         }
     }
 
+    private var showsAttentionStatus: Bool {
+        statusTone == .critical || statusTone == .warning
+    }
+
     private var detailLine: some View {
         HStack(spacing: 6) {
             if let observedPercent {
@@ -351,11 +425,19 @@ struct MenuGatewayAccountRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
-            if !statusText.isEmpty {
+            if showsAttentionStatus || (quotaNoticeText ?? "").isEmpty, !statusText.isEmpty {
                 Text(statusText)
                     .font(.system(size: 11, weight: statusTone == .critical ? .medium : .regular))
-                    .foregroundStyle(statusTone == .critical || statusTone == .warning ? statusTone.color : Color.secondary)
+                    .foregroundStyle(showsAttentionStatus ? statusTone.color : Color.secondary)
                     .lineLimit(1)
+                    .layoutPriority(showsAttentionStatus ? 2 : 1)
+            }
+            if let quotaNoticeText, !quotaNoticeText.isEmpty {
+                Text(quotaNoticeText)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .layoutPriority(1)
             }
             if let countsText, !countsText.isEmpty {
@@ -442,7 +524,10 @@ struct MenuGatewayAccountRow: View {
             isDragging: isDragging ?? self.isDragging,
             isCollapsed: isCollapsed ?? self.isCollapsed,
             disabledReason: disabledReason,
-            resetContext: resetContext
+            resetContext: resetContext,
+            compactPair: compactPair,
+            needsLogin: needsLogin,
+            quotaNoticeText: quotaNoticeText
         )
     }
 
@@ -452,10 +537,11 @@ struct MenuGatewayAccountRow: View {
         parts.append(providerName)
         if !statusText.isEmpty { parts.append(statusText) }
         if !windows.isEmpty {
-            parts.append(windows.map { "\($0.label) \($0.usedPercent)%" }.joined(separator: " · "))
+            parts.append(windowSummaries.joined(separator: " · "))
         } else if let observedPercent {
             parts.append("Observed \(Int(observedPercent.rounded()))%")
         }
+        if let quotaAlertText { parts.append(quotaAlertText) }
         if let countsText, !countsText.isEmpty { parts.append(countsText) }
         if let freshnessText, !freshnessText.isEmpty { parts.append(freshnessText) }
         parts.append(routingPillLabel == "On" ? "Routing on" : routingPillLabel)
@@ -492,10 +578,9 @@ struct MenuGatewayAccountRow: View {
                 parts.append("\(Int(observedPercent.rounded()))% observed usage")
             }
         } else {
-            parts += windows.map {
-                "\($0.label) \($0.usedPercent)% used, \(MenuAccountPresentation.resetHelp(for: $0, context: resetContext))"
-            }
+            parts += windowSummaries
         }
+        if let quotaAlertText { parts.append(quotaAlertText) }
         if let countsText, !countsText.isEmpty { parts.append(countsText) }
         if let freshnessText, !freshnessText.isEmpty { parts.append(freshnessText) }
         if !isEnabled { parts.append(disabledReason ?? "Unavailable") }
@@ -540,6 +625,8 @@ private struct MenuGatewayUsageWindow: View {
                     Text("\(window.label) \(window.usedPercent)%")
                         .font(.system(size: 11, weight: .medium).monospacedDigit())
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .padding(.horizontal, 5)
                 }
             }

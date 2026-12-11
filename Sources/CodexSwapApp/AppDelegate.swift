@@ -105,6 +105,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var taskBoardWindowController: TaskBoardWindowController?
     private lazy var usageMonitorViewModel = UsageMonitorViewModel(engine: engine)
     private var collapseStore = MenuAccountCollapseStore()
+    private var providerQuotaService: GatewayProviderQuotaService?
+    private var providerQuotas: [String: GatewayProviderQuotaSnapshot] = [:]
+    private var providerQuotaRefreshTask: Task<Void, Never>?
+    private var providerQuotaRefreshGeneration: UInt64 = 0
     private var groupStore = AccountGroupStore()
     private var hasLoadedAuthoritativeAccountsSnapshot = false
 
@@ -138,11 +142,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 accountGroups: self.groupStore.groups
             )
             self.rebuildMenu()
+            self.triggerProviderQuotaRefresh(force: false)
             self.scheduleSnapshotRefresh()
         }
         gateway.onSignInChange = { [weak self] in
             guard let self, !self.preparingToTerminate else { return }
             self.rebuildMenu()
+        }
+        gateway.onAccountRemoved = { [weak self] account in
+            guard let self else { return }
+            let normalizedProvider = GatewayMenuPresentation.normalizeProviderID(account.provider)
+            let memberKey = account.stableGroupKey
+            let collapseKey = Self.gatewayCollapseKey(providerID: normalizedProvider, memberKey: memberKey)
+            self.collapseStore.removePreference(for: collapseKey)
+            if let legacyKey = GatewayMenuPresentation.legacyGatewayCollapseKey(
+                rawProviderID: account.provider, memberKey: memberKey
+            ) {
+                self.collapseStore.removePreference(for: legacyKey)
+            }
+            self.providerQuotas.removeValue(forKey: memberKey)
+            if let service = self.providerQuotaService {
+                Task { await service.invalidate(memberKey: memberKey) }
+            }
         }
         gateway.onCodexSignInWillStart = { [weak self] in
             guard let self else { return [] }
@@ -222,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshotRefreshTask = nil
         snapshotRefreshCoalescer.reset()
         cancelGatewayUsageAutoRefresh()
+        cancelProviderQuotaRefresh(cancelServiceFlights: true)
         Task { @MainActor [weak self] in
             guard let self else {
                 sender.reply(toApplicationShouldTerminate: true)
@@ -233,6 +255,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     sender.reply(toApplicationShouldTerminate: shouldTerminate)
                 },
                 onCleanBeforeReply: {
+                    if let service = self.providerQuotaService {
+                        await service.cancelAll()
+                    }
                     await self.localProxyLifecycle.shutdownLocalProxyForTermination()
                 },
                 onTimedOutAfterRefusal: {
@@ -288,11 +313,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshotRefreshTask = nil
         snapshotRefreshCoalescer.reset()
         cancelGatewayUsageAutoRefresh()
+        cancelProviderQuotaRefresh(cancelServiceFlights: true)
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
         // Wait for any in-flight non-@MainActor engine rollback before stopping the gateway and local proxy.
         let sem = DispatchSemaphore(value: 0)
-        Task.detached { [engine, gatewaySupervisor, localProxyLifecycle, pendingEngineOps] in
+        let quotaService = providerQuotaService
+        Task.detached { [engine, gatewaySupervisor, localProxyLifecycle, pendingEngineOps, quotaService] in
+            if let quotaService {
+                await quotaService.cancelAll()
+            }
             let drainOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
                 pendingEngineOps,
                 timeoutNanoseconds: 2_500_000_000
@@ -467,6 +497,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         lastGatewayActivityRefreshAt = now
         gateway.refreshGatewayAccounts()
+    }
+
+    private var supportedProviderQuotaAccounts: [GatewayAccount] {
+        gateway.snapshot.accounts.filter {
+            GatewayProviderQuotaService.supportedProviderIDs.contains(
+                GatewayProviderQuotaService.normalizeProviderID($0.provider)
+            )
+        }
+    }
+
+    private func cancelProviderQuotaRefresh(cancelServiceFlights: Bool = false) {
+        providerQuotaRefreshGeneration &+= 1
+        providerQuotaRefreshTask?.cancel()
+        providerQuotaRefreshTask = nil
+        if cancelServiceFlights, let service = providerQuotaService {
+            // Detached: applicationWillTerminate blocks the main thread on a semaphore.
+            Task.detached { await service.cancelAll() }
+        }
+    }
+
+    private func triggerProviderQuotaRefresh(force: Bool) {
+        guard !preparingToTerminate, gateway.snapshot.status == .reachable else { return }
+        let accounts = supportedProviderQuotaAccounts
+        guard !accounts.isEmpty else {
+            cancelProviderQuotaRefresh()
+            if let service = providerQuotaService {
+                Task { await service.prune(keepingMemberKeys: []) }
+            }
+            if !providerQuotas.isEmpty {
+                providerQuotas.removeAll()
+                rebuildMenu()
+            }
+            return
+        }
+        if force {
+            cancelProviderQuotaRefresh()
+        } else if providerQuotaRefreshTask != nil {
+            let currentKeys = Set(accounts.map(\.stableGroupKey))
+            if let service = providerQuotaService {
+                Task { await service.prune(keepingMemberKeys: currentKeys) }
+            }
+            if providerQuotas.keys.contains(where: { !currentKeys.contains($0) }) {
+                providerQuotas = providerQuotas.filter { currentKeys.contains($0.key) }
+                rebuildMenu()
+            }
+            return
+        }
+        let service = providerQuotaService ?? GatewayProviderQuotaService(dataDirectory: gateway.dataDirectory)
+        providerQuotaService = service
+        let generation = providerQuotaRefreshGeneration
+        let requestedKeys = Set(accounts.map(\.stableGroupKey))
+
+        providerQuotaRefreshTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let refreshed = await service.refresh(accounts: accounts, force: force)
+            guard let self, self.providerQuotaRefreshGeneration == generation else { return }
+            self.providerQuotaRefreshTask = nil
+            guard !Task.isCancelled, !self.preparingToTerminate,
+                  self.gateway.snapshot.status == .reachable else { return }
+
+            let currentAccounts = self.supportedProviderQuotaAccounts
+            let currentKeys = Set(currentAccounts.map(\.stableGroupKey))
+            let currentQuotas = refreshed.filter { currentKeys.contains($0.key) }
+            let quotasChanged = self.providerQuotas != currentQuotas
+            self.providerQuotas = currentQuotas
+
+            let now = Date()
+            let recoveredKeys = Set(currentAccounts.flatMap { account -> [String] in
+                let providerID = GatewayMenuPresentation.normalizeProviderID(account.provider)
+                let liveQuota = currentQuotas[account.stableGroupKey]
+                let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: liveQuota, now: now)
+                guard GatewayMenuPresentation.hasConfirmedRecovery(
+                    providerID: providerID, liveQuota: liveQuota, windows: windows, now: now
+                ) else { return [] }
+                var keys = [Self.gatewayCollapseKey(providerID: providerID, memberKey: account.stableGroupKey)]
+                if let legacy = GatewayMenuPresentation.legacyGatewayCollapseKey(
+                    rawProviderID: account.provider, memberKey: account.stableGroupKey
+                ) {
+                    keys.append(legacy)
+                }
+                return keys
+            })
+            let priorCollapses = self.collapseStore.explicitlyCollapsed
+            let priorExpansions = self.collapseStore.explicitlyExpanded
+            if !recoveredKeys.isEmpty {
+                self.collapseStore.reconcile(confirmedRecoveryKeys: recoveredKeys)
+            }
+            if quotasChanged || self.collapseStore.explicitlyCollapsed != priorCollapses
+                || self.collapseStore.explicitlyExpanded != priorExpansions {
+                self.rebuildMenu()
+            }
+            // A roster update can arrive while a quota refresh is in flight.
+            if currentKeys != requestedKeys {
+                self.triggerProviderQuotaRefresh(force: false)
+            }
+        }
     }
 
     private func publishSnapshot() {
@@ -730,6 +856,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         delegate: self,
                         width: 360
                     )
+                    let normalizedProvider = GatewayMenuPresentation.normalizeProviderID(providerID)
+                    if GatewayProviderQuotaService.supportedProviderIDs.contains(normalizedProvider) {
+                        self.triggerProviderQuotaRefresh(force: false)
+                    }
                 },
                 onDoubleClickCodex: { [weak self] alias in
                     self?.togglePinnedAccountFromMenu(alias)
@@ -1061,8 +1191,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     emptyMessage: emptyMessage
                 ))
             } else {
+                let normalizedProvider = GatewayMenuPresentation.normalizeProviderID(raw.providerID)
+                let supportsLiveQuota = GatewayProviderQuotaService.supportedProviderIDs.contains(normalizedProvider)
                 let providerAccounts = GatewayAccountListPresentation.sortedAccounts(
-                    gatewayAccounts.filter { $0.provider.lowercased() == raw.providerID },
+                    gatewayAccounts.filter { $0.provider.lowercased() == raw.providerID.lowercased() },
                     forProvider: raw.providerID
                 )
                 let providerGroups = groupStore.groups(forProvider: raw.providerID)
@@ -1086,9 +1218,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let displayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(account, among: providerAccounts)
                     let status = GatewayAccountListPresentation.rowStatus(account, now: now)
                     let quota = GatewayMenuPresentation.quotaSummary(account, now: now)
-                    let windows = GatewayMenuPresentation.usageWindows(for: account, now: now)
-                    let collapseKey = Self.gatewayCollapseKey(providerID: raw.providerID, memberKey: memberKey)
-                    let isCollapsed = collapseStore.isCollapsed(alias: collapseKey, needsLogin: false, windows: [])
+                    let liveQuota = supportsLiveQuota ? providerQuotas[memberKey] : nil
+                    let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: liveQuota, now: now)
+                    let compactPair = supportsLiveQuota ? GatewayMenuPresentation.compactQuotaPair(
+                        for: normalizedProvider, windows: windows, liveQuota: liveQuota, now: now
+                    ) : nil
+                    let autoCollapse = GatewayMenuPresentation.shouldAutoCollapse(
+                        providerID: normalizedProvider, liveQuota: liveQuota, windows: windows, now: now
+                    )
+                    let collapseKey = Self.gatewayCollapseKey(providerID: normalizedProvider, memberKey: memberKey)
+                    if let legacyKey = GatewayMenuPresentation.legacyGatewayCollapseKey(
+                        rawProviderID: raw.providerID, memberKey: memberKey
+                    ) {
+                        collapseStore.migrateKey(from: legacyKey, to: collapseKey)
+                    }
+                    let isCollapsed = collapseStore.isCollapsed(key: collapseKey, autoCollapse: autoCollapse)
+                    let freshnessText = GatewayMenuPresentation.liveQuotaFreshnessText(
+                        for: account, liveQuota: liveQuota, now: now
+                    )
+                    let quotaNoticeText = GatewayMenuPresentation.liveQuotaNoticeText(
+                        for: normalizedProvider, liveQuota: liveQuota, windows: windows, now: now
+                    )
                     let row = MenuGatewayAccountRow(
                         rank: 1,
                         memberKey: memberKey,
@@ -1103,13 +1253,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         statusSymbol: status.systemImage,
                         statusTone: status.tone,
                         countsText: GatewayMenuPresentation.compactCounts(account),
-                        freshnessText: quota.freshness,
+                        freshnessText: freshnessText,
                         observedPercent: quota.percent,
                         windows: windows,
                         showDragHandle: allowsReorder && account.canManage,
                         isDragging: false,
                         isCollapsed: isCollapsed,
-                        disabledReason: groupRoutingEnabled ? providerDisabledReason : "Group routing is off"
+                        disabledReason: groupRoutingEnabled ? providerDisabledReason : "Group routing is off",
+                        compactPair: compactPair,
+                        needsLogin: liveQuota?.needsLogin == true,
+                        quotaNoticeText: quotaNoticeText
                     )
                     return .gateway(memberKey: memberKey, row: row)
                 }
@@ -1150,6 +1303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         among: providerAccounts,
                         isEnabled: providerEnabled,
                         disabledReason: providerDisabledReason,
+                        liveQuota: supportsLiveQuota ? providerQuotas[memberKey] : nil,
                         now: now
                     )
                     return MenuPausedSubmenuEntry(
@@ -1185,7 +1339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private static func gatewayCollapseKey(providerID: String, memberKey: String) -> String {
-        "provider:\(providerID.lowercased()):\(memberKey)"
+        GatewayMenuPresentation.gatewayCollapseKey(providerID: providerID, memberKey: memberKey)
     }
 
     private func performProvidersRecovery(_ action: ProvidersRecoveryAction) {
@@ -1664,7 +1818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setAccountCollapsedFromMenu(providerID: String, memberKey: String, collapsed: Bool) {
-        let normalizedProvider = providerID.lowercased()
+        let normalizedProvider = GatewayMenuPresentation.normalizeProviderID(providerID)
         let commitCollapse: () -> Void
         if normalizedProvider == "codex" {
             if let account = latest.accounts.first(where: { $0.alias == memberKey && !$0.isArchived }) {
@@ -1683,8 +1837,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         } else {
             let key = Self.gatewayCollapseKey(providerID: normalizedProvider, memberKey: memberKey)
+            if let legacyKey = GatewayMenuPresentation.legacyGatewayCollapseKey(
+                rawProviderID: providerID, memberKey: memberKey
+            ) {
+                collapseStore.migrateKey(from: legacyKey, to: key)
+            }
+            let autoCollapse: Bool
+            if GatewayProviderQuotaService.supportedProviderIDs.contains(normalizedProvider),
+               let account = gateway.snapshot.accounts.first(where: {
+                   $0.stableGroupKey == memberKey
+                       && GatewayMenuPresentation.normalizeProviderID($0.provider) == normalizedProvider
+               }) {
+                let now = Date()
+                let liveQuota = providerQuotas[memberKey]
+                let windows = GatewayMenuPresentation.liveUsageWindows(for: account, liveQuota: liveQuota, now: now)
+                autoCollapse = GatewayMenuPresentation.shouldAutoCollapse(
+                    providerID: normalizedProvider, liveQuota: liveQuota, windows: windows, now: now
+                )
+            } else {
+                autoCollapse = false
+            }
             commitCollapse = { [self] in
-                collapseStore.setCollapsed(collapsed, for: key, needsLogin: false, windows: [])
+                collapseStore.setCollapsed(collapsed, for: key, autoCollapse: autoCollapse)
             }
         }
         if let rosterItem = activeRosterItem, menu.items.contains(where: { $0 === rosterItem }) {
@@ -2534,6 +2708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func refreshUsage() {
+        triggerProviderQuotaRefresh(force: true)
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.manualUsageRefreshCount += 1
@@ -2669,6 +2844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func systemDidWake() {
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .changed)
+        triggerProviderQuotaRefresh(force: false)
         Task { @MainActor in
             await engine.systemDidWake()
             await refreshSnapshot()
@@ -2870,6 +3046,7 @@ extension AppDelegate: NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         refreshGatewayAccountsForActivityIfNeeded()
+        triggerProviderQuotaRefresh(force: false)
         Task { @MainActor in await refreshSnapshot() }
     }
 

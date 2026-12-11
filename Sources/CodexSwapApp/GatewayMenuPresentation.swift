@@ -910,13 +910,17 @@ struct GatewayMenuPresentation {
         among providerAccounts: [GatewayAccount],
         isEnabled: Bool,
         disabledReason: String?,
+        liveQuota: GatewayProviderQuotaSnapshot? = nil,
         now: Date = Date()
     ) -> MenuPausedAccountRow {
         let displayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(account, among: providerAccounts)
         let planLabel = GatewayAccountListPresentation.planBadge(account)
-        let windows = usageWindows(for: account, now: now)
+        let providerID = normalizeProviderID(account.provider)
+        let windows = liveUsageWindows(for: account, liveQuota: liveQuota, now: now)
         let quota = quotaSummary(account, now: now)
         let counts = compactCounts(account)
+        let notice = liveQuotaNoticeText(for: providerID, liveQuota: liveQuota, windows: windows, now: now)
+        let freshness = liveQuotaFreshnessText(for: account, liveQuota: liveQuota, now: now)
         let canEnable = isEnabled && account.canManage
         let effectiveDisabledReason: String?
         let actionLabel: String?
@@ -932,14 +936,16 @@ struct GatewayMenuPresentation {
         if !account.canManage {
             detailParts.append("Managed externally")
         }
-        if let observed = quota.percent {
+        if let notice {
+            detailParts.append(notice)
+        } else if let observed = quota.percent {
             detailParts.append("Observed usage \(observed)%")
         }
         if !counts.isEmpty {
             detailParts.append(counts)
         }
-        if !quota.freshness.isEmpty {
-            detailParts.append(quota.freshness)
+        if notice == nil, !freshness.isEmpty {
+            detailParts.append(freshness)
         }
         if detailParts.isEmpty {
             detailParts.append("Paused")
@@ -949,15 +955,235 @@ struct GatewayMenuPresentation {
             alias: displayIdentity,
             planLabel: planLabel,
             isEnabled: canEnable,
-            needsLogin: false,
+            needsLogin: liveQuota?.needsLogin == true,
             cooldownUntil: nil,
             windows: windows,
             usageLimitSettings: .disabled,
             embeddedRouting: true,
             disabledReason: effectiveDisabledReason,
             customEmptyCaption: detailParts.joined(separator: " · "),
-            actionLabel: actionLabel
+            actionLabel: actionLabel,
+            reportsMissingFiveHourWeekly: providerID != "antigravity"
         )
+    }
+
+    // MARK: Live provider quota (Claude / Antigravity)
+
+    static func normalizeProviderID(_ raw: String) -> String {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return id == "anthropic" ? "claude" : id
+    }
+
+    /// Live buckets when the snapshot is fresh and measured something; otherwise the
+    /// gateway's own recent quota observations. Claude lists account-wide windows
+    /// (5h before Weekly) ahead of model-scoped buckets so compact pairing stays correct.
+    static func liveUsageWindows(
+        for account: GatewayAccount,
+        liveQuota: GatewayProviderQuotaSnapshot?,
+        now: Date = Date()
+    ) -> [UsageWindow] {
+        guard let liveQuota, liveQuota.isFresh(now: now), !liveQuota.buckets.isEmpty else {
+            return usageWindows(for: account, now: now)
+        }
+        switch normalizeProviderID(account.provider) {
+        case "claude":
+            let accountWide = liveQuota.buckets.enumerated()
+                .filter { $0.element.scope == .accountWide }
+                .sorted { lhs, rhs in
+                    let l = accountWideRank(lhs.element), r = accountWideRank(rhs.element)
+                    return l == r ? lhs.offset < rhs.offset : l < r
+                }
+                .map(\.element)
+            let modelScoped = liveQuota.buckets.filter { $0.scope == .modelScoped }
+            return (accountWide + modelScoped).map(usageWindow(from:))
+        case "antigravity":
+            return liveQuota.usageWindows
+        default:
+            return usageWindows(for: account, now: now)
+        }
+    }
+
+    static func gatewayCollapseKey(providerID: String, memberKey: String) -> String {
+        "provider:\(normalizeProviderID(providerID)):\(memberKey)"
+    }
+
+    static func legacyGatewayCollapseKey(rawProviderID: String, memberKey: String) -> String? {
+        let raw = rawProviderID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalized = normalizeProviderID(raw)
+        guard !raw.isEmpty, raw != normalized else { return nil }
+        return "provider:\(raw):\(memberKey)"
+    }
+
+    static func compactQuotaPair(
+        for providerID: String,
+        windows: [UsageWindow],
+        liveQuota: GatewayProviderQuotaSnapshot?,
+        now: Date = Date()
+    ) -> (primary: UsageWindow?, secondary: UsageWindow?) {
+        let normalized = normalizeProviderID(providerID)
+        if normalized == "claude",
+           let liveQuota, liveQuota.isFresh(now: now), !liveQuota.buckets.isEmpty {
+            let accountWide = liveQuota.buckets.filter { $0.scope == .accountWide }
+            let fiveHour = accountWide.first(where: isClaudeFiveHour).map(usageWindow(from:))
+            let weekly = claudeWeeklyBucket(in: accountWide).map(usageWindow(from:))
+            return (fiveHour, weekly)
+        }
+        guard normalized == "antigravity" else {
+            let pair = MenuAccountPresentation.compactWindowPair(from: windows)
+            return (pair.fiveHour, pair.weekly)
+        }
+        let candidates: [(id: String, window: UsageWindow)]
+        if let liveQuota, liveQuota.isFresh(now: now), !liveQuota.buckets.isEmpty {
+            candidates = liveQuota.buckets.map { ($0.id, usageWindow(from: $0)) }
+        } else {
+            candidates = windows.map { ($0.label, $0) }
+        }
+        var seen = Set<String>()
+        let sorted = candidates
+            .filter { seen.insert($0.id).inserted }
+            .sorted { lhs, rhs in
+                if lhs.window.usedPercent != rhs.window.usedPercent {
+                    return lhs.window.usedPercent > rhs.window.usedPercent
+                }
+                switch (lhs.window.resetAt, rhs.window.resetAt) {
+                case let (l?, r?) where l != r: return l < r
+                case (.some, nil): return true
+                case (nil, .some): return false
+                default: break
+                }
+                let labelOrder = lhs.window.label.caseInsensitiveCompare(rhs.window.label)
+                if labelOrder != .orderedSame { return labelOrder == .orderedAscending }
+                return lhs.id < rhs.id
+            }
+            .map(\.window)
+        return (sorted.first, sorted.count > 1 ? sorted[1] : nil)
+    }
+
+    static func shouldAutoCollapse(
+        providerID: String,
+        liveQuota: GatewayProviderQuotaSnapshot?,
+        windows: [UsageWindow],
+        now: Date = Date()
+    ) -> Bool {
+        if liveQuota?.needsLogin == true { return true }
+        let freshBuckets = liveQuota.flatMap { $0.isFresh(now: now) && !$0.buckets.isEmpty ? $0.buckets : nil }
+        switch normalizeProviderID(providerID) {
+        case "claude":
+            if let freshBuckets {
+                return (claudeWeeklyBucket(in: freshBuckets)?.usedPercent ?? 0) >= 100
+            }
+            return (AccountUsageLimitPresentation.usageWindow(for: .weekly, in: windows)?.usedPercent ?? 0) >= 100
+        case "antigravity":
+            return freshBuckets?.allSatisfy { $0.usedPercent >= 100 } ?? false
+        default:
+            return false
+        }
+    }
+
+    static func hasConfirmedRecovery(
+        providerID: String,
+        liveQuota: GatewayProviderQuotaSnapshot?,
+        windows: [UsageWindow],
+        now: Date = Date()
+    ) -> Bool {
+        guard let liveQuota, liveQuota.state == .measured, liveQuota.isFresh(now: now), !liveQuota.needsLogin else {
+            return false
+        }
+        switch normalizeProviderID(providerID) {
+        case "claude":
+            return claudeWeeklyBucket(in: liveQuota.buckets).map { $0.usedPercent < 100 } ?? false
+        case "antigravity":
+            return liveQuota.buckets.contains { $0.usedPercent < 100 }
+        default:
+            return false
+        }
+    }
+
+    static func liveQuotaFreshnessText(
+        for account: GatewayAccount,
+        liveQuota: GatewayProviderQuotaSnapshot?,
+        now: Date = Date()
+    ) -> String {
+        guard let liveQuota else { return quotaSummary(account, now: now).freshness }
+        switch liveQuota.state {
+        case .needsLogin:
+            return "Sign-in required"
+        case .rateLimited:
+            if let until = liveQuota.cooldownUntil, until > now {
+                return "Rate-limited · retry in \(retryCountdown(until: until, now: now))"
+            }
+            return "Quota rate-limited"
+        case .measured where liveQuota.isFresh(now: now) && !liveQuota.buckets.isEmpty:
+            let minutes = max(0, Int(now.timeIntervalSince(liveQuota.fetchedAt) / 60))
+            return minutes == 0 ? "Updated just now" : "Updated \(minutes)m ago"
+        default:
+            return quotaSummary(account, now: now).freshness
+        }
+    }
+
+    static func liveQuotaNoticeText(
+        for providerID: String,
+        liveQuota: GatewayProviderQuotaSnapshot?,
+        windows: [UsageWindow],
+        now: Date = Date()
+    ) -> String? {
+        guard windows.isEmpty, ["claude", "antigravity"].contains(normalizeProviderID(providerID)),
+              let liveQuota else { return nil }
+        if liveQuota.needsLogin { return "Sign-in required · re-authenticate in Providers" }
+        if liveQuota.state == .rateLimited {
+            if let until = liveQuota.cooldownUntil, until > now {
+                return "Quota rate-limited · retry in \(retryCountdown(until: until, now: now))"
+            }
+            return "Quota rate-limited · refresh later"
+        }
+        return "Quota unavailable · refresh usage"
+    }
+
+    static func retryCountdown(until: Date, now: Date) -> String {
+        let rawInterval = until.timeIntervalSince(now)
+        guard rawInterval.isFinite, rawInterval > 0 else { return "1s" }
+        let ceiling = rawInterval.rounded(.up)
+        if ceiling < 60 { return "\(max(1, Int(ceiling)))s" }
+        let minutesDouble = (ceiling / 60).rounded(.up)
+        if minutesDouble < 60 { return "\(max(1, Int(minutesDouble)))m" }
+        let maxDisplayMinutes = Double(Int.max / 2)
+        let totalMinutes = Int(min(minutesDouble, maxDisplayMinutes))
+        let hours = totalMinutes / 60
+        let rest = totalMinutes % 60
+        if hours >= 24 {
+            let days = hours / 24
+            let remHours = hours % 24
+            return remHours == 0 ? "\(days)d" : "\(days)d \(remHours)h"
+        }
+        return rest == 0 ? "\(hours)h" : "\(hours)h \(rest)m"
+    }
+
+    private static func isClaudeFiveHour(_ bucket: GatewayProviderQuotaBucket) -> Bool {
+        bucket.scope == .accountWide
+            && (bucket.id == "five_hour" || bucket.label.lowercased() == "5h" || bucket.windowSeconds == 18_000)
+    }
+
+    private static func isClaudeWeekly(_ bucket: GatewayProviderQuotaBucket) -> Bool {
+        bucket.scope == .accountWide
+            && (bucket.id == "seven_day" || bucket.label.lowercased() == "weekly" || bucket.windowSeconds == 604_800)
+    }
+
+    private static func claudeWeeklyBucket(in buckets: [GatewayProviderQuotaBucket]) -> GatewayProviderQuotaBucket? {
+        buckets.first(where: isClaudeWeekly)
+    }
+
+    private static func accountWideRank(_ bucket: GatewayProviderQuotaBucket) -> Int {
+        if bucket.windowSeconds == 18_000 || bucket.id == "five_hour" || bucket.label.lowercased() == "5h" { return 0 }
+        return isClaudeWeekly(bucket) ? 1 : 2
+    }
+
+    /// Model-scoped buckets keep their reset/percent but never claim the 5h/Weekly
+    /// window length, so they cannot be mistaken for the account-wide compact bars or
+    /// trip the account-wide Weekly collapse rule.
+    private static func usageWindow(from bucket: GatewayProviderQuotaBucket) -> UsageWindow {
+        var seconds = bucket.windowSeconds ?? UsageWindow.windowSeconds(forLabel: bucket.label)
+        if bucket.scope == .modelScoped, seconds == 18_000 || seconds == 604_800 { seconds = 0 }
+        return UsageWindow(label: bucket.label, usedPercent: bucket.usedPercent, windowSeconds: seconds, resetAt: bucket.resetAt)
     }
 
     static func statusText(_ snapshot: GatewaySnapshot, phase: GatewayRuntime.Phase? = nil) -> String {

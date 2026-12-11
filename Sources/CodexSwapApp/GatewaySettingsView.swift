@@ -151,6 +151,8 @@ final class GatewayViewModel: NSObject, ObservableObject {
     var onRuntimeChange: (@MainActor () -> Void)?
     /// Called whenever the OAuth sign-in presentation state changes (menu refresh only).
     var onSignInChange: (@MainActor () -> Void)?
+    /// Called after an explicit gateway account removal succeeds (cleans collapse prefs & quota cache).
+    var onAccountRemoved: (@MainActor (GatewayAccount) -> Void)?
     /// Captures existing Codex credential filenames before Codex OAuth starts.
     var onCodexSignInWillStart: (@MainActor () async -> Set<String>)?
     /// Reconciles duplicate Codex credentials and refreshes usage after Codex OAuth succeeds.
