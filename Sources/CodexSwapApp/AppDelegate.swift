@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var preparingToTerminate: Bool { mutationLifecycle.preparingToTerminate }
     private weak var activeGroupedRosterView: MenuGroupedRosterView?
     private weak var activeRosterItem: NSMenuItem?
-    private let activePausedRowContainers = NSHashTable<MenuPausedAccountRowContainer>.weakObjects()
+    private let pausedMenuController = MenuPausedAccountsMenuController()
     private var pendingMenuRebuild = false
     private var selectedMenuProviderID: String = "codex"
     private var snapshotRefreshTask: Task<Void, Never>?
@@ -996,14 +996,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildMenu() {
         updateStatusIcon()
         if activeGroupedRosterView?.isTrackingPointer == true
-            || activePausedRowContainers.allObjects.contains(where: \.isTrackingPointer) {
+            || pausedMenuController.isTrackingPointer {
             pendingMenuRebuild = true
             return
         }
         pendingMenuRebuild = false
         activeGroupedRosterView = nil
         activeRosterItem = nil
-        activePausedRowContainers.removeAllObjects()
+        pausedMenuController.reset()
         menu.removeAllItems()
 
         let statusTitle = menuStatusPresentation().summaryTitle
@@ -1079,17 +1079,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             codexAccounts: latest.accounts,
             gatewaySnapshot: gateway.snapshot
         )
-        let panels = buildMenuProviderPanels(
+        let builtPanels = buildMenuProviderPanels(
             rawTabs: rawTabs,
             visibleCodexRoster: visibleCodexRoster,
+            pausedCodexRoster: pausedRoster,
             activeAliases: activeAliases,
             embeddedRouting: embeddedRouting,
             selectionPresentation: selectionPresentation,
             rosterPolicy: rosterPolicy,
             now: now
         )
+        let panels = builtPanels.panels
+        let displayProviderID: String
         if !panels.isEmpty {
-            let displayProviderID: String
             if panels.contains(where: { $0.tab.providerID == selectedMenuProviderID }) {
                 displayProviderID = selectedMenuProviderID
             } else {
@@ -1106,7 +1108,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 selectedProviderID: displayProviderID,
                 width: 360,
                 onSelectProvider: { [weak self] providerID in
-                    self?.selectedMenuProviderID = providerID
+                    guard let self else { return }
+                    self.selectedMenuProviderID = providerID
+                    self.pausedMenuController.update(
+                        forProviderID: providerID,
+                        in: self.menu,
+                        delegate: self,
+                        width: 360
+                    )
                 },
                 onSelectCodex: { [weak self] alias in
                     self?.activateAccount(alias)
@@ -1152,64 +1161,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             rosterItem.isEnabled = rosterPolicy.isEnabled || panels.count > 1
             activeRosterItem = rosterItem
             menu.addItem(rosterItem)
-        } else if activeAccounts.isEmpty {
-            let emptyTitle = embeddedRouting
-                ? "No accounts — add one under Providers below"
-                : "No accounts — open Settings to add one"
-            let empty = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
+        } else {
+            displayProviderID = "codex"
+            if activeAccounts.isEmpty {
+                let emptyTitle = embeddedRouting
+                    ? "No accounts — add one under Providers below"
+                    : "No accounts — open Settings to add one"
+                let empty = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
+                empty.isEnabled = false
+                menu.addItem(empty)
+            }
         }
 
-        if !pausedRoster.isEmpty {
-            let submenu = NSMenu()
-            submenu.autoenablesItems = false
-            submenu.delegate = self
-            for acc in pausedRoster {
-                let (displayAlias, planLabel) = MenuAccountPresentation.displayAliasAndPlanBadge(
-                    alias: acc.alias,
-                    planType: acc.planType
-                )
-                let pausedRow = MenuPausedAccountRow(
-                    alias: displayAlias,
-                    planLabel: planLabel,
-                    isEnabled: rosterPolicy.isEnabled,
-                    needsLogin: acc.needsLogin,
-                    cooldownUntil: acc.cooldownUntil(now: now),
-                    windows: acc.usage,
-                    usageLimitSettings: acc.usageLimitSettings,
-                    embeddedRouting: embeddedRouting,
-                    disabledReason: rosterPolicy.disabledReason
-                )
-                let canonicalAlias = acc.alias
-                let container = MenuPausedAccountRowContainer(row: pausedRow, width: 360) { [weak self] in
-                    self?.menu.cancelTracking()
-                    self?.enableRoutingFromMenu(alias: canonicalAlias)
-                }
-                container.onPointerTrackingEnded = { [weak self] in
-                    guard let self, self.pendingMenuRebuild else { return }
-                    self.rebuildMenu()
-                }
-                activePausedRowContainers.add(container)
-                let entry = NSMenuItem(
-                    title: "Enable Routing — \(displayAlias)",
-                    action: #selector(MenuPausedAccountRowContainer.selectFromMenu(_:)),
-                    keyEquivalent: ""
-                )
-                entry.target = container
-                entry.view = container
-                entry.isEnabled = rosterPolicy.isEnabled
-                entry.toolTip = pausedRow.tooltipSummary
-                submenu.addItem(entry)
-            }
-            let pausedItem = NSMenuItem(
-                title: "Paused Accounts (\(pausedRoster.count))",
-                action: nil,
-                keyEquivalent: ""
-            )
-            pausedItem.submenu = submenu
-            menu.addItem(pausedItem)
+        pausedMenuController.onPointerTrackingEnded = { [weak self] in
+            guard let self, self.pendingMenuRebuild else { return }
+            self.rebuildMenu()
         }
+        pausedMenuController.configure(
+            entriesByProvider: builtPanels.pausedEntriesByProvider,
+            selectedProviderID: displayProviderID,
+            in: menu,
+            delegate: self,
+            width: 360
+        )
 
         if let archivedTitle = AccountArchiveMenuPresentation.archivedTitle(count: archivedAccounts.count) {
             addAction(archivedTitle, #selector(showArchivedAccounts))
@@ -1254,13 +1228,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func buildMenuProviderPanels(
         rawTabs: [(providerID: String, title: String, totalCount: Int, activeCount: Int)],
         visibleCodexRoster: [Account],
+        pausedCodexRoster: [Account],
         activeAliases: Set<String>,
         embeddedRouting: Bool,
         selectionPresentation: AccountMenuSelectionPresentation,
         rosterPolicy: EmbeddedMenuRosterPolicy,
         now: Date
-    ) -> [MenuProviderPanelData] {
+    ) -> (panels: [MenuProviderPanelData], pausedEntriesByProvider: [String: [MenuPausedSubmenuEntry]]) {
         var panels: [MenuProviderPanelData] = []
+        var pausedEntriesByProvider: [String: [MenuPausedSubmenuEntry]] = [:]
         let gatewayReachable = gateway.snapshot.status == .reachable
         let gatewayAccounts = gatewayReachable ? gateway.snapshot.accounts : []
 
@@ -1348,6 +1324,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 let ungrouped = visibleCodexRoster.filter { !assigned.contains($0.alias) }
                 var ungroupedEntries = ungrouped.map { makeCodexEntry($0, true) }
+                var codexPausedEntries: [MenuPausedSubmenuEntry] = pausedCodexRoster.map { acc in
+                    let (displayAlias, planLabel) = MenuAccountPresentation.displayAliasAndPlanBadge(
+                        alias: acc.alias,
+                        planType: acc.planType
+                    )
+                    let pausedRow = MenuPausedAccountRow(
+                        alias: displayAlias,
+                        planLabel: planLabel,
+                        isEnabled: rosterPolicy.isEnabled,
+                        needsLogin: acc.needsLogin,
+                        cooldownUntil: acc.cooldownUntil(now: now),
+                        windows: acc.usage,
+                        usageLimitSettings: acc.usageLimitSettings,
+                        embeddedRouting: embeddedRouting,
+                        disabledReason: rosterPolicy.disabledReason
+                    )
+                    let canonicalAlias = acc.alias
+                    return MenuPausedSubmenuEntry(
+                        menuTitle: "Enable Routing — \(displayAlias)",
+                        row: pausedRow
+                    ) { [weak self] in
+                        self?.menu.cancelTracking()
+                        self?.enableRoutingFromMenu(alias: canonicalAlias)
+                    }
+                }
+                var unmatchedVisibleCount = 0
+                var unmatchedPausedCount = 0
                 if gatewayReachable {
                     let gatewayCodex = GatewayAccountListPresentation.sortedAccounts(
                         gatewayAccounts.filter { $0.provider.lowercased() == "codex" },
@@ -1358,7 +1361,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             SettingsPresentation.matchGatewayAccount(for: $0, in: gatewayCodex)?.id
                         })
                         let unmatched = gatewayCodex.filter { !linkedIDs.contains($0.id) }
-                        for account in unmatched {
+                        let splitUnmatched = GatewayMenuPresentation.splitVisibleAndPausedGatewayAccounts(
+                            unmatched,
+                            isMemberInDisabledGroup: { _ in false }
+                        )
+                        unmatchedVisibleCount = splitUnmatched.visible.count
+                        unmatchedPausedCount = splitUnmatched.paused.count
+                        let codexPreflightReason = groupRoutingPreflightReason(forProvider: "codex", requireGateway: true)
+                        let unmatchedEditable = codexPreflightReason == nil
+                        let unmatchedDisabledReason = codexPreflightReason ?? rosterPolicy.disabledReason
+                        for account in splitUnmatched.visible {
                             let memberKey = account.stableGroupKey
                             let displayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(account, among: gatewayCodex)
                             let status = GatewayAccountListPresentation.rowStatus(account, now: now)
@@ -1375,7 +1387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 isDisabled: account.disabled == true,
                                 isDisabledByGroup: false,
                                 canManage: account.canManage,
-                                isEnabled: gateway.canEditRouting && !gateway.accountOperationInFlight,
+                                isEnabled: unmatchedEditable,
                                 statusText: status.text,
                                 statusSymbol: status.systemImage,
                                 statusTone: status.tone,
@@ -1387,12 +1399,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 isRankable: false,
                                 isDragging: false,
                                 isCollapsed: isCollapsed,
-                                disabledReason: rosterPolicy.disabledReason
+                                disabledReason: unmatchedDisabledReason
                             )
                             ungroupedEntries.append(.gateway(memberKey: memberKey, row: row))
                         }
+                        for account in splitUnmatched.paused {
+                            let memberKey = account.stableGroupKey
+                            let pausedRow = GatewayMenuPresentation.pausedGatewayAccountRow(
+                                account: account,
+                                among: gatewayCodex,
+                                isEnabled: unmatchedEditable,
+                                disabledReason: unmatchedDisabledReason,
+                                now: now
+                            )
+                            codexPausedEntries.append(MenuPausedSubmenuEntry(
+                                menuTitle: "Enable Routing — \(pausedRow.alias)",
+                                row: pausedRow
+                            ) { [weak self] in
+                                self?.menu.cancelTracking()
+                                self?.setGatewayAccountDisabledFromMenu(memberKey: memberKey, disabled: false)
+                            })
+                        }
                     }
                 }
+                let codexTotalCount = visibleCodexRoster.count + pausedCodexRoster.count + unmatchedVisibleCount + unmatchedPausedCount
+                let codexActiveCount = visibleCodexRoster.filter(\.routingEnabled).count + unmatchedVisibleCount
+                let codexTab = MenuProviderTab(
+                    providerID: tab.providerID,
+                    title: tab.title,
+                    accountCount: codexTotalCount,
+                    activeCount: codexActiveCount
+                )
+                pausedEntriesByProvider["codex"] = codexPausedEntries
                 if !ungroupedEntries.isEmpty || (!codexGroups.isEmpty && allowsReorder) {
                     sections.append(MenuRosterGroupSection(
                         groupID: nil,
@@ -1414,11 +1452,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else {
                     caption = nil
                 }
-                let emptyMessage = embeddedRouting
-                    ? "No Codex accounts — add one under Providers below."
-                    : "No Codex accounts — open Settings to add one."
+                let emptyMessage: String
+                if !codexPausedEntries.isEmpty {
+                    emptyMessage = "All Codex accounts are paused — open Paused Accounts below."
+                } else if embeddedRouting {
+                    emptyMessage = "No Codex accounts — add one under Providers below."
+                } else {
+                    emptyMessage = "No Codex accounts — open Settings to add one."
+                }
                 panels.append(MenuProviderPanelData(
-                    tab: tab,
+                    tab: codexTab,
                     caption: caption,
                     isEnabled: rosterPolicy.isEnabled,
                     allowsReorder: allowsReorder,
@@ -1432,18 +1475,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     forProvider: raw.providerID
                 )
                 let providerGroups = groupStore.groups(forProvider: raw.providerID)
-                let providerEnabled = gateway.canEditRouting && gatewayReachable && !gateway.accountOperationInFlight
-                let providerDisabledReason: String?
-                if !gateway.canEditRouting {
-                    providerDisabledReason = gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
-                } else if !gatewayReachable {
-                    providerDisabledReason = "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
-                } else if gateway.accountOperationInFlight {
-                    providerDisabledReason = gateway.accountOperationSummary ?? "Another account change is still running."
-                } else {
-                    providerDisabledReason = nil
-                }
-                let managedCount = providerAccounts.filter(\.canManage).count
+                let splitProvider = GatewayMenuPresentation.splitVisibleAndPausedGatewayAccounts(
+                    providerAccounts,
+                    isMemberInDisabledGroup: { [groupStore] key in
+                        groupStore.isMemberInDisabledGroup(key, provider: raw.providerID)
+                    }
+                )
+                let visibleProviderAccounts = splitProvider.visible
+                let pausedProviderAccounts = splitProvider.paused
+                let providerDisabledReason = groupRoutingPreflightReason(forProvider: raw.providerID)
+                let providerEnabled = providerDisabledReason == nil
+                let managedCount = visibleProviderAccounts.filter(\.canManage).count
                 let allowsReorder = providerEnabled
                     && (managedCount > 1 || providerGroups.count > 1 || (!providerGroups.isEmpty && managedCount > 0))
                 let providerName = GatewayMenuPresentation.providerName(raw.providerID)
@@ -1483,7 +1525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 var sections: [MenuRosterGroupSection] = []
                 let managedByKey = Dictionary(
-                    providerAccounts.filter(\.canManage).map { ($0.stableGroupKey, $0) },
+                    visibleProviderAccounts.filter(\.canManage).map { ($0.stableGroupKey, $0) },
                     uniquingKeysWith: { first, _ in first }
                 )
                 var assigned = Set<String>()
@@ -1499,7 +1541,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         showHeader: true
                     ))
                 }
-                let ungrouped = providerAccounts.filter { !assigned.contains($0.stableGroupKey) }
+                let ungrouped = visibleProviderAccounts.filter { !assigned.contains($0.stableGroupKey) }
                 if !ungrouped.isEmpty || (!providerGroups.isEmpty && allowsReorder) {
                     sections.append(MenuRosterGroupSection(
                         groupID: nil,
@@ -1510,11 +1552,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         showHeader: !providerGroups.isEmpty
                     ))
                 }
+                pausedEntriesByProvider[raw.providerID.lowercased()] = pausedProviderAccounts.map { account in
+                    let memberKey = account.stableGroupKey
+                    let pausedRow = GatewayMenuPresentation.pausedGatewayAccountRow(
+                        account: account,
+                        among: providerAccounts,
+                        isEnabled: providerEnabled,
+                        disabledReason: providerDisabledReason,
+                        now: now
+                    )
+                    return MenuPausedSubmenuEntry(
+                        menuTitle: "Enable Routing — \(pausedRow.alias)",
+                        row: pausedRow
+                    ) { [weak self] in
+                        self?.menu.cancelTracking()
+                        self?.setGatewayAccountDisabledFromMenu(memberKey: memberKey, disabled: false)
+                    }
+                }
                 let renumbered = MenuGroupedRosterModel.renumbered(sections)
                 let caption = providerDisabledReason
-                    ?? (providerGroups.isEmpty
-                        ? "Drag to rank · click row to collapse · click pill to toggle."
-                        : "Click group to collapse · drag to rank · click pill to toggle.")
+                    ?? (visibleProviderAccounts.isEmpty && providerGroups.isEmpty
+                        ? nil
+                        : (providerGroups.isEmpty
+                            ? "Drag to rank · click row to collapse · click pill to toggle."
+                            : "Click group to collapse · drag to rank · click pill to toggle."))
+                let emptyMessage = pausedProviderAccounts.isEmpty
+                    ? "No \(providerName) accounts — add one under Providers below."
+                    : "All \(providerName) accounts are paused — open Paused Accounts below."
                 panels.append(MenuProviderPanelData(
                     tab: tab,
                     caption: caption,
@@ -1522,11 +1586,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     allowsReorder: allowsReorder,
                     disabledReason: providerDisabledReason,
                     sections: renumbered,
-                    emptyMessage: "No \(providerName) accounts — add one under Providers below."
+                    emptyMessage: emptyMessage
                 ))
             }
         }
-        return panels
+        return (panels, pausedEntriesByProvider)
     }
 
     private static func gatewayCollapseKey(providerID: String, memberKey: String) -> String {
@@ -2080,7 +2144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Account Groups & Multi-Provider Routing
 
-    private func groupRoutingPreflightReason(forProvider provider: String) -> String? {
+    private func groupRoutingPreflightReason(forProvider provider: String, requireGateway: Bool = false) -> String? {
         if preparingToTerminate {
             return "CodexSwap is shutting down."
         }
@@ -2094,7 +2158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return "Another routing change is still running."
         }
         let normalized = provider.lowercased()
-        let needsGateway = normalized != "codex" || latest.routingEngine == .gateway
+        let needsGateway = requireGateway || normalized != "codex" || latest.routingEngine == .gateway
         if needsGateway {
             if !gateway.canEditRouting {
                 return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
@@ -2702,7 +2766,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .filter { $0.groupID == nil }
             .flatMap(\.memberKeys)
         let currentAllKeys = allMemberKeys(forProvider: normalized)
-        let orderedInputKeys = ungroupedFromSections + currentAllKeys.filter { !ungroupedFromSections.contains($0) }
+        let previousGroupedKeySet = Set(groupStore.groups(forProvider: normalized).flatMap(\.memberKeys))
+        let newGroupedKeySet = Set(preview.groups(forProvider: normalized).flatMap(\.memberKeys))
+        let previousUngrouped = currentAllKeys.filter {
+            !previousGroupedKeySet.contains($0) && !newGroupedKeySet.contains($0)
+        }
+        let mergedUngrouped = GatewayMenuPresentation.mergeVisibleUngroupedOrder(
+            currentUngrouped: previousUngrouped,
+            visibleUngrouped: ungroupedFromSections
+        )
+        let orderedInputKeys = currentAllKeys.filter { newGroupedKeySet.contains($0) } + mergedUngrouped
         let flattened = preview.flattenedPriorityOrder(
             provider: normalized,
             allMemberKeys: orderedInputKeys
@@ -2729,7 +2802,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setGatewayAccountDisabledFromMenu(memberKey: String, disabled: Bool) {
         guard let account = gateway.snapshot.accounts.first(where: { $0.stableGroupKey == memberKey }),
               account.canManage,
-              groupRoutingPreflightReason(forProvider: account.provider) == nil else {
+              groupRoutingPreflightReason(forProvider: account.provider, requireGateway: true) == nil else {
             rebuildMenu()
             return
         }

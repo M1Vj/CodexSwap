@@ -486,6 +486,15 @@ struct MenuPausedAccountRow: View {
     var resetContext: UsageResetPresentation = .init()
     var embeddedRouting: Bool = true
     var disabledReason: String?
+    var customEmptyCaption: String? = nil
+    var actionLabel: String? = nil
+
+    var resolvedActionLabel: String {
+        if let actionLabel, !actionLabel.isEmpty {
+            return actionLabel
+        }
+        return isEnabled ? "Enable" : "Unavailable"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -512,7 +521,7 @@ struct MenuPausedAccountRow: View {
                         .layoutPriority(2)
                 }
                 Spacer(minLength: 4)
-                Text(isEnabled ? "Enable" : "Unavailable")
+                Text(resolvedActionLabel)
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(isEnabled ? Color.accentColor : Color.secondary)
                     .padding(.horizontal, 6)
@@ -586,6 +595,9 @@ struct MenuPausedAccountRow: View {
         if needsLogin {
             return signInGuidance
         }
+        if let customEmptyCaption, !customEmptyCaption.isEmpty {
+            return customEmptyCaption
+        }
         return "Quota unavailable · refresh usage"
     }
 
@@ -612,7 +624,7 @@ struct MenuPausedAccountRow: View {
         if isEnabled {
             parts.append("Click to enable routing")
         } else {
-            parts.append(disabledReason ?? "Unavailable")
+            parts.append(disabledReason ?? resolvedActionLabel)
         }
         return parts.joined(separator: " — ")
     }
@@ -643,7 +655,7 @@ struct MenuPausedAccountRow: View {
         if isEnabled {
             parts.append("Click to enable routing")
         } else {
-            parts.append(disabledReason ?? "Unavailable")
+            parts.append(disabledReason ?? resolvedActionLabel)
         }
         return parts.joined(separator: ", ")
     }
@@ -839,6 +851,106 @@ final class MenuPausedAccountRowContainer: NSView, NSMenuItemValidation, MenuWid
         hovering = false
         if wasTracking {
             onPointerTrackingEnded?()
+        }
+    }
+}
+
+struct MenuPausedSubmenuEntry {
+    let menuTitle: String
+    let row: MenuPausedAccountRow
+    let onEnable: () -> Void
+}
+
+/// Manages a single provider-scoped `Paused Accounts (N)` submenu item in the status menu
+/// and updates its visibility, title, and submenu rows live whenever the active provider tab changes.
+@MainActor
+final class MenuPausedAccountsMenuController {
+    private(set) weak var menuItem: NSMenuItem?
+    private(set) var selectedProviderID: String?
+    private var entriesByProvider: [String: [MenuPausedSubmenuEntry]] = [:]
+    private let activeContainers = NSHashTable<MenuPausedAccountRowContainer>.weakObjects()
+    var onPointerTrackingEnded: (() -> Void)?
+
+    var isTrackingPointer: Bool {
+        activeContainers.allObjects.contains(where: \.isTrackingPointer)
+    }
+
+    func reset() {
+        menuItem = nil
+        selectedProviderID = nil
+        entriesByProvider = [:]
+        activeContainers.removeAllObjects()
+    }
+
+    @discardableResult
+    func configure(
+        entriesByProvider: [String: [MenuPausedSubmenuEntry]],
+        selectedProviderID: String,
+        in menu: NSMenu,
+        delegate: NSMenuDelegate?,
+        width: CGFloat = 360
+    ) -> NSMenuItem? {
+        reset()
+        let normalized = Dictionary(
+            entriesByProvider.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        self.entriesByProvider = normalized
+        guard normalized.values.contains(where: { !$0.isEmpty }) else {
+            self.selectedProviderID = selectedProviderID.lowercased()
+            return nil
+        }
+        let item = NSMenuItem(title: "Paused Accounts (0)", action: nil, keyEquivalent: "")
+        menu.addItem(item)
+        self.menuItem = item
+        update(forProviderID: selectedProviderID, in: menu, delegate: delegate, width: width)
+        return item
+    }
+
+    func update(
+        forProviderID providerID: String,
+        in menu: NSMenu,
+        delegate: NSMenuDelegate?,
+        width: CGFloat = 360
+    ) {
+        let normalizedID = providerID.lowercased()
+        selectedProviderID = normalizedID
+        guard let item = menuItem else { return }
+        activeContainers.removeAllObjects()
+        let entries = entriesByProvider[normalizedID] ?? []
+        if entries.isEmpty {
+            item.title = "Paused Accounts (0)"
+            item.submenu = nil
+            item.isHidden = true
+        } else {
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            submenu.delegate = delegate
+            for entry in entries {
+                let container = MenuPausedAccountRowContainer(row: entry.row, width: width, onEnable: entry.onEnable)
+                container.onPointerTrackingEnded = { [weak self] in
+                    self?.onPointerTrackingEnded?()
+                }
+                activeContainers.add(container)
+                let rowItem = NSMenuItem(
+                    title: entry.menuTitle,
+                    action: #selector(MenuPausedAccountRowContainer.selectFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                rowItem.target = container
+                rowItem.view = container
+                rowItem.isEnabled = entry.row.isEnabled
+                rowItem.toolTip = entry.row.tooltipSummary
+                submenu.addItem(rowItem)
+            }
+            MenuAccountPresentation.synchronizeCustomViewWidths(in: submenu)
+            item.title = "Paused Accounts (\(entries.count))"
+            item.submenu = submenu
+            item.isHidden = false
+        }
+        if menu.items.contains(where: { $0 === item }) {
+            menu.itemChanged(item)
+            menu.update()
         }
     }
 }
