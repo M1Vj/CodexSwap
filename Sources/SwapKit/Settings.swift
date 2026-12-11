@@ -189,6 +189,7 @@ public struct Settings: Codable, Sendable, Equatable {
     public var launchAtLogin: Bool
     public var routeCodexAutomatically: Bool
     public var automaticallyWarmAccounts: Bool
+    public var warmDisabledRoutingAccounts: Bool
     public var warmupExcludedAccounts: [String]
     public var automaticallyResetExhaustedAccounts: Bool
     public var automaticallyResetExpiringCredits: Bool
@@ -236,6 +237,7 @@ public struct Settings: Codable, Sendable, Equatable {
         launchAtLogin: false,
         routeCodexAutomatically: false,
         automaticallyWarmAccounts: false,
+        warmDisabledRoutingAccounts: false,
         warmupExcludedAccounts: [],
         automaticallyResetExhaustedAccounts: false,
         automaticallyResetExpiringCredits: false,
@@ -279,6 +281,7 @@ public struct Settings: Codable, Sendable, Equatable {
         launchAtLogin: Bool,
         routeCodexAutomatically: Bool,
         automaticallyWarmAccounts: Bool,
+        warmDisabledRoutingAccounts: Bool = false,
         warmupExcludedAccounts: [String],
         automaticallyResetExhaustedAccounts: Bool = false,
         automaticallyResetExpiringCredits: Bool = false,
@@ -314,6 +317,7 @@ public struct Settings: Codable, Sendable, Equatable {
         self.launchAtLogin = launchAtLogin
         self.routeCodexAutomatically = routeCodexAutomatically
         self.automaticallyWarmAccounts = automaticallyWarmAccounts
+        self.warmDisabledRoutingAccounts = warmDisabledRoutingAccounts
         self.warmupExcludedAccounts = warmupExcludedAccounts
         self.automaticallyResetExhaustedAccounts = automaticallyResetExhaustedAccounts
         self.automaticallyResetExpiringCredits = automaticallyResetExpiringCredits
@@ -354,6 +358,7 @@ public struct Settings: Codable, Sendable, Equatable {
         launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? d.launchAtLogin
         routeCodexAutomatically = try c.decodeIfPresent(Bool.self, forKey: .routeCodexAutomatically) ?? d.routeCodexAutomatically
         automaticallyWarmAccounts = try c.decodeIfPresent(Bool.self, forKey: .automaticallyWarmAccounts) ?? d.automaticallyWarmAccounts
+        warmDisabledRoutingAccounts = try c.decodeIfPresent(Bool.self, forKey: .warmDisabledRoutingAccounts) ?? d.warmDisabledRoutingAccounts
         warmupExcludedAccounts = try c.decodeIfPresent([String].self, forKey: .warmupExcludedAccounts) ?? d.warmupExcludedAccounts
         automaticallyResetExhaustedAccounts = try c.decodeIfPresent(Bool.self, forKey: .automaticallyResetExhaustedAccounts) ?? d.automaticallyResetExhaustedAccounts
         automaticallyResetExpiringCredits = try c.decodeIfPresent(Bool.self, forKey: .automaticallyResetExpiringCredits) ?? d.automaticallyResetExpiringCredits

@@ -97,9 +97,9 @@ public actor QuotaResetCoordinator {
         return await accountStore.account(alias)
     }
 
-    private func recordUsage(_ account: Account, windows: [UsageWindow]) async {
+    private func recordUsage(_ account: Account, windows: [UsageWindow], sequence: UInt64?) async {
         if let gatewayAccounts {
-            await gatewayAccounts.observe(account, windows: windows)
+            await gatewayAccounts.observe(account, windows: windows, sequence: sequence)
         } else {
             await accountStore.updateUsage(account.alias, windows: windows)
         }
@@ -336,6 +336,7 @@ public actor QuotaResetCoordinator {
                 guard leadTime > 0 && leadTime <= 300 else { return .nothingToReset }
 
                 let usageWindows: [UsageWindow]
+                let usageSequence = await gatewayAccounts?.beginUsageSequence(for: account)
                 do {
                     usageWindows = try await usageService.fetch(accessToken: account.accessToken, accountID: account.accountID)
                 } catch is CancellationError {
@@ -344,7 +345,7 @@ public actor QuotaResetCoordinator {
                     return .networkFailure
                 }
                 guard !usageWindows.isEmpty else { return .nothingToReset }
-                await recordUsage(account, windows: usageWindows)
+                await recordUsage(account, windows: usageWindows, sequence: usageSequence)
                 expiryUsageWindows = usageWindows
                 let benefitNow = clock()
                 let hasBenefit = usageWindows.contains { w in
@@ -386,6 +387,7 @@ public actor QuotaResetCoordinator {
                 guard leadTime > 0 && leadTime <= 300 else { return .nothingToReset }
 
                 let usageWindows: [UsageWindow]
+                let usageSequence = await gatewayAccounts?.beginUsageSequence(for: account)
                 do {
                     usageWindows = try await usageService.fetch(accessToken: account.accessToken, accountID: account.accountID)
                 } catch is CancellationError {
@@ -394,7 +396,7 @@ public actor QuotaResetCoordinator {
                     return .networkFailure
                 }
                 guard !usageWindows.isEmpty else { return .nothingToReset }
-                await recordUsage(account, windows: usageWindows)
+                await recordUsage(account, windows: usageWindows, sequence: usageSequence)
                 expiryUsageWindows = usageWindows
                 let benefitNow = clock()
                 let hasBenefit = usageWindows.contains { w in
@@ -496,8 +498,9 @@ public actor QuotaResetCoordinator {
             if generation == latestRefreshGeneration { statuses[record.alias] = .failed }
             outcome = .failed
         }
+        let usageSequence = await gatewayAccounts?.beginUsageSequence(for: account)
         if let windows = try? await usageService.fetch(accessToken: account.accessToken, accountID: account.accountID) {
-            await recordUsage(account, windows: windows)
+            await recordUsage(account, windows: windows, sequence: usageSequence)
         }
         return outcome
     }
@@ -531,8 +534,9 @@ public actor QuotaResetCoordinator {
         } catch {
             if generation == latestRefreshGeneration { statuses[alias] = .failed }
         }
+        let usageSequence = await gatewayAccounts?.beginUsageSequence(for: account)
         if let windows = try? await usageService.fetch(accessToken: account.accessToken, accountID: account.accountID) {
-            await recordUsage(account, windows: windows)
+            await recordUsage(account, windows: windows, sequence: usageSequence)
         }
         if provedTerminal {
             _ = clearPending(alias: alias)

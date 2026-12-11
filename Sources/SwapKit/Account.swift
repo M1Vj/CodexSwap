@@ -320,6 +320,8 @@ public struct Account: Codable, Sendable, Identifiable, Equatable {
     public var needsLogin: Bool
     public var lastUsedAt: Date?
     public var usage: [UsageWindow]
+    /// Fallback readings for hard caps when a gateway poll omits a window.
+    var retainedCapUsage: [UsageWindow] = []
     /// If set, this account's tokens are owned by CodexBar and read from this managed CODEX_HOME.
     public var managedHomePath: String?
     /// Exact external credential source recorded during an explicit import.
@@ -357,6 +359,7 @@ public struct Account: Codable, Sendable, Identifiable, Equatable {
         needsLogin: Bool = false,
         lastUsedAt: Date? = nil,
         usage: [UsageWindow] = [],
+        retainedCapUsage: [UsageWindow] = [],
         managedHomePath: String? = nil,
         credentialSource: AccountCredentialSource? = nil,
         routingEnabled: Bool = true,
@@ -384,6 +387,7 @@ public struct Account: Codable, Sendable, Identifiable, Equatable {
         self.needsLogin = needsLogin
         self.lastUsedAt = lastUsedAt
         self.usage = usage
+        self.retainedCapUsage = retainedCapUsage
         let resolvedManagedHome = managedHomePath
             ?? (credentialSource?.kind == .managedHome ? credentialSource?.path : nil)
         self.managedHomePath = resolvedManagedHome
@@ -430,6 +434,7 @@ public struct Account: Codable, Sendable, Identifiable, Equatable {
         needsLogin = try c.decodeIfPresent(Bool.self, forKey: .needsLogin) ?? false
         lastUsedAt = try c.decodeIfPresent(Date.self, forKey: .lastUsedAt)
         usage = try c.decodeIfPresent([UsageWindow].self, forKey: .usage) ?? []
+        retainedCapUsage = []
         managedHomePath = try c.decodeIfPresent(String.self, forKey: .managedHomePath)
         let decodedSource = try c.decodeIfPresent(AccountCredentialSource.self, forKey: .credentialSource)
         credentialSource = managedHomePath.map {

@@ -56,6 +56,8 @@ struct SettingsActions {
     var reorderAccountGroups: (_ provider: String, _ orderedGroupIDs: [UUID]) -> Void = { _, _ in }
     var reorderAccountGroupMembers: (_ groupID: UUID, _ orderedMemberKeys: [String]) -> Void = { _, _ in }
     var reorderGatewayProviderAccounts: (_ provider: String, _ orderedMemberKeys: [String]) -> Void = { _, _ in }
+
+    var setWarmDisabledRoutingAccounts: (Bool) -> Void = { _ in }
 }
 
 @MainActor

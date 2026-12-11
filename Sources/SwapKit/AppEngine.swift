@@ -1625,24 +1625,26 @@ public actor AppEngine {
 
     static func quotaWarmupEligible(_ account: Account, settings: Settings) -> Bool {
         !account.isArchived
-            && account.routingEnabled
+            && (account.routingEnabled || settings.warmDisabledRoutingAccounts)
             && !account.isUsageLimitReached
             && !settings.warmupExcludedAccounts.contains(account.id)
             && !settings.warmupExcludedAccounts.contains(account.alias)
             && (account.accountID.isEmpty || !settings.warmupExcludedAccounts.contains(account.accountID))
     }
 
-    /// Automatic warm-up may only spend quota on accounts the user has opted into:
-    /// rotation participants (priority > 0) or automation-enabled accounts. Durable
-    /// exclusions apply to both automatic and manual warm-up.
+    /// Automatic warm-up covers rotation participants, automation-enabled accounts,
+    /// and disabled-routing accounts when the user opts in. Exclusions apply to
+    /// both automatic and manual warm-up.
     static func autoWarmupEligible(_ account: Account, settings: Settings) -> Bool {
         quotaWarmupEligible(account, settings: settings)
-            && (account.priority > 0 || settings.automationAccounts.contains(account.alias))
+            && (account.priority > 0
+                || settings.automationAccounts.contains(account.alias)
+                || (!account.routingEnabled && settings.warmDisabledRoutingAccounts))
     }
 
     static func warmupSkipReason(_ account: Account, settings: Settings, now: Date = Date()) -> String? {
         if account.isArchived { return "archived" }
-        if !account.routingEnabled { return "routing disabled" }
+        if !account.routingEnabled && !settings.warmDisabledRoutingAccounts { return "routing disabled" }
         if settings.warmupExcludedAccounts.contains(account.id)
             || settings.warmupExcludedAccounts.contains(account.alias)
             || (!account.accountID.isEmpty && settings.warmupExcludedAccounts.contains(account.accountID)) {
