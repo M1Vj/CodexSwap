@@ -47,6 +47,19 @@ struct SettingsActions {
     let copyAlphaDelegationMCPSetup: () -> Void
     let installShim: () -> Void
     let uninstallShim: () -> Void
+
+    // MARK: Account groups
+    // Defaults keep every existing `SettingsActions(...)` construction source-compatible
+    // until the app delegate wires the AccountGroups store.
+    var createAccountGroup: (_ name: String, _ provider: String, _ memberKeys: [String]) -> Void = { _, _, _ in }
+    var renameAccountGroup: (_ groupID: UUID, _ name: String) -> Void = { _, _ in }
+    var deleteAccountGroup: (_ groupID: UUID) -> Void = { _ in }
+    var setAccountGroupRouting: (_ groupID: UUID, _ enabled: Bool) -> Void = { _, _ in }
+    var setAccountGroupCollapsed: (_ groupID: UUID, _ collapsed: Bool) -> Void = { _, _ in }
+    var assignAccountToGroup: (_ memberKey: String, _ provider: String, _ groupID: UUID?) -> Void = { _, _, _ in }
+    var reorderAccountGroups: (_ provider: String, _ orderedGroupIDs: [UUID]) -> Void = { _, _ in }
+    var reorderAccountGroupMembers: (_ groupID: UUID, _ orderedMemberKeys: [String]) -> Void = { _, _ in }
+    var reorderGatewayProviderAccounts: (_ provider: String, _ orderedMemberKeys: [String]) -> Void = { _, _ in }
 }
 
 @MainActor
@@ -57,6 +70,10 @@ final class SettingsViewModel: ObservableObject {
     @Published private(set) var alphaDelegationMCPPresentation: AlphaDelegationMCPPresentationState
     @Published var message: String?
     @Published var requestedPane: SettingsPane?
+    /// Persisted account groups for every provider, in priority order (index 0 = top group).
+    @Published private(set) var accountGroups: [AccountGroup] = []
+    /// Provider tab currently shown in Settings → Accounts (lowercased provider id).
+    @Published var selectedAccountsProvider: String = "codex"
 
     let actions: SettingsActions
 
@@ -75,10 +92,21 @@ final class SettingsViewModel: ObservableObject {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.steipete.codexbar") != nil
     }
 
-    func update(snapshot: EngineSnapshot, settings: Settings) {
+    func update(snapshot: EngineSnapshot, settings: Settings, accountGroups: [AccountGroup]? = nil) {
         self.snapshot = snapshot
         self.settings = settings
         self.shimInstalled = ShimManager().isInstalled()
+        if let accountGroups { self.accountGroups = accountGroups }
+    }
+
+    func updateAccountGroups(_ groups: [AccountGroup]) {
+        accountGroups = groups
+    }
+
+    /// Groups for one provider, keeping the persisted priority order.
+    func groups(forProvider provider: String) -> [AccountGroup] {
+        let key = provider.lowercased()
+        return accountGroups.filter { $0.provider == key }
     }
 
     func showMessage(_ value: String) {

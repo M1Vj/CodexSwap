@@ -40,6 +40,128 @@ final class GatewayAccountListPresentationTests: XCTestCase {
         XCTAssertEqual(group?.title, "Codex")
     }
 
+    func testNonCodexAccountsSortByDescendingPriorityThenEmailAndID() {
+        for provider in ["antigravity", "claude"] {
+            let accounts = [
+                account("b", provider: provider, email: "alpha@example.test", priority: 2),
+                account("low", provider: provider, email: "aardvark@example.test"),
+                account("beta", provider: provider, email: "beta@example.test", priority: 2),
+                account("high", provider: provider, email: "zeta@example.test", priority: 9),
+                account("a", provider: provider, email: "Alpha@example.test", priority: 2),
+            ]
+            let sorted = GatewayAccountListPresentation.sortedAccounts(accounts, forProvider: provider)
+            XCTAssertEqual(sorted.map(\.id), ["high", "a", "b", "beta", "low"], provider)
+        }
+    }
+
+    func testTabProvidersKeepOneCodexTabBeforeBuiltInsPluginsAndUnknown() {
+        let accounts = [
+            account("unknown", provider: "unknown"), account("zeta", provider: "zeta-plugin"),
+            account("gravity", provider: "antigravity"), account("gateway-codex", provider: "codex"),
+            account("claude", provider: "claude"), account("alpha", provider: "alpha-plugin"),
+            account("another-codex", provider: "CODEX"), account("another-claude", provider: "CLAUDE"),
+        ]
+        XCTAssertEqual(GatewayAccountListPresentation.tabProviders(codexCount: 3, gatewayAccounts: accounts),
+                       ["codex", "claude", "antigravity", "alpha-plugin", "zeta-plugin", "unknown"])
+        XCTAssertEqual(GatewayAccountListPresentation.tabProviders(codexCount: 0, gatewayAccounts: []), ["codex"])
+    }
+
+    func testGroupSectionsKeepGroupRankAndDisplayOrderWithUngroupedLast() {
+        let groups = [
+            AccountGroup(name: "Primary", provider: "claude", memberKeys: ["a.json", "b.json"]),
+            AccountGroup(name: "Empty", provider: "claude"),
+            AccountGroup(name: "Reserve", provider: "claude", memberKeys: ["c.json"]),
+        ]
+        let accounts = ["x", "c", "b", "a", "y"].map { account($0, provider: "claude") }
+        let sections = AccountGroupSectionPresentation.sections(accounts, key: \.stableGroupKey, groups: groups)
+
+        XCTAssertEqual(sections.map(\.group), [groups[0], groups[1], groups[2], nil])
+        XCTAssertEqual(sections.map(\.rank), [1, 2, 3, nil])
+        XCTAssertEqual(sections.map { $0.items.map(\.id) }, [["b", "a"], [], ["c"], ["x", "y"]])
+        XCTAssertEqual(sections.last?.id, "ungrouped")
+
+        let searchSections = AccountGroupSectionPresentation.sections(
+            accounts, key: \.stableGroupKey, groups: groups, dropEmptyGroups: true
+        )
+        XCTAssertEqual(searchSections.map(\.rank), [1, 3, nil])
+    }
+
+    func testMovingAccountsChangesTheirSectionOrderAndRejectsCrossSectionMoves() throws {
+        let primary = AccountGroup(name: "Primary", provider: "claude", memberKeys: ["a", "b"])
+        let reserve = AccountGroup(name: "Reserve", provider: "claude", memberKeys: ["c"])
+        let sections = AccountGroupSectionPresentation.sections(
+            ["a", "b", "c", "x", "y"], key: { $0 }, groups: [primary, reserve]
+        )
+
+        for (key, delta) in [("a", 1), ("b", -1)] {
+            let move = try XCTUnwrap(AccountGroupSectionPresentation.flattenedOrder(
+                afterMoving: key, by: delta, in: sections, key: { $0 }
+            ))
+            XCTAssertEqual(move.sectionGroupID, primary.id)
+            XCTAssertEqual(move.sectionKeys, ["b", "a"])
+            XCTAssertEqual(move.flattened, ["b", "a", "c", "x", "y"])
+        }
+
+        let ungroupedMove = try XCTUnwrap(AccountGroupSectionPresentation.flattenedOrder(
+            afterMoving: "y", by: -1, in: sections, key: { $0 }
+        ))
+        XCTAssertNil(ungroupedMove.sectionGroupID)
+        XCTAssertEqual(ungroupedMove.sectionKeys, ["y", "x"])
+        XCTAssertEqual(ungroupedMove.flattened, ["a", "b", "c", "y", "x"])
+
+        for (key, delta) in [("b", 1), ("c", -1), ("c", 1), ("x", -1)] {
+            XCTAssertNil(AccountGroupSectionPresentation.flattenedOrder(
+                afterMoving: key, by: delta, in: sections, key: { $0 }
+            ), "\(key) moved by \(delta)")
+        }
+    }
+
+    func testGatewayGroupSectionsExcludeUnmanagedAccountsFromRanking() throws {
+        let first = account("first", provider: "claude")
+        let second = account("second", provider: "claude")
+        let external = account("external", provider: "claude", manageable: false)
+        let paused = AccountGroup(
+            name: "Reserve", provider: "claude",
+            memberKeys: [first.stableGroupKey, external.stableGroupKey, second.stableGroupKey],
+            routingEnabled: false
+        )
+        let (sections, unmanaged) = AccountGroupSectionPresentation.gatewaySections(
+            [first, external, second], groups: [paused]
+        )
+
+        XCTAssertEqual(sections.map { $0.items.map(\.id) }, [[first.id, second.id]])
+        XCTAssertEqual(unmanaged.map(\.id), [external.id])
+        XCTAssertEqual(GatewayAccountListPresentation.mutationDisabledReason(
+            external, settingsLocked: false, lockReason: nil
+        ), GatewayAccountListPresentation.unmanagedHelp)
+        XCTAssertNil(AccountGroupSectionPresentation.flattenedOrder(
+            afterMoving: external.stableGroupKey, by: 1, in: sections, key: \.stableGroupKey
+        ))
+        let move = try XCTUnwrap(AccountGroupSectionPresentation.flattenedOrder(
+            afterMoving: first.stableGroupKey, by: 1, in: sections, key: \.stableGroupKey
+        ))
+        XCTAssertEqual(move.flattened, [second.stableGroupKey, first.stableGroupKey])
+    }
+
+    func testGatewayGroupSectionsKeepOnlyTheReadOnlyBucketWhenAllAccountsAreUnmanaged() {
+        let external = account("external", provider: "claude", manageable: false)
+        let (sections, unmanaged) = AccountGroupSectionPresentation.gatewaySections([external], groups: [])
+
+        XCTAssertTrue(sections.isEmpty)
+        XCTAssertEqual(unmanaged.map(\.id), [external.id])
+    }
+
+    func testRoutingOffLocksOnlyMembersOfThatGroup() {
+        let paused = AccountGroup(name: "Reserve", provider: "claude", memberKeys: ["paused"], routingEnabled: false)
+        let enabled = AccountGroup(name: "Primary", provider: "claude", memberKeys: ["enabled"])
+        let groups = [enabled, paused]
+
+        XCTAssertEqual(AccountGroupSectionPresentation.groupRoutingBlockReason(for: "paused", in: groups),
+                       "Routing is off for group “Reserve”. Turn the group back on to route this account.")
+        XCTAssertNil(AccountGroupSectionPresentation.groupRoutingBlockReason(for: "enabled", in: groups))
+        XCTAssertNil(AccountGroupSectionPresentation.groupRoutingBlockReason(for: "ungrouped", in: groups))
+    }
+
     func testGivenProviderFilterAndSearchWhenGroupingThenOnlyMatchingAccountsRemain() {
         let accounts = [
             account("a", provider: "codex", email: "first@example.test"),

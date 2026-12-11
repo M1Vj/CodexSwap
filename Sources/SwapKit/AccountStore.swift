@@ -1352,14 +1352,28 @@ public actor AccountStore {
     /// Archives every account whose persisted pause/use deadline has passed. The
     /// comparison is inclusive at exactly seven days. A supplied lease set is a
     /// snapshot for this transaction; when omitted, the store's active leases are
-    /// used. Deferred accounts retain their pause timestamp unchanged.
+    /// used. When no protection snapshot is supplied, load the group pauses from
+    /// the account store's support directory. Deferred accounts retain their pause timestamp.
     @discardableResult
-    public func archiveDueAccounts(now: Date? = nil, leasedAliases: Set<String>? = nil) -> [Account] {
+    public func archiveDueAccounts(
+        now: Date? = nil,
+        leasedAliases: Set<String>? = nil,
+        protectedAliases: Set<String>? = nil
+    ) -> [Account] {
         refreshExternalStateIfNeeded()
         let timestamp = now ?? clock()
         let leases = leasedAliases ?? routingLeaseAliases()
+        let groupPausedAliases: Set<String>
+        if let protectedAliases {
+            groupPausedAliases = protectedAliases
+        } else {
+            let groupsURL = AppPaths.accountGroupsFile(supportDir: credentialSupportDirectory)
+            guard let accountGroups = AccountGroupStore(validating: groupsURL) else { return [] }
+            groupPausedAliases = accountGroups.allGroupPausedMemberKeys(provider: "codex")
+        }
         let dueAliases = data.accounts.compactMap { account -> String? in
             guard !leases.contains(account.alias),
+                  !groupPausedAliases.contains(account.alias),
                   let deadline = Self.automaticArchiveDeadline(for: account),
                   timestamp >= deadline else {
                 return nil

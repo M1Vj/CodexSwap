@@ -68,13 +68,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cutoverActive = false
     private var pinToggleTask: Task<Void, Never>?
     private var rankingTask: Task<Void, Never>?
+    private var groupMutationTask: Task<Void, Never>?
+    private var pendingGatewayMemberReorder: (groupID: UUID, orderedMemberKeys: [String])?
     private let mutationLifecycle = EngineMutationLifecycleTracker()
     private var rankingCoalescer = RankingRequestCoalescer()
     private var preparingToTerminate: Bool { mutationLifecycle.preparingToTerminate }
-    private weak var activeRosterView: MenuAccountRosterView?
+    private weak var activeGroupedRosterView: MenuGroupedRosterView?
     private weak var activeRosterItem: NSMenuItem?
     private let activePausedRowContainers = NSHashTable<MenuPausedAccountRowContainer>.weakObjects()
     private var pendingMenuRebuild = false
+    private var selectedMenuProviderID: String = "codex"
     private var snapshotRefreshTask: Task<Void, Never>?
     private var snapshotRefreshCoalescer = SnapshotRefreshCoalescer()
     private var gatewayUsageAutoRefreshTracker = GatewayUsageAutoRefreshTracker()
@@ -105,6 +108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var taskBoardWindowController: TaskBoardWindowController?
     private lazy var usageMonitorViewModel = UsageMonitorViewModel(engine: engine)
     private var collapseStore = MenuAccountCollapseStore()
+    private var groupStore = AccountGroupStore()
     private var hasLoadedAuthoritativeAccountsSnapshot = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -121,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings,
             actions: makeSettingsActions()
         )
+        settingsViewModel.updateAccountGroups(groupStore.groups)
         taskBoardViewModel = TaskBoardViewModel(
             snapshot: latest,
             settings: settings,
@@ -130,7 +135,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.gatewayActiveTracker.observeGatewaySnapshot(self.gateway.snapshot)
             self.gatewayActiveTracker.notePinnedAlias(self.latest.stickyAlias)
-            self.settingsViewModel?.update(snapshot: self.projectedSnapshotForSettings(), settings: self.settings)
+            self.settingsViewModel?.update(
+                snapshot: self.projectedSnapshotForSettings(),
+                settings: self.settings,
+                accountGroups: self.groupStore.groups
+            )
             self.rebuildMenu()
             if self.latest.routingEngine == .gateway && !self.cutoverActive {
                 self.scheduleGatewaySnapshotRefresh()
@@ -249,6 +258,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pinToggleTask = nil
         rankingTask?.cancel()
         rankingTask = nil
+        groupMutationTask?.cancel()
+        groupMutationTask = nil
+        pendingGatewayMemberReorder = nil
         rankingCoalescer.reset()
         gateway.cancelSignInForLifecycle()
         snapshotRefreshTask?.cancel()
@@ -312,6 +324,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pinToggleTask = nil
         rankingTask?.cancel()
         rankingTask = nil
+        groupMutationTask?.cancel()
+        groupMutationTask = nil
+        pendingGatewayMemberReorder = nil
         rankingCoalescer.reset()
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
@@ -402,6 +417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings = currentSettings
             latest = currentSnapshot
             collapseStore.reload()
+            groupStore.reload()
             if !currentSnapshot.accounts.isEmpty {
                 hasLoadedAuthoritativeAccountsSnapshot = true
             }
@@ -421,6 +437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings = currentSettings
         latest = currentSnapshot
         collapseStore.reload()
+        groupStore.reload()
         if !currentSnapshot.accounts.isEmpty {
             hasLoadedAuthoritativeAccountsSnapshot = true
         }
@@ -491,6 +508,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pendingRanking = rankingTask
         pendingRanking?.cancel()
         rankingTask = nil
+        let pendingGroupMutation = groupMutationTask
+        pendingGroupMutation?.cancel()
+        groupMutationTask = nil
+        pendingGatewayMemberReorder = nil
         rankingCoalescer.reset()
         let pendingEngineOps = mutationLifecycle.cancelAndSnapshotForCutover()
         await gateway.pauseForCutover()
@@ -498,6 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         await pendingAutoRefresh?.value
         await pendingPin?.value
         await pendingRanking?.value
+        await pendingGroupMutation?.value
         let blockingErrors = await mutationLifecycle.drainAndCheckCutoverPrecondition(pendingOps: pendingEngineOps)
         if !blockingErrors.isEmpty {
             cutoverActive = false
@@ -815,7 +837,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastObservedGatewayServedCount = latest.servedCount
             refreshGatewayAccountsForActivityIfNeeded()
         }
-        settingsViewModel?.update(snapshot: projectedSnapshotForSettings(), settings: settings)
+        settingsViewModel?.update(
+            snapshot: projectedSnapshotForSettings(),
+            settings: settings,
+            accountGroups: groupStore.groups
+        )
         taskBoardViewModel?.update(snapshot: latest, settings: settings)
         rebuildMenu()
         scheduleGatewayUsageAutoRefreshIfNeeded()
@@ -969,13 +995,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func rebuildMenu() {
         updateStatusIcon()
-        if activeRosterView?.isTrackingPointer == true
+        if activeGroupedRosterView?.isTrackingPointer == true
             || activePausedRowContainers.allObjects.contains(where: \.isTrackingPointer) {
             pendingMenuRebuild = true
             return
         }
         pendingMenuRebuild = false
-        activeRosterView = nil
+        activeGroupedRosterView = nil
         activeRosterItem = nil
         activePausedRowContainers.removeAllObjects()
         menu.removeAllItems()
@@ -1017,18 +1043,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             && !latest.accounts.isEmpty
         if canReconcileCollapseStore {
             collapseStore.reconcile(accounts: latest.accounts)
+            let archivedAliases = Set(archivedAccounts.map(\.alias))
+            if !archivedAliases.isEmpty {
+                groupStore.reconcile(provider: "codex", archivedOrRemovedKeys: archivedAliases)
+            }
         }
 
         menu.addItem(.separator())
-
-        if activeAccounts.isEmpty {
-            let emptyTitle = embeddedRouting
-                ? "No accounts — add one under Providers below"
-                : "No accounts — open Settings to add one"
-            let empty = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            menu.addItem(empty)
-        }
 
         // Rank display order everywhere: priority desc, alias asc for stable ties.
         let rankedAccounts = activeAccounts.sorted {
@@ -1036,9 +1057,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ? $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending
                 : $0.priority > $1.priority
         }
-        // Routing-disabled accounts stay out of the rotation list; they get their own submenu.
-        let activeRoster = rankedAccounts.filter(\.routingEnabled)
-        let pausedRoster = rankedAccounts.filter { !$0.routingEnabled }
+        // Accounts inside a disabled group stay visible inside that group so the user can
+        // toggle the whole group back on directly from the menu; individually paused accounts
+        // outside disabled groups remain in the Paused Accounts submenu.
+        let visibleCodexRoster = rankedAccounts.filter { acc in
+            acc.routingEnabled || groupStore.isMemberInDisabledGroup(acc.alias, provider: "codex")
+        }
+        let pausedRoster = rankedAccounts.filter { acc in
+            !acc.routingEnabled && !groupStore.isMemberInDisabledGroup(acc.alias, provider: "codex")
+        }
         let rosterPolicy = GatewayMenuPresentation.rosterPolicy(
             engine: latest.routingEngine,
             cutoverActive: cutoverActive,
@@ -1047,109 +1074,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             gatewaySnapshot: gateway.snapshot,
             gatewayPhase: gateway.runtime.phase
         )
-        if embeddedRouting, !activeRoster.isEmpty {
-            let caption = NSMenuItem(
-                title: rosterPolicy.caption,
-                action: nil,
-                keyEquivalent: ""
-            )
-            caption.isEnabled = false
-            menu.addItem(caption)
-        }
         let now = Date()
-        if !activeRoster.isEmpty {
-            let allowsReorder = rosterPolicy.isEnabled
-                && activeRoster.count > 1
-                && (!embeddedRouting || !gateway.accountOperationInFlight)
-            let gatewayActive = embeddedRouting
-                ? gatewayActiveTracker.resolve(
-                    roster: activeRoster,
-                    gatewaySnapshot: gateway.snapshot,
-                    pinnedAlias: latest.stickyAlias,
-                    now: now
-                )
-                : GatewayActiveAccountSelection(alias: nil, source: nil)
-            let rosterItems: [MenuRosterItem] = activeRoster.enumerated().map { index, acc in
-                let isRowPinned = acc.alias == latest.stickyAlias
-                let isRowActive = embeddedRouting
-                    ? (acc.alias == gatewayActive.alias)
-                    : (acc.alias == selectionPresentation.displayedAlias)
-                let (displayAlias, planLabel) = MenuAccountPresentation.displayAliasAndPlanBadge(
-                    alias: acc.alias,
-                    planType: acc.planType
-                )
-                let rowSelectionLabel: String
-                if embeddedRouting {
-                    rowSelectionLabel = isRowActive ? gatewayActive.menuSelectionLabel : "Unpinned"
-                } else {
-                    rowSelectionLabel = acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"
+        let rawTabs = GatewayMenuPresentation.providerTabs(
+            codexAccounts: latest.accounts,
+            gatewaySnapshot: gateway.snapshot
+        )
+        let panels = buildMenuProviderPanels(
+            rawTabs: rawTabs,
+            visibleCodexRoster: visibleCodexRoster,
+            activeAliases: activeAliases,
+            embeddedRouting: embeddedRouting,
+            selectionPresentation: selectionPresentation,
+            rosterPolicy: rosterPolicy,
+            now: now
+        )
+        if !panels.isEmpty {
+            let displayProviderID: String
+            if panels.contains(where: { $0.tab.providerID == selectedMenuProviderID }) {
+                displayProviderID = selectedMenuProviderID
+            } else {
+                displayProviderID = panels.first?.tab.providerID ?? "codex"
+                // Only clear the user's preferred provider tab when the gateway is reachable
+                // and the provider truly disappeared; preserve it across transient restarts.
+                if gateway.snapshot.status == .reachable {
+                    selectedMenuProviderID = displayProviderID
                 }
-                let isCollapsed = collapseStore.isCollapsed(
-                    alias: acc.alias,
-                    needsLogin: acc.needsLogin,
-                    windows: acc.usage
-                )
-                let row = MenuAccountRow(
-                    rank: index + 1,
-                    alias: displayAlias,
-                    isActive: isRowActive,
-                    isSticky: isRowPinned,
-                    isEnabled: rosterPolicy.isEnabled,
-                    needsLogin: acc.needsLogin,
-                    isDraining: activeAliases.contains(acc.alias) && latest.drainingAliases.contains(acc.alias),
-                    cooldownUntil: acc.cooldownUntil(now: now),
-                    windows: acc.usage,
-                    costEstimate: acc.usageStats.flatMap {
-                        UsageAnalytics.costAvailability($0) == .complete ? UsageAnalytics.estimatedCost($0) : nil
-                    },
-                    usageLimitSettings: acc.usageLimitSettings,
-                    selectionLabel: rowSelectionLabel,
-                    allowsSingleClick: !embeddedRouting,
-                    disabledReason: rosterPolicy.disabledReason,
-                    showDragHandle: allowsReorder,
-                    planLabel: planLabel,
-                    isCollapsed: isCollapsed,
-                    allowsClickToCollapse: true
-                )
-                return MenuRosterItem(alias: acc.alias, row: row)
             }
-            let rosterView = MenuAccountRosterView(
-                items: rosterItems,
+
+            let groupedRosterView = MenuGroupedRosterView(
+                panels: panels,
+                selectedProviderID: displayProviderID,
                 width: 360,
-                isEnabled: rosterPolicy.isEnabled,
-                allowsReorder: allowsReorder,
-                onSelect: { [weak self] alias in
+                onSelectProvider: { [weak self] providerID in
+                    self?.selectedMenuProviderID = providerID
+                },
+                onSelectCodex: { [weak self] alias in
                     self?.activateAccount(alias)
                 },
-                onDoubleClick: { [weak self] alias in
+                onDoubleClickCodex: { [weak self] alias in
                     self?.togglePinnedAccountFromMenu(alias)
                 },
-                onToggleCollapse: { [weak self] alias, collapsed in
-                    self?.setAccountCollapsedFromMenu(alias, collapsed: collapsed)
+                onToggleAccountCollapse: { [weak self] providerID, memberKey, collapsed in
+                    self?.setAccountCollapsedFromMenu(providerID: providerID, memberKey: memberKey, collapsed: collapsed)
                 },
-                onReorder: { [weak self] orderedAliases in
-                    self?.applyRanking(orderedAliases, fromMenu: true)
+                onToggleGroupCollapse: { [weak self] groupID, collapsed in
+                    self?.setAccountGroupCollapsed(groupID: groupID, collapsed: collapsed, rebuildMenuAfter: false)
+                },
+                onToggleGroupRouting: { [weak self] groupID, enabled in
+                    self?.setAccountGroupRouting(groupID: groupID, enabled: enabled, fromMenu: true)
+                },
+                onToggleGatewayAccountDisabled: { [weak self] memberKey, disabled in
+                    self?.setGatewayAccountDisabledFromMenu(memberKey: memberKey, disabled: disabled)
+                },
+                onReorderGroups: { [weak self] providerID, orderedGroupIDs in
+                    self?.reorderAccountGroups(provider: providerID, orderedGroupIDs: orderedGroupIDs, fromMenu: true)
+                },
+                onApplySectionOrder: { [weak self] providerID, sections in
+                    self?.applyGroupedSectionOrder(provider: providerID, sections: sections, fromMenu: true)
                 }
             )
-            rosterView.onDragStateChanged = { [weak self] dragging in
+            groupedRosterView.onDragStateChanged = { [weak self] dragging in
                 guard let self, !dragging, self.pendingMenuRebuild else { return }
                 self.rebuildMenu()
             }
-            rosterView.onPointerTrackingEnded = { [weak self] in
+            groupedRosterView.onPointerTrackingEnded = { [weak self] in
                 guard let self, self.pendingMenuRebuild else { return }
                 self.rebuildMenu()
             }
-            activeRosterView = rosterView
+            activeGroupedRosterView = groupedRosterView
             let rosterItem = NSMenuItem(
                 title: "Accounts",
-                action: #selector(MenuAccountRosterView.selectFromMenu(_:)),
+                action: #selector(MenuGroupedRosterView.selectFromMenu(_:)),
                 keyEquivalent: ""
             )
-            rosterItem.target = rosterView
-            rosterItem.view = rosterView
-            rosterItem.isEnabled = rosterPolicy.isEnabled
+            rosterItem.target = groupedRosterView
+            rosterItem.view = groupedRosterView
+            rosterItem.isEnabled = rosterPolicy.isEnabled || panels.count > 1
             activeRosterItem = rosterItem
             menu.addItem(rosterItem)
+        } else if activeAccounts.isEmpty {
+            let emptyTitle = embeddedRouting
+                ? "No accounts — add one under Providers below"
+                : "No accounts — open Settings to add one"
+            let empty = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
         }
 
         if !pausedRoster.isEmpty {
@@ -1212,7 +1221,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             phase: gateway.runtime.phase,
             engine: latest.routingEngine,
             settingsLocked: gateway.cutoverSettingsLocked
-        ).append(to: menu, model: gateway) { [weak self] action in
+        ).append(
+            to: menu,
+            model: gateway,
+            includeAccountRows: gateway.snapshot.status != .reachable
+        ) { [weak self] action in
             self?.performProvidersRecovery(action)
         }
         menu.addItem(.separator())
@@ -1236,6 +1249,288 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.keyEquivalentModifierMask = [.command]
         menu.addItem(quitItem)
         MenuAccountPresentation.synchronizeCustomViewWidths(in: menu)
+    }
+
+    private func buildMenuProviderPanels(
+        rawTabs: [(providerID: String, title: String, totalCount: Int, activeCount: Int)],
+        visibleCodexRoster: [Account],
+        activeAliases: Set<String>,
+        embeddedRouting: Bool,
+        selectionPresentation: AccountMenuSelectionPresentation,
+        rosterPolicy: EmbeddedMenuRosterPolicy,
+        now: Date
+    ) -> [MenuProviderPanelData] {
+        var panels: [MenuProviderPanelData] = []
+        let gatewayReachable = gateway.snapshot.status == .reachable
+        let gatewayAccounts = gatewayReachable ? gateway.snapshot.accounts : []
+
+        for raw in rawTabs {
+            let tab = MenuProviderTab(
+                providerID: raw.providerID,
+                title: raw.title,
+                accountCount: raw.totalCount,
+                activeCount: raw.activeCount
+            )
+            if raw.providerID == "codex" {
+                let codexGroups = groupStore.groups(forProvider: "codex")
+                let allowsReorder = rosterPolicy.isEnabled
+                    && (visibleCodexRoster.count > 1 || codexGroups.count > 1 || (!codexGroups.isEmpty && !visibleCodexRoster.isEmpty))
+                    && (!embeddedRouting || !gateway.accountOperationInFlight)
+                let gatewayActive = embeddedRouting
+                    ? gatewayActiveTracker.resolve(
+                        roster: visibleCodexRoster.filter(\.routingEnabled),
+                        gatewaySnapshot: gateway.snapshot,
+                        pinnedAlias: latest.stickyAlias,
+                        now: now
+                    )
+                    : GatewayActiveAccountSelection(alias: nil, source: nil)
+
+                let makeCodexEntry: (Account, Bool) -> MenuRosterEntry = { [self] acc, groupRoutingEnabled in
+                    let isRowPinned = acc.alias == latest.stickyAlias
+                    let isRowActive = groupRoutingEnabled && (embeddedRouting
+                        ? (acc.alias == gatewayActive.alias)
+                        : (acc.alias == selectionPresentation.displayedAlias))
+                    let (displayAlias, planLabel) = MenuAccountPresentation.displayAliasAndPlanBadge(
+                        alias: acc.alias,
+                        planType: acc.planType
+                    )
+                    let rowSelectionLabel: String
+                    if embeddedRouting {
+                        rowSelectionLabel = isRowActive ? gatewayActive.menuSelectionLabel : "Unpinned"
+                    } else {
+                        rowSelectionLabel = acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"
+                    }
+                    let isCollapsed = collapseStore.isCollapsed(
+                        alias: acc.alias,
+                        needsLogin: acc.needsLogin,
+                        windows: acc.usage
+                    )
+                    let rowEnabled = rosterPolicy.isEnabled && groupRoutingEnabled
+                    let row = MenuAccountRow(
+                        rank: 1,
+                        alias: displayAlias,
+                        isActive: isRowActive,
+                        isSticky: isRowPinned,
+                        isEnabled: rowEnabled,
+                        needsLogin: acc.needsLogin,
+                        isDraining: activeAliases.contains(acc.alias) && latest.drainingAliases.contains(acc.alias),
+                        cooldownUntil: acc.cooldownUntil(now: now),
+                        windows: acc.usage,
+                        costEstimate: acc.usageStats.flatMap {
+                            UsageAnalytics.costAvailability($0) == .complete ? UsageAnalytics.estimatedCost($0) : nil
+                        },
+                        usageLimitSettings: acc.usageLimitSettings,
+                        selectionLabel: rowSelectionLabel,
+                        allowsSingleClick: !embeddedRouting,
+                        disabledReason: groupRoutingEnabled ? rosterPolicy.disabledReason : "Group routing is off",
+                        showDragHandle: allowsReorder,
+                        planLabel: planLabel,
+                        isCollapsed: isCollapsed,
+                        allowsClickToCollapse: true
+                    )
+                    return .codex(alias: acc.alias, row: row)
+                }
+
+                var sections: [MenuRosterGroupSection] = []
+                let accountsByAlias = Dictionary(uniqueKeysWithValues: visibleCodexRoster.map { ($0.alias, $0) })
+                var assigned = Set<String>()
+                for group in codexGroups {
+                    let members = group.memberKeys.compactMap { accountsByAlias[$0] }
+                    for member in members { assigned.insert(member.alias) }
+                    sections.append(MenuRosterGroupSection(
+                        groupID: group.id,
+                        name: group.name,
+                        routingEnabled: group.routingEnabled,
+                        isCollapsed: group.isCollapsed,
+                        entries: members.map { makeCodexEntry($0, group.routingEnabled) },
+                        showHeader: true
+                    ))
+                }
+                let ungrouped = visibleCodexRoster.filter { !assigned.contains($0.alias) }
+                var ungroupedEntries = ungrouped.map { makeCodexEntry($0, true) }
+                if gatewayReachable {
+                    let gatewayCodex = GatewayAccountListPresentation.sortedAccounts(
+                        gatewayAccounts.filter { $0.provider.lowercased() == "codex" },
+                        forProvider: "codex"
+                    )
+                    if !gatewayCodex.isEmpty {
+                        let linkedIDs = Set(latest.accounts.compactMap {
+                            SettingsPresentation.matchGatewayAccount(for: $0, in: gatewayCodex)?.id
+                        })
+                        let unmatched = gatewayCodex.filter { !linkedIDs.contains($0.id) }
+                        for account in unmatched {
+                            let memberKey = account.stableGroupKey
+                            let displayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(account, among: gatewayCodex)
+                            let status = GatewayAccountListPresentation.rowStatus(account, now: now)
+                            let quota = GatewayMenuPresentation.quotaSummary(account, now: now)
+                            let windows = GatewayMenuPresentation.usageWindows(for: account, now: now)
+                            let collapseKey = Self.gatewayCollapseKey(providerID: "codex", memberKey: memberKey)
+                            let isCollapsed = collapseStore.isCollapsed(alias: collapseKey, needsLogin: false, windows: [])
+                            let row = MenuGatewayAccountRow(
+                                rank: 1,
+                                memberKey: memberKey,
+                                displayIdentity: displayIdentity,
+                                planLabel: GatewayAccountListPresentation.planBadge(account),
+                                providerName: "Codex",
+                                isDisabled: account.disabled == true,
+                                isDisabledByGroup: false,
+                                canManage: account.canManage,
+                                isEnabled: gateway.canEditRouting && !gateway.accountOperationInFlight,
+                                statusText: status.text,
+                                statusSymbol: status.systemImage,
+                                statusTone: status.tone,
+                                countsText: GatewayMenuPresentation.compactCounts(account),
+                                freshnessText: quota.freshness,
+                                observedPercent: quota.percent,
+                                windows: windows,
+                                showDragHandle: false,
+                                isRankable: false,
+                                isDragging: false,
+                                isCollapsed: isCollapsed,
+                                disabledReason: rosterPolicy.disabledReason
+                            )
+                            ungroupedEntries.append(.gateway(memberKey: memberKey, row: row))
+                        }
+                    }
+                }
+                if !ungroupedEntries.isEmpty || (!codexGroups.isEmpty && allowsReorder) {
+                    sections.append(MenuRosterGroupSection(
+                        groupID: nil,
+                        name: "Ungrouped",
+                        routingEnabled: true,
+                        isCollapsed: false,
+                        entries: ungroupedEntries,
+                        showHeader: !codexGroups.isEmpty
+                    ))
+                }
+                let renumbered = MenuGroupedRosterModel.renumbered(sections)
+                let caption: String?
+                if !embeddedRouting {
+                    caption = codexGroups.isEmpty ? nil : "Click group to collapse · drag to rank."
+                } else if !visibleCodexRoster.isEmpty || !codexGroups.isEmpty {
+                    caption = codexGroups.isEmpty
+                        ? rosterPolicy.caption
+                        : (rosterPolicy.isEnabled ? "Click group or row to collapse · drag to rank · double-click to pin." : rosterPolicy.caption)
+                } else {
+                    caption = nil
+                }
+                let emptyMessage = embeddedRouting
+                    ? "No Codex accounts — add one under Providers below."
+                    : "No Codex accounts — open Settings to add one."
+                panels.append(MenuProviderPanelData(
+                    tab: tab,
+                    caption: caption,
+                    isEnabled: rosterPolicy.isEnabled,
+                    allowsReorder: allowsReorder,
+                    disabledReason: rosterPolicy.disabledReason,
+                    sections: renumbered,
+                    emptyMessage: emptyMessage
+                ))
+            } else {
+                let providerAccounts = GatewayAccountListPresentation.sortedAccounts(
+                    gatewayAccounts.filter { $0.provider.lowercased() == raw.providerID },
+                    forProvider: raw.providerID
+                )
+                let providerGroups = groupStore.groups(forProvider: raw.providerID)
+                let providerEnabled = gateway.canEditRouting && gatewayReachable && !gateway.accountOperationInFlight
+                let providerDisabledReason: String?
+                if !gateway.canEditRouting {
+                    providerDisabledReason = gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+                } else if !gatewayReachable {
+                    providerDisabledReason = "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
+                } else if gateway.accountOperationInFlight {
+                    providerDisabledReason = gateway.accountOperationSummary ?? "Another account change is still running."
+                } else {
+                    providerDisabledReason = nil
+                }
+                let managedCount = providerAccounts.filter(\.canManage).count
+                let allowsReorder = providerEnabled
+                    && (managedCount > 1 || providerGroups.count > 1 || (!providerGroups.isEmpty && managedCount > 0))
+                let providerName = GatewayMenuPresentation.providerName(raw.providerID)
+
+                let makeGatewayEntry: (GatewayAccount, Bool) -> MenuRosterEntry = { [self] account, groupRoutingEnabled in
+                    let memberKey = account.stableGroupKey
+                    let displayIdentity = GatewayAccountListPresentation.disambiguatedIdentity(account, among: providerAccounts)
+                    let status = GatewayAccountListPresentation.rowStatus(account, now: now)
+                    let quota = GatewayMenuPresentation.quotaSummary(account, now: now)
+                    let windows = GatewayMenuPresentation.usageWindows(for: account, now: now)
+                    let collapseKey = Self.gatewayCollapseKey(providerID: raw.providerID, memberKey: memberKey)
+                    let isCollapsed = collapseStore.isCollapsed(alias: collapseKey, needsLogin: false, windows: [])
+                    let row = MenuGatewayAccountRow(
+                        rank: 1,
+                        memberKey: memberKey,
+                        displayIdentity: displayIdentity,
+                        planLabel: GatewayAccountListPresentation.planBadge(account),
+                        providerName: providerName,
+                        isDisabled: account.disabled == true,
+                        isDisabledByGroup: !groupRoutingEnabled,
+                        canManage: account.canManage,
+                        isEnabled: providerEnabled,
+                        statusText: status.text,
+                        statusSymbol: status.systemImage,
+                        statusTone: status.tone,
+                        countsText: GatewayMenuPresentation.compactCounts(account),
+                        freshnessText: quota.freshness,
+                        observedPercent: quota.percent,
+                        windows: windows,
+                        showDragHandle: allowsReorder && account.canManage,
+                        isDragging: false,
+                        isCollapsed: isCollapsed,
+                        disabledReason: groupRoutingEnabled ? providerDisabledReason : "Group routing is off"
+                    )
+                    return .gateway(memberKey: memberKey, row: row)
+                }
+
+                var sections: [MenuRosterGroupSection] = []
+                let managedByKey = Dictionary(
+                    providerAccounts.filter(\.canManage).map { ($0.stableGroupKey, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                var assigned = Set<String>()
+                for group in providerGroups {
+                    let members = group.memberKeys.compactMap { managedByKey[$0] }
+                    for member in members { assigned.insert(member.stableGroupKey) }
+                    sections.append(MenuRosterGroupSection(
+                        groupID: group.id,
+                        name: group.name,
+                        routingEnabled: group.routingEnabled,
+                        isCollapsed: group.isCollapsed,
+                        entries: members.map { makeGatewayEntry($0, group.routingEnabled) },
+                        showHeader: true
+                    ))
+                }
+                let ungrouped = providerAccounts.filter { !assigned.contains($0.stableGroupKey) }
+                if !ungrouped.isEmpty || (!providerGroups.isEmpty && allowsReorder) {
+                    sections.append(MenuRosterGroupSection(
+                        groupID: nil,
+                        name: "Ungrouped",
+                        routingEnabled: true,
+                        isCollapsed: false,
+                        entries: ungrouped.map { makeGatewayEntry($0, true) },
+                        showHeader: !providerGroups.isEmpty
+                    ))
+                }
+                let renumbered = MenuGroupedRosterModel.renumbered(sections)
+                let caption = providerDisabledReason
+                    ?? (providerGroups.isEmpty
+                        ? "Drag to rank · click row to collapse · click pill to toggle."
+                        : "Click group to collapse · drag to rank · click pill to toggle.")
+                panels.append(MenuProviderPanelData(
+                    tab: tab,
+                    caption: caption,
+                    isEnabled: providerEnabled,
+                    allowsReorder: allowsReorder,
+                    disabledReason: providerDisabledReason,
+                    sections: renumbered,
+                    emptyMessage: "No \(providerName) accounts — add one under Providers below."
+                ))
+            }
+        }
+        return panels
+    }
+
+    private static func gatewayCollapseKey(providerID: String, memberKey: String) -> String {
+        "provider:\(providerID.lowercased()):\(memberKey)"
     }
 
     private func performProvidersRecovery(_ action: ProvidersRecoveryAction) {
@@ -1285,7 +1580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.reorderRank(alias, toIndex: toIndex)
             },
             applyRanking: { [weak self] order in
-                self?.applyRanking(order, fromMenu: false)
+                self?.applySettingsRanking(order)
             },
             setAccountRouting: { [weak self] alias, enabled in
                 Task { @MainActor [weak self] in
@@ -1340,6 +1635,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     _ = await self.engine.archiveAccount(alias: alias, confirmed: true)
+                    self.groupStore.removeMember(alias, provider: "codex")
+                    self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
                     await self.refreshSnapshot()
                 }
             },
@@ -1380,7 +1677,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refreshAlphaDelegationMCP: { [weak self] in self?.refreshAlphaDelegationMCP() },
             copyAlphaDelegationMCPSetup: { [weak self] in self?.copyAlphaDelegationMCPSetup() },
             installShim: { [weak self] in self?.setShimInstalled(true) },
-            uninstallShim: { [weak self] in self?.setShimInstalled(false) }
+            uninstallShim: { [weak self] in self?.setShimInstalled(false) },
+            createAccountGroup: { [weak self] name, provider, memberKeys in
+                self?.createAccountGroup(name: name, provider: provider, memberKeys: memberKeys)
+            },
+            renameAccountGroup: { [weak self] groupID, name in
+                self?.renameAccountGroup(groupID: groupID, name: name)
+            },
+            deleteAccountGroup: { [weak self] groupID in
+                self?.deleteAccountGroup(groupID: groupID)
+            },
+            setAccountGroupRouting: { [weak self] groupID, enabled in
+                self?.setAccountGroupRouting(groupID: groupID, enabled: enabled, fromMenu: false)
+            },
+            setAccountGroupCollapsed: { [weak self] groupID, collapsed in
+                self?.setAccountGroupCollapsed(groupID: groupID, collapsed: collapsed, rebuildMenuAfter: true)
+            },
+            assignAccountToGroup: { [weak self] memberKey, provider, groupID in
+                self?.assignAccountToGroup(memberKey: memberKey, provider: provider, groupID: groupID)
+            },
+            reorderAccountGroups: { [weak self] provider, orderedGroupIDs in
+                self?.reorderAccountGroups(provider: provider, orderedGroupIDs: orderedGroupIDs, fromMenu: false)
+            },
+            reorderAccountGroupMembers: { [weak self] groupID, orderedMemberKeys in
+                self?.reorderAccountGroupMembers(groupID: groupID, orderedMemberKeys: orderedMemberKeys)
+            },
+            reorderGatewayProviderAccounts: { [weak self] provider, orderedMemberKeys in
+                self?.reorderGatewayProviderAccounts(provider: provider, orderedMemberKeys: orderedMemberKeys)
+            }
         )
     }
 
@@ -1681,7 +2005,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               !mutationLifecycle.hasInFlightOperation,
               !mutationLifecycle.hasUnresolvedRecoveryErrors else { return }
         let expectedEngine = latest.routingEngine
-        let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil || mutationLifecycle.hasInFlightOperation)
+        let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil || groupMutationTask != nil || mutationLifecycle.hasInFlightOperation)
         guard gate.canBegin(
             engine: expectedEngine,
             cutoverActive: cutoverActive,
@@ -1720,17 +2044,705 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func setAccountCollapsedFromMenu(_ alias: String, collapsed: Bool) {
-        guard let account = latest.accounts.first(where: { $0.alias == alias && !$0.isArchived }) else {
-            return
+    private func setAccountCollapsedFromMenu(providerID: String, memberKey: String, collapsed: Bool) {
+        let normalizedProvider = providerID.lowercased()
+        let commitCollapse: () -> Void
+        if normalizedProvider == "codex" {
+            if let account = latest.accounts.first(where: { $0.alias == memberKey && !$0.isArchived }) {
+                commitCollapse = { [self] in
+                    collapseStore.setCollapsed(collapsed, for: memberKey, needsLogin: account.needsLogin, windows: account.usage)
+                }
+            } else if gateway.snapshot.accounts.contains(where: {
+                $0.provider.lowercased() == "codex" && $0.stableGroupKey == memberKey
+            }) {
+                let key = Self.gatewayCollapseKey(providerID: "codex", memberKey: memberKey)
+                commitCollapse = { [self] in
+                    collapseStore.setCollapsed(collapsed, for: key, needsLogin: false, windows: [])
+                }
+            } else {
+                return
+            }
+        } else {
+            let key = Self.gatewayCollapseKey(providerID: normalizedProvider, memberKey: memberKey)
+            commitCollapse = { [self] in
+                collapseStore.setCollapsed(collapsed, for: key, needsLogin: false, windows: [])
+            }
         }
         if let rosterItem = activeRosterItem, menu.items.contains(where: { $0 === rosterItem }) {
             menu.itemChanged(rosterItem)
             menu.update()
-            collapseStore.setCollapsed(collapsed, for: alias, needsLogin: account.needsLogin, windows: account.usage)
+            commitCollapse()
         } else {
-            collapseStore.setCollapsed(collapsed, for: alias, needsLogin: account.needsLogin, windows: account.usage)
+            commitCollapse()
             rebuildMenu()
+        }
+    }
+
+    // MARK: - Account Groups & Multi-Provider Routing
+
+    private func groupRoutingPreflightReason(forProvider provider: String) -> String? {
+        if preparingToTerminate {
+            return "CodexSwap is shutting down."
+        }
+        if cutoverActive {
+            return CutoverPresentation.switchingLockReason
+        }
+        if mutationLifecycle.hasUnresolvedRecoveryErrors {
+            return "Resolve the pending routing recovery check before changing account groups."
+        }
+        if groupMutationTask != nil || mutationLifecycle.hasInFlightOperation {
+            return "Another routing change is still running."
+        }
+        let normalized = provider.lowercased()
+        let needsGateway = normalized != "codex" || latest.routingEngine == .gateway
+        if needsGateway {
+            if !gateway.canEditRouting {
+                return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+            }
+            if gateway.snapshot.status != .reachable {
+                return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
+            }
+            if gateway.accountOperationInFlight {
+                return gateway.accountOperationSummary ?? "Another account change is still running."
+            }
+        }
+        return nil
+    }
+
+    private func applySettingsRanking(_ orderedAliases: [String]) {
+        let codexGroups = groupStore.groups(forProvider: "codex")
+        guard !codexGroups.isEmpty else {
+            applyRanking(orderedAliases, fromMenu: false)
+            return
+        }
+        if let reason = groupRoutingPreflightReason(forProvider: "codex") {
+            presentMessage(reason)
+            return
+        }
+        let rankByAlias = Dictionary(
+            orderedAliases.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var preview = groupStore.previewCopy()
+        var reorderedByGroup: [(UUID, [String])] = []
+        for group in codexGroups {
+            let reorderedMembers = group.memberKeys.sorted { lhs, rhs in
+                let lhsRank = rankByAlias[lhs] ?? Int.max
+                let rhsRank = rankByAlias[rhs] ?? Int.max
+                return lhsRank < rhsRank
+            }
+            if reorderedMembers != group.memberKeys {
+                preview.reorderMembers(orderedMemberKeys: reorderedMembers, inGroupID: group.id)
+                reorderedByGroup.append((group.id, reorderedMembers))
+            }
+        }
+        let flattened = preview.flattenedPriorityOrder(provider: "codex", allMemberKeys: orderedAliases)
+        executeGroupBackendTransaction(
+            delta: .empty,
+            provider: "codex",
+            fromMenu: false,
+            priorityOrder: flattened,
+            commit: { [weak self] in
+                guard let self else { return false }
+                let batch = reorderedByGroup.map { (groupID: $0.0, orderedMemberKeys: $0.1) }
+                self.groupStore.reorderMembersBatch(batch)
+                guard self.groupStore.lastWriteSucceeded else { return false }
+                self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                return true
+            }
+        )
+    }
+
+    private func currentlyEnabledKeys(forProvider provider: String) -> Set<String> {
+        let normalized = provider.lowercased()
+        if normalized == "codex" {
+            return Set(AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
+                .filter(\.routingEnabled)
+                .map(\.alias))
+        }
+        guard gateway.snapshot.status == .reachable else { return [] }
+        return Set(gateway.snapshot.accounts
+            .filter { $0.provider.lowercased() == normalized && $0.canManage && $0.disabled != true }
+            .map(\.stableGroupKey))
+    }
+
+    private func allMemberKeys(forProvider provider: String) -> [String] {
+        let normalized = provider.lowercased()
+        if normalized == "codex" {
+            return AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
+                .sorted {
+                    $0.priority == $1.priority
+                        ? $0.alias.localizedCaseInsensitiveCompare($1.alias) == .orderedAscending
+                        : $0.priority > $1.priority
+                }
+                .map(\.alias)
+        }
+        guard gateway.snapshot.status == .reachable else { return [] }
+        return GatewayAccountListPresentation.sortedAccounts(
+            gateway.snapshot.accounts.filter { $0.provider.lowercased() == normalized && $0.canManage },
+            forProvider: normalized
+        ).map(\.stableGroupKey)
+    }
+
+    /// Backend-first group transaction: executes backend routing and priority writes while
+    /// `groupStore` on disk retains its prior authoritative state (preserving archival
+    /// protection and concurrent non-routing edits like renames/collapses), then commits
+    /// `groupStore` inside the tracked lifecycle operation immediately after backend writes
+    /// succeed so cutover or quit can never split backend state from group metadata.
+    private func executeGroupBackendTransaction(
+        delta: AccountGroupRoutingDelta,
+        provider: String,
+        fromMenu: Bool,
+        priorityOrder: [String]?,
+        commit: @escaping @MainActor @Sendable () -> Bool
+    ) {
+        let normalized = provider.lowercased()
+        let hasDelta = !delta.membersToDisable.isEmpty || !delta.membersToEnable.isEmpty
+        let targetOrder = priorityOrder ?? []
+        let hasPriority = !targetOrder.isEmpty
+        guard hasDelta || hasPriority else {
+            if !commit() {
+                let message = "Couldn’t save account group changes."
+                if fromMenu {
+                    showMenuActionError(title: "Couldn’t save account group", message: message)
+                } else {
+                    presentMessage(message)
+                }
+            }
+            if !fromMenu { rebuildMenu() }
+            return
+        }
+
+        if normalized == "codex" {
+            let expectedEngine = latest.routingEngine
+            let engine = self.engine
+            let previousCodexOrder = allMemberKeys(forProvider: "codex")
+            groupMutationTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.groupMutationTask = nil }
+                guard let op = self.mutationLifecycle.launch(
+                    cutoverActive: self.cutoverActive,
+                    operation: {
+                        var disabledApplied: [String] = []
+                        var enabledApplied: [String] = []
+                        var attemptedDisable: String?
+                        var attemptedEnable: String?
+                        var attemptedRanking = false
+                        var failure: String?
+
+                        for alias in delta.membersToDisable {
+                            if Task.isCancelled {
+                                failure = CutoverPresentation.switchingLockReason
+                                break
+                            }
+                            attemptedDisable = alias
+                            let error = await engine.setAccountRouting(alias, enabled: false, expectedEngine: expectedEngine)
+                            if let error {
+                                failure = error
+                                break
+                            }
+                            attemptedDisable = nil
+                            disabledApplied.append(alias)
+                            if Task.isCancelled {
+                                failure = CutoverPresentation.switchingLockReason
+                                break
+                            }
+                        }
+                        if failure == nil {
+                            for alias in delta.membersToEnable {
+                                if Task.isCancelled {
+                                    failure = CutoverPresentation.switchingLockReason
+                                    break
+                                }
+                                attemptedEnable = alias
+                                let error = await engine.setAccountRouting(alias, enabled: true, expectedEngine: expectedEngine)
+                                if let error {
+                                    failure = error
+                                    break
+                                }
+                                attemptedEnable = nil
+                                enabledApplied.append(alias)
+                                if Task.isCancelled {
+                                    failure = CutoverPresentation.switchingLockReason
+                                    break
+                                }
+                            }
+                        }
+                        if failure == nil, !targetOrder.isEmpty {
+                            if Task.isCancelled {
+                                failure = CutoverPresentation.switchingLockReason
+                            } else {
+                                attemptedRanking = true
+                                let error = await engine.applyRanking(targetOrder, expectedEngine: expectedEngine)
+                                if let error {
+                                    failure = error
+                                } else if Task.isCancelled {
+                                    failure = CutoverPresentation.switchingLockReason
+                                }
+                            }
+                        }
+                        if failure == nil, !Task.isCancelled {
+                            let committed = await MainActor.run { [weak self] () -> Bool? in
+                                guard let self,
+                                      self.latest.routingEngine == expectedEngine,
+                                      !self.cutoverActive,
+                                      !self.preparingToTerminate else {
+                                    return nil
+                                }
+                                return commit()
+                            }
+                            if committed == true {
+                                return nil
+                            }
+                            failure = committed == false
+                                ? "Couldn’t save account group changes."
+                                : CutoverPresentation.switchingLockReason
+                        }
+                        // Run compensation detached so cancellation of the outer task does not
+                        // abort rollback calls; include attempted writes whose response may
+                        // have failed after taking effect, and restore prior Codex ranking.
+                        let enablesToRestore = enabledApplied + (attemptedEnable.map { [$0] } ?? [])
+                        let disablesToRestore = disabledApplied + (attemptedDisable.map { [$0] } ?? [])
+                        let shouldRestoreRanking = attemptedRanking && !previousCodexOrder.isEmpty
+                        let rollbackFailed = await Task.detached { [enablesToRestore, disablesToRestore, shouldRestoreRanking, previousCodexOrder] in
+                            var failed = false
+                            if shouldRestoreRanking {
+                                if await engine.applyRanking(previousCodexOrder, expectedEngine: expectedEngine) != nil {
+                                    failed = true
+                                }
+                            }
+                            for alias in enablesToRestore.reversed() {
+                                if await engine.setAccountRouting(alias, enabled: false, expectedEngine: expectedEngine) != nil {
+                                    failed = true
+                                }
+                            }
+                            for alias in disablesToRestore.reversed() {
+                                if await engine.setAccountRouting(alias, enabled: true, expectedEngine: expectedEngine) != nil {
+                                    failed = true
+                                }
+                            }
+                            return failed
+                        }.value
+                        let resolvedFailure = failure ?? CutoverPresentation.switchingLockReason
+                        if rollbackFailed {
+                            return "\(resolvedFailure) Some routing changes could not be rolled back; refresh accounts to verify state."
+                        }
+                        return resolvedFailure
+                    }
+                ) else {
+                    self.rebuildMenu()
+                    return
+                }
+                let errorMessage = await op.task.value
+                self.mutationLifecycle.claimFinishedOperation(op, errorMessage: errorMessage)
+                guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else {
+                    self.rebuildMenu()
+                    return
+                }
+                if let errorMessage {
+                    await self.reconcileAuthoritativeStateAfterRecoveryFailure()
+                    self.rebuildMenu()
+                    if fromMenu {
+                        self.showMenuActionError(title: "Couldn’t update Codex group routing", message: errorMessage)
+                    } else {
+                        self.presentMessage("Couldn’t update Codex group routing: \(errorMessage)")
+                    }
+                } else {
+                    if expectedEngine == .gateway || self.latest.routingEngine == .gateway {
+                        self.gatewayActiveTracker.clearObservedActivity()
+                    }
+                    await self.refreshSnapshot()
+                    if expectedEngine == .gateway || self.latest.routingEngine == .gateway {
+                        self.gateway.refreshGatewayAccounts()
+                    }
+                }
+            }
+            return
+        }
+
+        let providerAccounts = gateway.snapshot.accounts.filter { $0.provider.lowercased() == normalized && $0.canManage }
+        let byKey = Dictionary(providerAccounts.map { ($0.stableGroupKey, $0) }, uniquingKeysWith: { first, _ in first })
+        let toDisable = delta.membersToDisable.compactMap { byKey[$0] }
+        let toEnable = delta.membersToEnable.compactMap { byKey[$0] }
+        let rankedAccounts = targetOrder.compactMap { byKey[$0] }
+        guard !toDisable.isEmpty || !toEnable.isEmpty || !rankedAccounts.isEmpty else {
+            if !commit() {
+                let message = "Couldn’t save account group changes."
+                if fromMenu {
+                    showMenuActionError(title: "Couldn’t save account group", message: message)
+                } else {
+                    presentMessage(message)
+                }
+            }
+            if !fromMenu { rebuildMenu() }
+            return
+        }
+        groupMutationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.groupMutationTask = nil }
+            guard let op = self.mutationLifecycle.launch(
+                cutoverActive: self.cutoverActive,
+                operation: { [weak self] in
+                    guard let self else { return nil }
+                    return await MainActor.run { self.gateway }.applyGatewayGroupMutation(
+                        disable: toDisable,
+                        enable: toEnable,
+                        rankedAccounts: rankedAccounts,
+                        commit: commit
+                    )
+                }
+            ) else {
+                self.rebuildMenu()
+                return
+            }
+            let errorMessage = await op.task.value
+            self.mutationLifecycle.claimFinishedOperation(op, errorMessage: errorMessage)
+            guard !Task.isCancelled, !self.preparingToTerminate else {
+                self.rebuildMenu()
+                return
+            }
+            self.rebuildMenu()
+            if let errorMessage {
+                let providerName = GatewayMenuPresentation.providerName(normalized)
+                if fromMenu {
+                    self.showMenuActionError(title: "Couldn’t update \(providerName) group", message: errorMessage)
+                } else {
+                    self.presentMessage("Couldn’t update \(providerName) group: \(errorMessage)")
+                }
+            }
+        }
+    }
+
+    private func createAccountGroup(name: String, provider: String, memberKeys: [String]) {
+        let normalized = provider.lowercased()
+        if !memberKeys.isEmpty, let reason = groupRoutingPreflightReason(forProvider: normalized) {
+            presentMessage(reason)
+            return
+        }
+        let validSet = Set(allMemberKeys(forProvider: normalized))
+        let staleKeys = memberKeys.filter { !validSet.contains($0) }
+        if !staleKeys.isEmpty {
+            presentMessage("One or more selected accounts are no longer available or managed. Refresh accounts and try again.")
+            return
+        }
+        let enabledKeys = currentlyEnabledKeys(forProvider: normalized)
+        var preview = groupStore.previewCopy()
+        guard let staged = preview.createGroup(
+            name: name,
+            provider: normalized,
+            memberKeys: memberKeys,
+            routingEnabled: true,
+            currentlyEnabledMemberKeys: enabledKeys
+        ) else {
+            return
+        }
+        let flattened = memberKeys.isEmpty
+            ? nil
+            : preview.flattenedPriorityOrder(provider: normalized, allMemberKeys: allMemberKeys(forProvider: normalized))
+        executeGroupBackendTransaction(
+            delta: staged.routingDelta,
+            provider: normalized,
+            fromMenu: false,
+            priorityOrder: flattened,
+            commit: { [weak self] in
+                guard let self else { return false }
+                let created = self.groupStore.createGroup(
+                    name: name,
+                    provider: normalized,
+                    memberKeys: memberKeys,
+                    routingEnabled: true,
+                    currentlyEnabledMemberKeys: enabledKeys
+                )
+                guard created != nil, self.groupStore.lastWriteSucceeded else { return false }
+                self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                return true
+            }
+        )
+    }
+
+    private func renameAccountGroup(groupID: UUID, name: String) {
+        guard groupStore.renameGroup(id: groupID, name: name) else { return }
+        settingsViewModel?.updateAccountGroups(groupStore.groups)
+        rebuildMenu()
+    }
+
+    private func deleteAccountGroup(groupID: UUID) {
+        guard let existing = groupStore.group(id: groupID) else { return }
+        let normalized = existing.provider
+        let affectsRouting = !existing.memberKeys.isEmpty || !existing.membersPausedByGroup.isEmpty
+        if affectsRouting, let reason = groupRoutingPreflightReason(forProvider: normalized) {
+            presentMessage(reason)
+            return
+        }
+        var preview = groupStore.previewCopy()
+        guard let staged = preview.deleteGroup(id: groupID) else { return }
+        let flattened = existing.memberKeys.isEmpty
+            ? nil
+            : preview.flattenedPriorityOrder(provider: normalized, allMemberKeys: allMemberKeys(forProvider: normalized))
+        executeGroupBackendTransaction(
+            delta: staged.routingDelta,
+            provider: normalized,
+            fromMenu: false,
+            priorityOrder: flattened,
+            commit: { [weak self] in
+                guard let self else { return false }
+                let deleted = self.groupStore.deleteGroup(id: groupID)
+                guard deleted != nil, self.groupStore.lastWriteSucceeded else { return false }
+                self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                return true
+            }
+        )
+    }
+
+    private func setAccountGroupRouting(groupID: UUID, enabled: Bool, fromMenu: Bool) {
+        guard let group = groupStore.group(id: groupID) else { return }
+        let normalized = group.provider
+        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+            if !fromMenu { presentMessage(reason) }
+            rebuildMenu()
+            return
+        }
+        let enabledKeys = currentlyEnabledKeys(forProvider: normalized)
+        var preview = groupStore.previewCopy()
+        let delta = preview.setGroupRoutingEnabled(
+            enabled,
+            groupID: groupID,
+            currentlyEnabledMemberKeys: enabledKeys
+        )
+        executeGroupBackendTransaction(
+            delta: delta,
+            provider: normalized,
+            fromMenu: fromMenu,
+            priorityOrder: nil,
+            commit: { [weak self] in
+                guard let self else { return false }
+                _ = self.groupStore.setGroupRoutingEnabled(
+                    enabled,
+                    groupID: groupID,
+                    currentlyEnabledMemberKeys: enabledKeys
+                )
+                guard self.groupStore.lastWriteSucceeded else { return false }
+                self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                return true
+            }
+        )
+    }
+
+    private func setAccountGroupCollapsed(groupID: UUID, collapsed: Bool, rebuildMenuAfter: Bool) {
+        guard groupStore.setCollapsed(collapsed, groupID: groupID) else { return }
+        settingsViewModel?.updateAccountGroups(groupStore.groups)
+        if rebuildMenuAfter {
+            rebuildMenu()
+        }
+    }
+
+    private func assignAccountToGroup(memberKey: String, provider: String, groupID: UUID?) {
+        let normalized = provider.lowercased()
+        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+            presentMessage(reason)
+            return
+        }
+        if normalized != "codex" {
+            let managed = Set(allMemberKeys(forProvider: normalized))
+            guard managed.contains(memberKey) else { return }
+        }
+        let currentlyEnabled = currentlyEnabledKeys(forProvider: normalized).contains(memberKey)
+        var preview = groupStore.previewCopy()
+        let delta = preview.assignMember(
+            memberKey,
+            toGroupID: groupID,
+            provider: normalized,
+            currentlyEnabled: currentlyEnabled
+        )
+        let flattened = preview.flattenedPriorityOrder(
+            provider: normalized,
+            allMemberKeys: allMemberKeys(forProvider: normalized)
+        )
+        executeGroupBackendTransaction(
+            delta: delta,
+            provider: normalized,
+            fromMenu: false,
+            priorityOrder: flattened,
+            commit: { [weak self] in
+                guard let self else { return false }
+                _ = self.groupStore.assignMember(
+                    memberKey,
+                    toGroupID: groupID,
+                    provider: normalized,
+                    currentlyEnabled: currentlyEnabled
+                )
+                guard self.groupStore.lastWriteSucceeded else { return false }
+                self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                return true
+            }
+        )
+    }
+
+    private func reorderAccountGroups(provider: String, orderedGroupIDs: [UUID], fromMenu: Bool) {
+        let normalized = provider.lowercased()
+        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+            if !fromMenu { presentMessage(reason) }
+            rebuildMenu()
+            return
+        }
+        var preview = groupStore.previewCopy()
+        preview.reorderGroups(orderedGroupIDs: orderedGroupIDs, provider: normalized)
+        let flattened = preview.flattenedPriorityOrder(
+            provider: normalized,
+            allMemberKeys: allMemberKeys(forProvider: normalized)
+        )
+        executeGroupBackendTransaction(
+            delta: .empty,
+            provider: normalized,
+            fromMenu: fromMenu,
+            priorityOrder: flattened,
+            commit: { [weak self] in
+                guard let self else { return false }
+                self.groupStore.reorderGroups(orderedGroupIDs: orderedGroupIDs, provider: normalized)
+                guard self.groupStore.lastWriteSucceeded else { return false }
+                self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                return true
+            }
+        )
+    }
+
+    private func reorderAccountGroupMembers(groupID: UUID, orderedMemberKeys: [String]) {
+        guard let group = groupStore.group(id: groupID) else { return }
+        if let reason = groupRoutingPreflightReason(forProvider: group.provider) {
+            presentMessage(reason)
+            return
+        }
+        if group.provider == "codex" {
+            var preview = groupStore.previewCopy()
+            preview.reorderMembers(orderedMemberKeys: orderedMemberKeys, inGroupID: groupID)
+            let flattened = preview.flattenedPriorityOrder(
+                provider: "codex",
+                allMemberKeys: allMemberKeys(forProvider: "codex")
+            )
+            executeGroupBackendTransaction(
+                delta: .empty,
+                provider: "codex",
+                fromMenu: false,
+                priorityOrder: flattened,
+                commit: { [weak self] in
+                    guard let self else { return false }
+                    self.groupStore.reorderMembers(orderedMemberKeys: orderedMemberKeys, inGroupID: groupID)
+                    guard self.groupStore.lastWriteSucceeded else { return false }
+                    self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                    return true
+                }
+            )
+        } else {
+            // Settings invokes reorderGatewayProviderAccounts immediately after this;
+            // stage the member reorder in memory and commit only once gateway ranking succeeds.
+            pendingGatewayMemberReorder = (groupID: groupID, orderedMemberKeys: orderedMemberKeys)
+        }
+    }
+
+    private func reorderGatewayProviderAccounts(
+        provider: String,
+        orderedMemberKeys: [String],
+        fromMenu: Bool = false
+    ) {
+        let normalized = provider.lowercased()
+        let pendingReorder = pendingGatewayMemberReorder
+        pendingGatewayMemberReorder = nil
+        guard normalized != "codex" else { return }
+        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+            if !fromMenu { presentMessage(reason) }
+            rebuildMenu()
+            return
+        }
+        let managed = Set(allMemberKeys(forProvider: normalized))
+        let filteredKeys = orderedMemberKeys.filter { managed.contains($0) }
+        guard !filteredKeys.isEmpty else { return }
+        executeGroupBackendTransaction(
+            delta: .empty,
+            provider: normalized,
+            fromMenu: fromMenu,
+            priorityOrder: filteredKeys,
+            commit: { [weak self] in
+                guard let self else { return false }
+                if let pendingReorder {
+                    self.groupStore.reorderMembers(
+                        orderedMemberKeys: pendingReorder.orderedMemberKeys,
+                        inGroupID: pendingReorder.groupID
+                    )
+                    guard self.groupStore.lastWriteSucceeded else { return false }
+                    self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                }
+                return true
+            }
+        )
+    }
+
+    private func applyGroupedSectionOrder(
+        provider: String,
+        sections: [AccountGroupSectionInput],
+        fromMenu: Bool
+    ) {
+        let normalized = provider.lowercased()
+        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+            if !fromMenu { presentMessage(reason) }
+            rebuildMenu()
+            return
+        }
+        let allowedKeys = Set(allMemberKeys(forProvider: normalized))
+        let filteredSections = sections.map {
+            AccountGroupSectionInput(groupID: $0.groupID, memberKeys: $0.memberKeys.filter { allowedKeys.contains($0) })
+        }
+        let enabledKeys = currentlyEnabledKeys(forProvider: normalized)
+        var preview = groupStore.previewCopy()
+        let delta = preview.applyFlatOrder(
+            provider: normalized,
+            sections: filteredSections,
+            currentlyEnabledKeys: enabledKeys
+        )
+        let ungroupedFromSections = filteredSections
+            .filter { $0.groupID == nil }
+            .flatMap(\.memberKeys)
+        let currentAllKeys = allMemberKeys(forProvider: normalized)
+        let orderedInputKeys = ungroupedFromSections + currentAllKeys.filter { !ungroupedFromSections.contains($0) }
+        let flattened = preview.flattenedPriorityOrder(
+            provider: normalized,
+            allMemberKeys: orderedInputKeys
+        )
+        executeGroupBackendTransaction(
+            delta: delta,
+            provider: normalized,
+            fromMenu: fromMenu,
+            priorityOrder: flattened,
+            commit: { [weak self] in
+                guard let self else { return false }
+                _ = self.groupStore.applyFlatOrder(
+                    provider: normalized,
+                    sections: filteredSections,
+                    currentlyEnabledKeys: enabledKeys
+                )
+                guard self.groupStore.lastWriteSucceeded else { return false }
+                self.settingsViewModel?.updateAccountGroups(self.groupStore.groups)
+                return true
+            }
+        )
+    }
+
+    private func setGatewayAccountDisabledFromMenu(memberKey: String, disabled: Bool) {
+        guard let account = gateway.snapshot.accounts.first(where: { $0.stableGroupKey == memberKey }),
+              account.canManage,
+              groupRoutingPreflightReason(forProvider: account.provider) == nil else {
+            rebuildMenu()
+            return
+        }
+        groupMutationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.groupMutationTask = nil }
+            let error = await self.gateway.setGatewayAccountDisabled(disabled, for: account)
+            guard !Task.isCancelled, !self.preparingToTerminate else { return }
+            self.rebuildMenu()
+            if let error {
+                let identity = GatewayAccountListPresentation.identity(account)
+                self.showMenuActionError(title: "Couldn’t update \(identity)", message: error)
+            }
         }
     }
 
@@ -1767,6 +2779,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // recovery error is pending, OR a prior detached op is still settling.
         let externallyFenced = preparingToTerminate
             || mutationLifecycle.hasUnresolvedRecoveryErrors
+            || groupMutationTask != nil
             || (rankingTask == nil && mutationLifecycle.hasInFlightOperation)
         if externallyFenced {
             if fromMenu {
@@ -2315,6 +3328,7 @@ extension AppDelegate: NSMenuDelegate {
             (candidate.view as? MenuRowContainer)?.setMenuHighlighted(candidate === item)
             (candidate.view as? MenuPausedAccountRowContainer)?.setMenuHighlighted(candidate === item)
             (candidate.view as? MenuAccountRosterView)?.setMenuHighlighted(candidate === item)
+            (candidate.view as? MenuGroupedRosterView)?.setMenuHighlighted(candidate === item)
         }
     }
 
@@ -2326,7 +3340,7 @@ extension AppDelegate: NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === self.menu else { return }
-        activeRosterView?.cancelActiveDrag()
+        activeGroupedRosterView?.cancelPendingInteractions()
         if pendingMenuRebuild {
             rebuildMenu()
         }

@@ -423,6 +423,9 @@ public enum AppPaths {
     public static func menuCollapseFile(supportDir: URL = AppPaths.supportDir()) -> URL {
         supportDir.appendingPathComponent("menu-collapse-v1.json")
     }
+    public static func accountGroupsFile(supportDir: URL = AppPaths.supportDir()) -> URL {
+        supportDir.appendingPathComponent("account-groups-v1.json")
+    }
 }
 
 /// Persists menu-bar row collapse preferences inside CodexSwap's application-support

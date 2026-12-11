@@ -868,17 +868,38 @@ struct GatewayMenuPresentation {
         title = (needsAttention ? "⚠ " : "") + "Providers · \(Self.statusText(snapshot, phase: phase))"
         let accounts = snapshot.status == .reachable ? snapshot.accounts : []
         groups = Dictionary(grouping: accounts, by: \.provider).map { provider, accounts in
-            let sortedAccounts: [GatewayAccount]
-            if provider.lowercased() == "codex" {
-                sortedAccounts = GatewayAccountListPresentation.sortedAccounts(accounts, forProvider: provider)
-            } else {
-                sortedAccounts = accounts.sorted {
-                    ($0.email ?? "", $0.id) < ($1.email ?? "", $1.id)
-                }
-            }
-            return Group(provider: provider, accounts: sortedAccounts)
+            Group(provider: provider,
+                  accounts: GatewayAccountListPresentation.sortedAccounts(accounts, forProvider: provider))
         }.sorted { $0.provider < $1.provider }
         collapsed = accounts.count > 6
+    }
+
+    static func providerTabs(
+        codexAccounts: [Account], gatewaySnapshot: GatewaySnapshot
+    ) -> [(providerID: String, title: String, totalCount: Int, activeCount: Int)] {
+        let gatewayAccounts = gatewaySnapshot.status == .reachable ? gatewaySnapshot.accounts : []
+        let otherProviders = Dictionary(grouping: gatewayAccounts.filter { $0.provider.lowercased() != "codex" },
+                                        by: \.provider)
+        let sortedProviders = otherProviders.sorted { lhs, rhs in
+            let lhsKey = GatewayAccountListPresentation.providerSortKey(lhs.key)
+            let rhsKey = GatewayAccountListPresentation.providerSortKey(rhs.key)
+            return lhsKey == rhsKey ? lhs.key < rhs.key : lhsKey < rhsKey
+        }
+        var tabs: [(providerID: String, title: String, totalCount: Int, activeCount: Int)] = []
+        let activeRoster = codexAccounts.filter { !$0.isArchived }
+        let enabledCount = activeRoster.filter(\.routingEnabled).count
+        let gatewayCodex = gatewayAccounts.filter { $0.provider.lowercased() == "codex" }
+        if enabledCount == 0 && !gatewayCodex.isEmpty {
+            tabs.append(("codex", providerName("codex"), gatewayCodex.count,
+                         gatewayCodex.filter { $0.disabled != true }.count))
+        } else if !codexAccounts.isEmpty || otherProviders.isEmpty {
+            tabs.append(("codex", providerName("codex"), activeRoster.count, enabledCount))
+        }
+        for (provider, accounts) in sortedProviders {
+            let enabledCount = accounts.filter { $0.disabled != true }.count
+            tabs.append((provider, providerName(provider), accounts.count, enabledCount))
+        }
+        return tabs
     }
 
     static func statusText(_ snapshot: GatewaySnapshot, phase: GatewayRuntime.Phase? = nil) -> String {
@@ -959,18 +980,39 @@ struct GatewayMenuPresentation {
     }
 
     static func quotaSummary(_ account: GatewayAccount, now: Date = Date()) -> (percent: Double?, freshness: String) {
-        let observations = ([account.quota].compactMap { $0 } + account.modelQuotas.values)
-            .filter { !$0.usedPercentByWindow.isEmpty }
-        let recent = observations.filter {
-            guard let age = $0.observedAt.map({ now.timeIntervalSince($0) }) else { return false }
-            return (0..<900).contains(age)
-        }
+        let recent = recentQuotaObservations(for: account, now: now)
         guard let observation = recent.max(by: { ($0.observedAt ?? .distantPast) < ($1.observedAt ?? .distantPast) }),
               let timestamp = observation.observedAt, let percent = observation.usedPercentByWindow.values.max() else {
             return (nil, "No recent quota data")
         }
         let minutes = Int(now.timeIntervalSince(timestamp) / 60)
         return (percent, minutes == 0 ? "Updated just now" : "Updated \(minutes)m ago")
+    }
+
+    static func usageWindows(for account: GatewayAccount, now: Date = Date()) -> [UsageWindow] {
+        let observations = recentQuotaObservations(for: account, now: now)
+        let windows: [(label: String, keys: [String])] = [
+            ("5h", ["5h", "primary"]),
+            ("Weekly", ["7d", "secondary"]),
+        ]
+        return windows.compactMap { window in
+            let readings = observations.compactMap { observation -> (timestamp: Date, percent: Double)? in
+                let validPercents = window.keys.compactMap { observation.usedPercentByWindow[$0] }
+                    .filter { (0...100).contains($0) }
+                guard let timestamp = observation.observedAt, let percent = validPercents.max() else { return nil }
+                return (timestamp, percent)
+            }
+            guard let latest = readings.max(by: { $0 < $1 }) else { return nil }
+            return UsageWindow(label: window.label, usedPercent: Int(latest.percent.rounded()),
+                               windowSeconds: UsageWindow.windowSeconds(forLabel: window.label), resetAt: nil)
+        }
+    }
+
+    private static func recentQuotaObservations(for account: GatewayAccount, now: Date) -> [GatewayQuota] {
+        ([account.quota].compactMap { $0 } + account.modelQuotas.values).filter {
+            guard !$0.usedPercentByWindow.isEmpty, let timestamp = $0.observedAt else { return false }
+            return (0..<900).contains(now.timeIntervalSince(timestamp))
+        }
     }
 
     static func healthSymbolName(for tier: HealthTier?) -> String? {
@@ -1022,6 +1064,7 @@ struct GatewayMenuPresentation {
     func append(
         to menu: NSMenu,
         model: GatewayViewModel? = nil,
+        includeAccountRows: Bool = true,
         recovery: ((ProvidersRecoveryAction) -> Void)? = nil
     ) {
         let locked = settingsLocked || (model?.cutoverSettingsLocked ?? false)
@@ -1030,7 +1073,7 @@ struct GatewayMenuPresentation {
         if needsAttention { header.toolTip = "The providers gateway needs attention." }
         menu.addItem(header)
         let list: NSMenu
-        if collapsed {
+        if includeAccountRows && collapsed {
             list = NSMenu()
             header.submenu = list
         } else {
@@ -1071,6 +1114,7 @@ struct GatewayMenuPresentation {
             item.indentationLevel = 1
             list.addItem(item)
         }
+        guard includeAccountRows else { return }
         for group in groups {
             let provider = Self.providerName(group.provider)
             let heading = NSMenuItem(title: provider, action: nil, keyEquivalent: "")

@@ -10,7 +10,7 @@ enum GatewayMenuAccountAction: Equatable {
 
     static func available(for account: GatewayAccount, showsPriority: Bool = false) -> [Self] {
         (account.disabled.map { [.setDisabled(!$0)] } ?? [])
-            + (showsPriority && account.provider == "codex" ? [.setPriority] : [])
+            + (showsPriority ? [.setPriority] : [])
             + [.refresh, .remove]
     }
 
@@ -354,32 +354,174 @@ extension GatewayViewModel {
 
     /// Applies priority and weight edits from Settings; returns a user-facing error or nil on success.
     func updateGatewayAccountRouting(_ account: GatewayAccount, priority: Int, weight: Int) async -> String? {
-        guard canEditRouting else { return cutoverLockReason ?? CutoverPresentation.switchingLockReason }
-        guard account.canManage else { return GatewayAccountListPresentation.unmanagedHelp }
-        guard credentialTask == nil else { return "Another account change is still running." }
         let identity = GatewayAccountListPresentation.identity(account)
-        updateAccountOperationSummary("Saving priority and weight for \(identity)…")
-        let work = Task { [actions] () -> String? in
-            var failure: String?
+        return await performGatewayRoutingUpdate("Saving priority and weight for \(identity)…", account: account) { actions in
+            if priority != (account.priority ?? 0) {
+                try Task.checkCancellation()
+                try await actions.setPriority(priority, account)
+            }
+            if weight != (account.weight ?? 1) {
+                try Task.checkCancellation()
+                try await actions.setWeight(weight, account)
+            }
+        }
+    }
+
+    func applyGatewayProviderRanking(_ orderedAccounts: [GatewayAccount]) async -> String? {
+        await applyGatewayGroupMutation("Saving gateway account ranking…", disable: [], enable: [], rankedAccounts: orderedAccounts)
+    }
+
+    func applyGatewayGroupRoutingChanges(disable: [GatewayAccount], enable: [GatewayAccount]) async -> String? {
+        await applyGatewayGroupMutation("Updating gateway account group routing…", disable: disable, enable: enable, rankedAccounts: [])
+    }
+
+    func applyGatewayGroupMutation(
+        disable: [GatewayAccount],
+        enable: [GatewayAccount],
+        rankedAccounts: [GatewayAccount],
+        commit: (@MainActor @Sendable () -> Bool)? = nil
+    ) async -> String? {
+        await applyGatewayGroupMutation(
+            "Updating gateway account group routing…",
+            disable: disable,
+            enable: enable,
+            rankedAccounts: rankedAccounts,
+            commit: commit
+        )
+    }
+
+    private struct GatewayRoutingRollbackError: Error {
+        let cause: any Error
+    }
+
+    private struct GatewayGroupMetadataCommitError: LocalizedError {
+        var errorDescription: String? { "Couldn’t save account group changes." }
+    }
+
+    private func applyGatewayGroupMutation(
+        _ summary: String,
+        disable: [GatewayAccount],
+        enable: [GatewayAccount],
+        rankedAccounts: [GatewayAccount],
+        commit: (@MainActor @Sendable () -> Bool)? = nil
+    ) async -> String? {
+        await performGatewayRoutingUpdate(summary, refreshAfterCancellation: true) { actions in
+            var disabledApplied: [GatewayAccount] = []
+            var enabledApplied: [GatewayAccount] = []
+            var priorityApplied: [(account: GatewayAccount, previousPriority: Int)] = []
+            var attemptedDisable: GatewayAccount?
+            var attemptedEnable: GatewayAccount?
+            var attemptedPriority: (account: GatewayAccount, previousPriority: Int)?
+            do {
+                for account in disable where account.canManage && account.disabled != true {
+                    try Task.checkCancellation()
+                    attemptedDisable = account
+                    try await actions.setDisabled(true, account)
+                    attemptedDisable = nil
+                    disabledApplied.append(account)
+                }
+                for account in enable where account.canManage && account.disabled != false {
+                    try Task.checkCancellation()
+                    attemptedEnable = account
+                    try await actions.setDisabled(false, account)
+                    attemptedEnable = nil
+                    enabledApplied.append(account)
+                }
+                let managedAccounts = rankedAccounts.filter(\.canManage)
+                for (index, account) in managedAccounts.enumerated() {
+                    let priority = managedAccounts.count - index
+                    let previousPriority = account.priority ?? 0
+                    guard previousPriority != priority else { continue }
+                    try Task.checkCancellation()
+                    attemptedPriority = (account, previousPriority)
+                    try await actions.setPriority(priority, account)
+                    attemptedPriority = nil
+                    priorityApplied.append((account, previousPriority))
+                }
+                if let commit {
+                    try Task.checkCancellation()
+                    let saved = await MainActor.run { commit() }
+                    guard saved else { throw GatewayGroupMetadataCommitError() }
+                }
+            } catch {
+                // Restore confirmed and in-flight attempted writes in reverse order even if
+                // the original task was cancelled or a response was lost after taking effect.
+                let prioritiesToRestore = priorityApplied + (attemptedPriority.map { [$0] } ?? [])
+                let enablesToRestore = enabledApplied + (attemptedEnable.map { [$0] } ?? [])
+                let disablesToRestore = disabledApplied + (attemptedDisable.map { [$0] } ?? [])
+                let rollbackFailed = await Task.detached { [prioritiesToRestore, enablesToRestore, disablesToRestore] in
+                    var failed = false
+                    for (account, previousPriority) in prioritiesToRestore.reversed() {
+                        do {
+                            try await actions.setPriority(previousPriority, account)
+                        } catch {
+                            failed = true
+                        }
+                    }
+                    for account in enablesToRestore.reversed() {
+                        do {
+                            try await actions.setDisabled(true, account)
+                        } catch {
+                            failed = true
+                        }
+                    }
+                    for account in disablesToRestore.reversed() {
+                        do {
+                            try await actions.setDisabled(false, account)
+                        } catch {
+                            failed = true
+                        }
+                    }
+                    return failed
+                }.value
+                if rollbackFailed {
+                    throw GatewayRoutingRollbackError(cause: error)
+                }
+                throw error
+            }
+        }
+    }
+
+    func setGatewayAccountDisabled(_ disabled: Bool, for account: GatewayAccount) async -> String? {
+        let identity = GatewayAccountListPresentation.identity(account)
+        let summary = GatewayMenuAccountAction.setDisabled(disabled).operationSummary(for: identity)
+        return await performGatewayRoutingUpdate(summary, account: account) { actions in
+            if account.disabled != disabled {
+                try Task.checkCancellation()
+                try await actions.setDisabled(disabled, account)
+            }
+        }
+    }
+
+    private func performGatewayRoutingUpdate(
+        _ summary: String,
+        account: GatewayAccount? = nil,
+        refreshAfterCancellation: Bool = false,
+        update: @escaping @Sendable (GatewayViewModelActions) async throws -> Void
+    ) async -> String? {
+        guard canEditRouting else { return cutoverLockReason ?? CutoverPresentation.switchingLockReason }
+        if let account, !account.canManage { return GatewayAccountListPresentation.unmanagedHelp }
+        guard credentialTask == nil else { return "Another account change is still running." }
+        guard !Task.isCancelled else { return CutoverPresentation.switchingLockReason }
+        updateAccountOperationSummary(summary)
+        let work = Task { [actions] () -> (writesCommitted: Bool, failure: (any Error)?) in
+            var writesCommitted = false
+            var failure: (any Error)?
             do {
                 try Task.checkCancellation()
-                if priority != (account.priority ?? 0) {
-                    try Task.checkCancellation()
-                    try await actions.setPriority(priority, account)
-                }
-                if weight != (account.weight ?? 1) {
-                    try Task.checkCancellation()
-                    try await actions.setWeight(weight, account)
-                }
-            } catch is CancellationError {
-                failure = CutoverPresentation.switchingLockReason
+                try await update(actions)
+                writesCommitted = true
             } catch {
-                failure = (error as? GatewayError)?.localizedDescription ?? "The gateway request failed."
+                failure = error
             }
-            if !Task.isCancelled {
+            if Task.isCancelled {
+                if refreshAfterCancellation {
+                    await Task.detached { await actions.refreshAccounts() }.value
+                }
+            } else {
                 await actions.refreshAccounts()
             }
-            return failure
+            return (writesCommitted, failure)
         }
         let tracked = Task {
             await withTaskCancellationHandler {
@@ -400,10 +542,22 @@ extension GatewayViewModel {
         } onCancel: {
             work.cancel()
         }
-        if work.isCancelled, !canEditRouting {
-            return cutoverLockReason ?? CutoverPresentation.switchingLockReason
+        if result.writesCommitted { return nil }
+
+        let rollbackError = result.failure as? GatewayRoutingRollbackError
+        let cause = rollbackError?.cause ?? result.failure
+        var message: String
+        if let commitError = cause as? GatewayGroupMetadataCommitError {
+            message = commitError.localizedDescription
+        } else if work.isCancelled || cause is CancellationError {
+            message = cutoverLockReason ?? CutoverPresentation.switchingLockReason
+        } else {
+            message = (cause as? GatewayError)?.localizedDescription ?? GatewayAccountActionPresentation.genericFailure
         }
-        return result
+        if rollbackError != nil {
+            message += " Some changes could not be rolled back; refresh accounts to verify state."
+        }
+        return message
     }
 
     func refreshGatewayAccounts() {

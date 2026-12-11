@@ -90,28 +90,35 @@ enum GatewayAccountListPresentation {
             }
     }
 
+    /// Highest priority first for every provider, then a stable email/plan/id order.
+    /// The provider argument is kept for call-site compatibility.
     static func sortedAccounts(_ accounts: [GatewayAccount], forProvider provider: String) -> [GatewayAccount] {
-        if provider.lowercased() == "codex" {
-            return accounts.sorted { lhs, rhs in
-                let lhsPriority = lhs.priority ?? 0
-                let rhsPriority = rhs.priority ?? 0
-                if lhsPriority != rhsPriority {
-                    return lhsPriority > rhsPriority
-                }
-                return (
-                    lhs.email?.lowercased() ?? "~",
-                    lhs.planType?.lowercased() ?? "",
-                    lhs.id
-                ) < (
-                    rhs.email?.lowercased() ?? "~",
-                    rhs.planType?.lowercased() ?? "",
-                    rhs.id
-                )
+        accounts.sorted { lhs, rhs in
+            let lhsPriority = lhs.priority ?? 0
+            let rhsPriority = rhs.priority ?? 0
+            if lhsPriority != rhsPriority {
+                return lhsPriority > rhsPriority
             }
+            return (
+                lhs.email?.lowercased() ?? "~",
+                lhs.planType?.lowercased() ?? "",
+                lhs.id
+            ) < (
+                rhs.email?.lowercased() ?? "~",
+                rhs.planType?.lowercased() ?? "",
+                rhs.id
+            )
         }
-        return accounts.sorted {
-            ($0.email?.lowercased() ?? "~", $0.id) < ($1.email?.lowercased() ?? "~", $1.id)
-        }
+    }
+
+    /// Settings → Accounts tabs: Codex always first, then every other provider the
+    /// gateway serves (lowercased, deduplicated) in `providerSortKey` order. Codex
+    /// gateway credentials never get a second tab; they live on the Codex tab.
+    static func tabProviders(codexCount: Int, gatewayAccounts: [GatewayAccount]) -> [String] {
+        let others = Set(gatewayAccounts.map { $0.provider.lowercased() })
+            .subtracting(["codex"])
+            .sorted { providerSortKey($0) < providerSortKey($1) }
+        return ["codex"] + others
     }
 
     static func rowStatus(_ account: GatewayAccount, now: Date = Date()) -> GatewayAccountRowStatus {
@@ -242,5 +249,83 @@ enum GatewayAccountListPresentation {
         if settingsLocked { return lockReason ?? CutoverPresentation.switchingLockReason }
         if !account.canManage { return unmanagedHelp }
         return nil
+    }
+}
+
+/// One visual block in a provider's account list: a group in priority order, or the
+/// trailing `Ungrouped` block (`group == nil`).
+struct AccountGroupSection<Item> {
+    let group: AccountGroup?
+    /// 1-based priority of the group within its provider; nil for Ungrouped.
+    let rank: Int?
+    let items: [Item]
+
+    var id: String { group?.id.uuidString ?? "ungrouped" }
+}
+
+enum AccountGroupSectionPresentation {
+    /// Splits `items` (already in display order) into the provider's groups, top group first,
+    /// followed by Ungrouped. Groups keep the item order passed in. With no groups the result
+    /// is a single Ungrouped section, so callers can render a flat list. Empty groups are kept
+    /// unless `dropEmptyGroups` is set (e.g. while searching); an empty Ungrouped block is
+    /// always dropped when groups exist.
+    static func sections<Item>(
+        _ items: [Item],
+        key: (Item) -> String,
+        groups: [AccountGroup],
+        dropEmptyGroups: Bool = false
+    ) -> [AccountGroupSection<Item>] {
+        guard !groups.isEmpty else { return [AccountGroupSection(group: nil, rank: nil, items: items)] }
+        var groupIndexByKey: [String: Int] = [:]
+        for (index, group) in groups.enumerated() {
+            for memberKey in group.memberKeys where groupIndexByKey[memberKey] == nil {
+                groupIndexByKey[memberKey] = index
+            }
+        }
+        var buckets = Array(repeating: [Item](), count: groups.count)
+        var ungrouped: [Item] = []
+        for item in items {
+            if let index = groupIndexByKey[key(item)] {
+                buckets[index].append(item)
+            } else {
+                ungrouped.append(item)
+            }
+        }
+        var result = groups.enumerated().compactMap { index, group -> AccountGroupSection<Item>? in
+            if dropEmptyGroups && buckets[index].isEmpty { return nil }
+            return AccountGroupSection(group: group, rank: index + 1, items: buckets[index])
+        }
+        if !ungrouped.isEmpty {
+            result.append(AccountGroupSection(group: nil, rank: nil, items: ungrouped))
+        }
+        return result
+    }
+
+    /// The group that owns `memberKey`, if any.
+    static func group(containing memberKey: String, in groups: [AccountGroup]) -> AccountGroup? {
+        groups.first { $0.memberKeys.contains(memberKey) }
+    }
+
+    /// Members of a group whose routing switch is off cannot be re-enabled one by one.
+    static func groupRoutingBlockReason(for memberKey: String, in groups: [AccountGroup]) -> String? {
+        guard let group = group(containing: memberKey, in: groups), !group.routingEnabled else { return nil }
+        return "Routing is off for group “\(group.name)”. Turn the group back on to route this account."
+    }
+
+    /// Moves one item a single step inside its own section and returns the flattened key order
+    /// across every section, or nil when the move would leave the section.
+    static func flattenedOrder<Item>(
+        afterMoving memberKey: String,
+        by delta: Int,
+        in sections: [AccountGroupSection<Item>],
+        key: (Item) -> String
+    ) -> (sectionGroupID: UUID?, sectionKeys: [String], flattened: [String])? {
+        var keyedSections = sections.map { $0.items.map(key) }
+        guard let sectionIndex = keyedSections.firstIndex(where: { $0.contains(memberKey) }),
+              let index = keyedSections[sectionIndex].firstIndex(of: memberKey) else { return nil }
+        let target = index + delta
+        guard keyedSections[sectionIndex].indices.contains(target) else { return nil }
+        keyedSections[sectionIndex].swapAt(index, target)
+        return (sections[sectionIndex].group?.id, keyedSections[sectionIndex], keyedSections.flatMap { $0 })
     }
 }
