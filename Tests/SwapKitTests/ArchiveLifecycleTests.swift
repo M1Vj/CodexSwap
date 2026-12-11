@@ -91,74 +91,6 @@ final class AutoArchiveLifecycleTests: XCTestCase {
         XCTAssertEqual(archived.map { $0.alias }, ["leased"])
     }
 
-    func testProxyLeaseWrapperDefersAtBoundaryThenReleasesForNextTick() async throws {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        let store = AccountStore(url: temporaryStoreURL(), clock: { start })
-        await store.upsert(Account(alias: "proxy", accessToken: "token", routingEnabled: false))
-        let stored = await store.account("proxy")
-        let pause = try XCTUnwrap(stored?.routingPausedAt)
-        let due = pause.addingTimeInterval(AccountStore.automaticArchiveDelay)
-
-        let observedLeases = await withRoutingLease(store: store, alias: "proxy") {
-            let leases = await store.routingLeaseAliases()
-            XCTAssertTrue(leases.contains("proxy"))
-            let deferred = await store.archiveDueAccounts(now: due)
-            XCTAssertTrue(deferred.isEmpty)
-            let deferredAccount = await store.account("proxy")
-            XCTAssertNil(deferredAccount?.archivedAt)
-            return leases
-        }
-
-        XCTAssertEqual(observedLeases, ["proxy"])
-        let releasedLeases = await store.routingLeaseAliases()
-        XCTAssertTrue(releasedLeases.isEmpty)
-        let archived = await store.archiveDueAccounts(now: due)
-        XCTAssertEqual(archived.map(\.alias), ["proxy"])
-    }
-
-    func testOverlappingProxyLeasesRemainUntilTheFinalAttemptReleases() async throws {
-        let start = Date(timeIntervalSince1970: 1_800_000_000)
-        let store = AccountStore(url: temporaryStoreURL(), clock: { start })
-        await store.upsert(Account(alias: "proxy", accessToken: "token", routingEnabled: false))
-        let stored = await store.account("proxy")
-        let pause = try XCTUnwrap(stored?.routingPausedAt)
-        let due = pause.addingTimeInterval(AccountStore.automaticArchiveDelay)
-        let entered = ArchiveTestBarrier(target: 2)
-        let firstGate = ArchiveTestGate()
-        let secondGate = ArchiveTestGate()
-
-        let first = Task {
-            await withRoutingLease(store: store, alias: "proxy") {
-                await entered.mark()
-                await firstGate.wait()
-            }
-        }
-        let second = Task {
-            await withRoutingLease(store: store, alias: "proxy") {
-                await entered.mark()
-                await secondGate.wait()
-            }
-        }
-
-        await entered.wait()
-        let bothLeases = await store.routingLeaseAliases()
-        XCTAssertEqual(bothLeases, ["proxy"])
-
-        await firstGate.release()
-        await first.value
-        let leaseAfterFirst = await store.routingLeaseAliases()
-        XCTAssertEqual(leaseAfterFirst, ["proxy"])
-        let deferred = await store.archiveDueAccounts(now: due)
-        XCTAssertTrue(deferred.isEmpty)
-
-        await secondGate.release()
-        await second.value
-        let leasesAfterSecond = await store.routingLeaseAliases()
-        XCTAssertTrue(leasesAfterSecond.isEmpty)
-        let archived = await store.archiveDueAccounts(now: due)
-        XCTAssertEqual(archived.map(\.alias), ["proxy"])
-    }
-
     func testRoutingPauseTimestampStampsOnceClearsOnEnableAndLaterAttemptExtendsDeadline() async throws {
         let start = Date(timeIntervalSince1970: 1_800_000_000)
         let store = AccountStore(url: temporaryStoreURL(), clock: { start })
@@ -204,7 +136,7 @@ final class AutoArchiveLifecycleTests: XCTestCase {
         let store = AccountStore(url: temporaryStoreURL(), clock: { start })
         await store.upsert(Account(alias: "leased", accessToken: "token"))
         await store.acquireRoutingLease("leased")
-        let engine = AppEngine(store: store)
+        let engine = AppEngine(store: store, taskRunning: TaskRunner())
 
         let warning = await engine.archiveAccount(alias: "leased", now: start)
         XCTAssertEqual(warning, .confirmationRequired(alias: "leased"))

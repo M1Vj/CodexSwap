@@ -8,7 +8,6 @@ struct SettingsActions {
     let repairRouting: () -> Void
     let setLaunchAtLogin: (Bool) -> Void
     let setStrategy: (RotationStrategy) -> Void
-    let switchAccount: (String) -> Void
     let restoreAccount: (String) -> Void
     let setPriority: (String, Int) -> Void
     let reorderRank: (String, Int) -> Void
@@ -22,9 +21,6 @@ struct SettingsActions {
     let useResetCredit: (String, Date?) -> Void
     let archiveAccount: (String) -> Void
     let removeAccount: (String) -> Void
-    let importAccounts: () -> Void
-    let openCodexBar: () -> Void
-    let addStandaloneAccount: () -> Void
     let setAutomaticWarmup: (Bool) -> Void
     let setAutomaticReset: (Bool) -> Void
     var setAutomaticExpiryReset: (Bool) -> Void = { _ in }
@@ -68,6 +64,7 @@ final class SettingsViewModel: ObservableObject {
     @Published private(set) var settings: Settings
     @Published private(set) var shimInstalled: Bool
     @Published private(set) var alphaDelegationMCPPresentation: AlphaDelegationMCPPresentationState
+    @Published private(set) var taskRunBlockReason: String?
     @Published var message: String?
     @Published var requestedPane: SettingsPane?
     /// Persisted account groups for every provider, in priority order (index 0 = top group).
@@ -88,10 +85,6 @@ final class SettingsViewModel: ObservableObject {
 
     var presentation: SettingsPresentation { SettingsPresentation(snapshot: snapshot) }
 
-    var codexBarInstalled: Bool {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.steipete.codexbar") != nil
-    }
-
     func update(snapshot: EngineSnapshot, settings: Settings, accountGroups: [AccountGroup]? = nil) {
         self.snapshot = snapshot
         self.settings = settings
@@ -101,6 +94,10 @@ final class SettingsViewModel: ObservableObject {
 
     func updateAccountGroups(_ groups: [AccountGroup]) {
         accountGroups = groups
+    }
+
+    func setTaskRunBlockReason(_ reason: String?) {
+        taskRunBlockReason = reason
     }
 
     /// Groups for one provider, keeping the persisted priority order.

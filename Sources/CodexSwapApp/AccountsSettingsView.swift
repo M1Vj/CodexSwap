@@ -6,7 +6,6 @@ struct AccountsSettingsView: View {
     @ObservedObject var gateway: GatewayViewModel
     @State private var rankingSheetPresented = false
     private static let codexProvider = "codex"
-    private var usesGateway: Bool { model.snapshot.routingEngine == .gateway }
     private var gatewayEnabled: Bool { gateway.configuration.embeddedGatewayEnabled }
     private var gatewayReachable: Bool { gateway.snapshot.status == .reachable }
     private var gatewayAccounts: [GatewayAccount] { gatewayReachable ? gateway.snapshot.accounts : [] }
@@ -35,7 +34,7 @@ struct AccountsSettingsView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if gatewayEnabled {
                         GatewayAccountStatusStrip(gateway: gateway)
-                    } else if selectedProvider == Self.codexProvider, usesGateway,
+                    } else if selectedProvider == Self.codexProvider,
                               let feedback = gateway.accountActionFeedback {
                         GatewayAccountActionFeedbackBanner(feedback: feedback, dismiss: gateway.dismissAccountActionFeedback)
                     }
@@ -94,25 +93,6 @@ struct AccountsSettingsView: View {
     @ViewBuilder
     private var toolbar: some View {
         HStack(spacing: 8) {
-            if selectedProvider == Self.codexProvider && !usesGateway {
-                Menu {
-                    Button("Add in CodexBar…", action: model.actions.openCodexBar)
-                        .disabled(!model.codexBarInstalled)
-                        .accessibilityLabel("Open CodexBar to add an account")
-                    Button("Add Standalone…", action: model.actions.addStandaloneAccount)
-                        .accessibilityLabel("Add a standalone Codex account")
-                } label: {
-                    Label("Add Codex Account", systemImage: "person.badge.plus")
-                }
-                .fixedSize()
-                .help("Add a Codex account through CodexBar or the standalone fallback")
-                Button(action: model.actions.importAccounts) {
-                    Label("Rescan Accounts", systemImage: "arrow.triangle.2.circlepath")
-                        .labelStyle(.iconOnly)
-                }
-                .help("Rescan Codex accounts")
-                .accessibilityLabel("Rescan Codex accounts")
-            }
             if gatewayEnabled {
                 GatewayAddAccountMenu(gateway: gateway)
                 GatewayRefreshAccountsButton(gateway: gateway)
@@ -146,17 +126,14 @@ struct AccountsSettingsView: View {
 
     @ViewBuilder
     private var codexTab: some View {
-        Text(usesGateway
-            ? "Codex quota, ranking, and resets per account. Groups set routing priority from top to bottom."
-            : "CodexBar manages account credentials when available. CodexSwap imports its roster automatically.")
+        Text("Codex quota, ranking, and resets per account. Groups set routing priority from top to bottom.")
             .foregroundStyle(.secondary)
 
         if model.presentation.accounts.isEmpty && unlinkedCodexGatewayAccounts.isEmpty {
             ContentUnavailableView(
                 "No Accounts",
                 systemImage: "person.crop.circle.badge.plus",
-                description: Text(usesGateway ? "Use Add Account to sign in to Codex."
-                    : "Add an account through CodexBar or use the standalone fallback.")
+                description: Text("Use Add Account to sign in to Codex.")
             )
             .padding(.top, 40)
         } else if !model.presentation.accounts.isEmpty {
@@ -191,12 +168,6 @@ struct AccountsSettingsView: View {
 
         if !model.presentation.archivedAccounts.isEmpty {
             archivedSection
-        }
-
-        if !usesGateway && !model.codexBarInstalled {
-            Label("CodexBar is not installed. Standalone login remains available.", systemImage: "info.circle")
-                .font(.callout)
-                .foregroundStyle(.secondary)
         }
     }
 
@@ -237,7 +208,7 @@ struct AccountsSettingsView: View {
         AccountCard(
             account: account,
             model: model,
-            gatewayAccount: usesGateway ? gatewayAccount(for: account) : nil,
+            gatewayAccount: gatewayAccount(for: account),
             gateway: gateway,
             openRankingSheet: { rankingSheetPresented = true },
             groupAssignment: AccountGroupAssignmentMenu(
@@ -257,12 +228,10 @@ struct AccountsSettingsView: View {
 
     private var unlinkedCodexGatewaySection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(usesGateway ? "Gateway-Only Codex Credentials" : "Gateway Codex Credentials")
+            Text("Gateway-Only Codex Credentials")
                 .font(.headline)
                 .padding(.top, 8)
-            Text(usesGateway
-                 ? "Signed in to the embedded gateway but not linked to a Codex account above."
-                 : "Manage Codex credentials signed in to the embedded gateway.")
+            Text("Signed in to the embedded gateway but not linked to a Codex account above.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             GroupBox {
@@ -312,13 +281,13 @@ struct AccountsSettingsView: View {
         }
     }
 
-    /// Gateway credentials that the Codex cards do not manage under the current routing engine.
+    /// Gateway Codex credentials not linked to any Codex card.
     private var unlinkedCodexGatewayAccounts: [GatewayAccount] {
         let codex = GatewayAccountListPresentation.sortedAccounts(
             gatewayAccounts.filter { $0.provider.lowercased() == Self.codexProvider },
             forProvider: Self.codexProvider
         )
-        guard usesGateway, !codex.isEmpty else { return codex }
+        guard !codex.isEmpty else { return codex }
         let rows = model.presentation.accounts + model.presentation.archivedAccounts
         let linked = Set(rows.compactMap { SettingsPresentation.matchGatewayAccount(for: $0, in: codex)?.id })
         return codex.filter { !linked.contains($0.id) }
@@ -326,9 +295,8 @@ struct AccountsSettingsView: View {
 
     private var codexGroupDisabledReason: String? {
         if !gateway.canEditRouting {
-            return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+            return gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason
         }
-        guard usesGateway else { return nil }
         if gateway.snapshot.status != .reachable {
             return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
         }
@@ -342,9 +310,8 @@ struct AccountsSettingsView: View {
         guard model.presentation.accounts.count > 1 else {
             return "Add at least two accounts to reorder ranking."
         }
-        guard usesGateway else { return nil }
         if !gateway.canEditRouting {
-            return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+            return gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason
         }
         if gateway.snapshot.status != .reachable {
             return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
@@ -480,11 +447,9 @@ private struct RankingSheet: View {
                                 .padding(.vertical, 1)
                                 .background(Color.primary.opacity(0.08), in: Capsule())
                         }
-                        if model.snapshot.routingEngine == .gateway {
-                            Text("P\(row.priority)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("P\(row.priority)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                     if !row.email.isEmpty && row.email.caseInsensitiveCompare(row.alias) != .orderedSame {
                         Text(row.email)
@@ -578,21 +543,12 @@ private struct AccountCard: View {
     var groupRoutingBlockReason: String? = nil
     var priorityManagedByGroups = false
     @State private var resetConfirmationPresented = false
-    @State private var archiveConfirmationPresented = false
-    @State private var usageLimitsExpanded = false
-    @State private var usageLimitsEnabledDraft = false
-    @State private var fiveHourCapDraft = ""
-    @State private var weeklyCapDraft = ""
-    @State private var fiveHourValidationError: String?
-    @State private var weeklyValidationError: String?
-    private var usesGateway: Bool { model.snapshot.routingEngine == .gateway }
 
     var body: some View {
         GroupBox {
             VStack(alignment: .leading, spacing: 12) {
                 header
                 usageSection
-                if !usesGateway { usageLimitsSection }
                 statusLine
                 Divider()
                 controls
@@ -611,22 +567,6 @@ private struct AccountCard: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This is a manual reset. Automatic-reset protection does not block it.")
-        }
-        .confirmationDialog(
-            "Archive \(account.alias)?",
-            isPresented: $archiveConfirmationPresented,
-            titleVisibility: .visible
-        ) {
-            Button("Archive Account", role: .destructive) {
-                model.actions.archiveAccount(account.alias)
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The account will leave routing and ranking, while its CodexBar management, OAuth credentials, and historical usage remain available.")
-        }
-        .onAppear(perform: syncUsageLimitDrafts)
-        .onChange(of: account.usageLimitSettings) { _, _ in
-            syncUsageLimitDrafts()
         }
     }
 
@@ -648,12 +588,7 @@ private struct AccountCard: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            StatusChip(
-                text: usesGateway ? "Gateway" : account.ownership == .codexBarManaged
-                    ? "CodexBar"
-                    : (account.canRemoveStandalone ? "Standalone" : "External / Unknown"),
-                tint: .secondary
-            )
+            StatusChip(text: "Gateway", tint: .secondary)
             if let planLabel = GatewayAccount.formatPlanLabel(account.planType) {
                 StatusChip(text: planLabel, tint: .secondary)
             }
@@ -674,7 +609,7 @@ private struct AccountCard: View {
                         displayIdentity: gatewayDisplayIdentity,
                         gateway: gateway,
                         disabledReason: GatewayAccountListPresentation.mutationDisabledReason(
-                            gatewayAccount, settingsLocked: !gateway.canEditRouting, lockReason: gateway.cutoverLockReason
+                            gatewayAccount, settingsLocked: !gateway.canEditRouting, lockReason: gateway.gatewayEditLockReason
                         )
                     )
                 }
@@ -724,185 +659,6 @@ private struct AccountCard: View {
         UsageResetPresentation().appCaption(for: window)
     }
 
-    // MARK: Usage limits
-
-    private var usageLimitsSection: some View {
-        DisclosureGroup(isExpanded: $usageLimitsExpanded) {
-            VStack(alignment: .leading, spacing: 10) {
-                Toggle("Enable usage limits", isOn: usageLimitsEnabledBinding)
-                    .toggleStyle(.checkbox)
-                    .accessibilityHint("When enabled, this account is paused when either configured cap is reached.")
-
-                usageLimitEditor(
-                    window: .fiveHour,
-                    draft: $fiveHourCapDraft,
-                    validationError: fiveHourValidationError
-                )
-                usageLimitEditor(
-                    window: .weekly,
-                    draft: $weeklyCapDraft,
-                    validationError: weeklyValidationError
-                )
-
-                if account.isPausedByUsageLimit {
-                    TintedStatusLabel(usageLimitPauseDescription, systemImage: "pause.circle.fill", tint: .orange,
-                                      emphasized: true)
-                        .accessibilityLabel(usageLimitPauseDescription)
-                } else if account.usageLimitSettings.enabled {
-                    Label("Usage caps active", systemImage: "checkmark.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Caps are saved per account and do not affect routing while disabled.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.top, 4)
-        } label: {
-            HStack(spacing: 8) {
-                Label("Usage limits", systemImage: "gauge.with.dots.needle.67percent")
-                    .font(.callout.weight(.medium))
-                if account.isPausedByUsageLimit {
-                    TintedStatusLabel("Paused by cap", systemImage: "pause.circle.fill", tint: .orange,
-                                      font: .caption2.weight(.medium), emphasized: true)
-                } else if account.usageLimitSettings.enabled {
-                    Text("Enabled")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        .accessibilityLabel("Usage limits")
-    }
-
-    private func usageLimitEditor(
-        window: AccountUsageLimitWindow,
-        draft: Binding<String>,
-        validationError: String?
-    ) -> some View {
-        let current = account.usageWindow(for: window)
-        let cap = AccountUsageLimitPresentation.cap(for: window, settings: account.usageLimitSettings)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(AccountUsageLimitPresentation.label(for: window))
-                    .font(.callout)
-                Spacer(minLength: 8)
-                TextField("1–100", text: draft)
-                    .textFieldStyle(.roundedBorder)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 66)
-                    .accessibilityLabel("\(AccountUsageLimitPresentation.label(for: window)) cap percentage")
-                    .accessibilityValue(draft.wrappedValue)
-                    .onSubmit { commitUsageLimitDrafts() }
-                    .onChange(of: draft.wrappedValue) { _, value in
-                        setValidationError(for: window, value: value)
-                    }
-                Text("%")
-                    .foregroundStyle(.secondary)
-                Stepper(
-                    "Adjust \(AccountUsageLimitPresentation.label(for: window)) cap",
-                    value: stepperBinding(for: window),
-                    in: AccountUsageLimitPresentation.allowedPercentRange
-                )
-                .labelsHidden()
-                .controlSize(.small)
-            }
-
-            let currentText = current.map { "\($0.usedPercent)%" } ?? "—"
-            HStack(spacing: 8) {
-                Text("Current \(currentText)")
-                Text("Cap \(cap)%")
-                Text(resetDescription(for: current))
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-
-            if let validationError {
-                TintedStatusLabel(validationError, systemImage: "exclamationmark.triangle", tint: .red, emphasized: true)
-                    .accessibilityLabel(validationError)
-            }
-        }
-    }
-
-    private var usageLimitsEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { usageLimitsEnabledDraft },
-            set: { enabled in
-                usageLimitsEnabledDraft = enabled
-                commitUsageLimitDrafts()
-            }
-        )
-    }
-
-    private func stepperBinding(for window: AccountUsageLimitWindow) -> Binding<Int> {
-        Binding(
-            get: {
-                let draft = draftValue(for: window)
-                return AccountUsageLimitPresentation.validatedPercent(from: draft)
-                    ?? AccountUsageLimitPresentation.cap(for: window, settings: account.usageLimitSettings)
-            },
-            set: { value in
-                setDraftValue("\(value)", for: window)
-                setValidationError(for: window, value: "\(value)")
-                commitUsageLimitDrafts()
-            }
-        )
-    }
-
-    private func syncUsageLimitDrafts() {
-        usageLimitsEnabledDraft = account.usageLimitSettings.enabled
-        fiveHourCapDraft = "\(account.usageLimitSettings.fiveHourPercent)"
-        weeklyCapDraft = "\(account.usageLimitSettings.weeklyPercent)"
-        fiveHourValidationError = nil
-        weeklyValidationError = nil
-    }
-
-    private func commitUsageLimitDrafts() {
-        let fiveHourError = AccountUsageLimitPresentation.validationError(for: fiveHourCapDraft)
-        let weeklyError = AccountUsageLimitPresentation.validationError(for: weeklyCapDraft)
-        fiveHourValidationError = fiveHourError
-        weeklyValidationError = weeklyError
-        guard let fiveHour = AccountUsageLimitPresentation.validatedPercent(from: fiveHourCapDraft),
-              let weekly = AccountUsageLimitPresentation.validatedPercent(from: weeklyCapDraft) else {
-            return
-        }
-        model.setUsageLimitSettings(
-            account.alias,
-            settings: AccountUsageLimitSettings(
-                enabled: usageLimitsEnabledDraft,
-                fiveHourPercent: fiveHour,
-                weeklyPercent: weekly
-            )
-        )
-    }
-
-    private func draftValue(for window: AccountUsageLimitWindow) -> String {
-        switch window {
-        case .fiveHour: fiveHourCapDraft
-        case .weekly: weeklyCapDraft
-        }
-    }
-
-    private func setDraftValue(_ value: String, for window: AccountUsageLimitWindow) {
-        switch window {
-        case .fiveHour: fiveHourCapDraft = value
-        case .weekly: weeklyCapDraft = value
-        }
-    }
-
-    private func setValidationError(for window: AccountUsageLimitWindow, value: String) {
-        switch window {
-        case .fiveHour: fiveHourValidationError = AccountUsageLimitPresentation.validationError(for: value)
-        case .weekly: weeklyValidationError = AccountUsageLimitPresentation.validationError(for: value)
-        }
-    }
-
-    private func resetDescription(for window: UsageWindow?) -> String {
-        guard let resetAt = window?.resetAt else { return "Reset unknown" }
-        return "Reset \(resetAt.formatted(date: .abbreviated, time: .shortened))"
-    }
-
     private var usageLimitPauseDescription: String {
         let windows = AccountUsageLimitWindow.allCases
             .filter { account.usageLimitReachedWindows.contains($0) }
@@ -947,24 +703,10 @@ private struct AccountCard: View {
             rankControl
             if let groupAssignment { groupAssignment }
             Spacer()
-            if !usesGateway { activationControl }
             routingControl
             Button("Use Reset…") { resetConfirmationPresented = true }
                 .disabled(!resetAvailable)
                 .accessibilityLabel("Use reset credit for \(account.alias)")
-            if !usesGateway {
-                Button("Archive…") { archiveConfirmationPresented = true }
-                    .help("Remove this account from routing and ranking while keeping its credentials and usage")
-                    .accessibilityLabel("Archive \(account.alias)")
-                if account.ownership == .codexBarManaged {
-                    Button("Manage", action: model.actions.openCodexBar)
-                        .help("Remove or reauthenticate this account in CodexBar")
-                        .accessibilityLabel("Manage \(account.alias) in CodexBar")
-                } else if account.canRemoveStandalone {
-                    Button("Remove", role: .destructive) { model.actions.removeAccount(account.alias) }
-                        .accessibilityLabel("Remove \(account.alias)")
-                }
-            }
         }
     }
 
@@ -983,32 +725,9 @@ private struct AccountCard: View {
         }
     }
 
-    @ViewBuilder
-    private var activationControl: some View {
-        if !AccountRoutingPresentation.canMakeActive(
-            routingEnabled: account.routingEnabled,
-            usageLimitReached: account.isPausedByUsageLimit
-        ) {
-            if account.isPausedByUsageLimit {
-                TintedStatusLabel("Paused by usage cap", systemImage: "pause.circle.fill", tint: .orange,
-                                  font: .callout, emphasized: true)
-                    .help("This account reached a configured usage cap. Double-click it in the menu to pin a manual override.")
-                    .accessibilityHint("Double-click this account in the menu to pin a manual override.")
-            } else {
-                EmptyView()
-            }
-        } else if !account.isActive {
-            Button("Make Active") { model.actions.switchAccount(account.alias) }
-                .accessibilityLabel("Make \(account.alias) active")
-        } else {
-            TintedStatusLabel("In use", systemImage: "checkmark", tint: .green, font: .callout, emphasized: true)
-        }
-    }
-
     private var routingMutationDisabledReason: String? {
-        guard usesGateway else { return nil }
         if !gateway.canEditRouting {
-            return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+            return gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason
         }
         if gateway.snapshot.status != .reachable {
             return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"

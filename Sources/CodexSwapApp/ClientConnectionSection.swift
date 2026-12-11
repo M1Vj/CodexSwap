@@ -165,11 +165,12 @@ struct ClientConnectionSection: View {
 
     var body: some View {
         Form {
-            if !gateway.configuration.embeddedGatewayEnabled {
+            if let banner = EngineScopePresentation.banner(
+                for: .clientConnection,
+                embeddedGatewayEnabled: gateway.configuration.embeddedGatewayEnabled
+            ) {
                 Section {
-                    EngineScopeBanner(copy: EngineScopePresentation.gatewayOffCallout(.clientConnection)) { _ in
-                        openGateway()
-                    }
+                    EngineScopeBanner(model: banner, openGateway: openGateway)
                 }
             }
             Section("Endpoints") {

@@ -341,6 +341,7 @@ final class TaskBoardCockpitTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let engine = AppEngine(
             taskStore: TaskStore(url: directory.appendingPathComponent("tasks.json")),
+            taskRunning: TaskRunner(),
             supportDir: directory
         )
 
@@ -367,7 +368,7 @@ final class TaskBoardCockpitTests: XCTestCase {
         XCTAssertNil(requeued?.nextRetryAt)
     }
 
-    func testAutomationTickSurfacesDisabledReasonInSnapshot() async throws {
+    func testAutomationTickSurfacesGatewayAdmissionReasonForPausedTask() async throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let task = makeTask(column: .inProgress, phase: .pausedQuota)
@@ -382,7 +383,8 @@ final class TaskBoardCockpitTests: XCTestCase {
         await engine.automationTick()
         let snapshot = await engine.snapshot()
 
-        XCTAssertEqual(snapshot.schedulingReasons[task.id.uuidString], "Automation is disabled")
+        XCTAssertEqual(snapshot.schedulingReasons[task.id.uuidString],
+                       "Account-scoped Task Board runs are unavailable with the embedded gateway")
     }
 
     func testMenuStatusFindsNextResetOnlyWhenEveryWaitingTaskIsQuotaBlocked() {

@@ -35,8 +35,9 @@ final class ProxyShutdownRegressionTests: XCTestCase {
         defer { Task { await upstream.stop() } }
         var config = ProxyServer.Config()
         config.port = 0
-        config.upstream = try await upstream.start()
-        config.apiUpstream = config.upstream
+        let upstreamURL = try await upstream.start()
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         let server = makeServer(root: root, config: config)
         try await server.start()
         defer { Task { await server.stop() } }
@@ -69,8 +70,9 @@ final class ProxyShutdownRegressionTests: XCTestCase {
         defer { Task { await upstream.stop() } }
         var config = ProxyServer.Config()
         config.port = 0
-        config.upstream = try await upstream.start()
-        config.apiUpstream = config.upstream
+        let upstreamURL = try await upstream.start()
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         let server = makeServer(root: root, config: config)
         try await server.start()
         defer { Task { await server.stop() } }
@@ -304,13 +306,11 @@ final class ProxyShutdownRegressionTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "shutdown", accountID: "account", accessToken: "token"))
-
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
-        config.apiUpstream = upstreamURL
-        let server = ProxyServer(store: store, config: config, settingsProvider: { .default })
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
+        let server = ProxyServer(config: config, settingsProvider: { .default })
         do {
             try await server.start()
         } catch {
@@ -524,9 +524,8 @@ final class ProxyShutdownRegressionTests: XCTestCase {
     }
 
     private func makeServer(root: URL, config: ProxyServer.Config = .init(), routingEnabled: Bool = true) -> ProxyServer {
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
         return ProxyServer(
-            store: store, config: config, settingsProvider: { .default },
+            config: config, settingsProvider: { .default },
             routingEnabledProvider: { routingEnabled },
             diagnosticsLog: DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl")),
             routingLog: RoutingDecisionLog(url: root.appendingPathComponent("routing.jsonl"))

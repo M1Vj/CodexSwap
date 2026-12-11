@@ -10,16 +10,13 @@ struct GatewayRoutingSection: View {
 
     private var routing: GatewayRoutingOptions { model.configuration.routing }
     private var lockReason: String? {
-        model.canEditRouting ? nil : (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+        model.canEditRouting ? nil : (model.gatewayEditLockReason ?? GatewayEditLock.fallbackReason)
     }
 
     var body: some View {
         Group {
             Section {
                 if let lockReason { GatewayPolicyLockBanner(reason: lockReason) }
-                if let banner = EngineScopePresentation.banner(for: .gatewayRoutingPolicy, engine: model.configuration.engine) {
-                    EngineScopeBanner(copy: banner)
-                }
                 strategyPicker
             } header: {
                 Text("Strategy")

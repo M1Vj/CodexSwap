@@ -34,10 +34,11 @@ public actor GatewayCodexAccounts {
     static let maxPinPriority = 1_000_000_000
 
     private nonisolated let settingsStore: GatewaySettingsStore
-    public nonisolated var isSelected: Bool {
-        do { return try settingsStore.load()?.engine == .gateway }
-        catch { return true }
+    public nonisolated var isRosterAvailable: Bool {
+        guard let settings = try? settingsStore.loadOrDefault(), settings.embeddedGatewayEnabled else { return false }
+        return LocalProxyLifecycle.legacyJournalStatus(in: supportDirectory).allowsGatewayStartup
     }
+
     private let supportDirectory: URL
     private let dataDirectory: URL
     private let legacyStore: AccountStore
@@ -2197,8 +2198,8 @@ public actor GatewayCodexAccounts {
     }
 
     private func entries() async -> [Entry] {
-        guard let live = try? settingsStore.load(), live.engine == .gateway, live.embeddedGatewayEnabled else { return [] }
         let previous = await legacyStore.all()
+        guard isRosterAvailable else { return [] }
         let auth = dataDirectory.appendingPathComponent("auth", isDirectory: true)
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         let gatewayDirectory = open(dataDirectory.path, flags)
@@ -2365,7 +2366,7 @@ public actor GatewayCodexAccounts {
     }
 
     private func readCurrentCredential(name: String, expectedID: UUID) -> DiskCredentialState? {
-        guard let live = try? settingsStore.load(), live.engine == .gateway, live.embeddedGatewayEnabled else { return nil }
+        guard isRosterAvailable else { return nil }
         guard let safeName = GatewayAccountManagement.safeCredentialName(name) else { return nil }
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         let gatewayDirectory = open(dataDirectory.path, flags)

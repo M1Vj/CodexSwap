@@ -10,7 +10,7 @@
 
 <p align="center">
   A native macOS menu-bar app that routes your Codex work across eligible accounts,<br>
-  watches quota, preserves active threads, and runs queued tasks when capacity returns.
+  monitors quota, and keeps Codex identity and history intact.
 </p>
 
 <p align="center">
@@ -40,10 +40,9 @@ Codex can keep a productive session alive long after one account reaches a usage
 
 CodexSwap solves the problem at the routing layer:
 
-- **New work gets an eligible account.** Choose priority order or round-robin selection.
-- **Active work stays coherent.** Interactive turns stay pinned to a stable thread identity when Codex supplies one; older opaque turn metadata remains a compatibility fallback, and automated runs remain pinned to the account that started them.
+- **New work gets an eligible account.** Configure priority, selection strategy, and session affinity in the embedded gateway.
 - **Quota becomes visible.** See five-hour and weekly windows, reset countdowns, routing state, and account health from the menu bar.
-- **Backlog can wait for capacity.** Queue repository tasks and let CodexSwap start them when quota returns.
+- **Task records stay available.** Edit and archive task cards and inspect recorded runs in Task Board.
 - **Your Codex identity stays intact.** Model traffic is routed locally while normal Codex identity and history traffic stays with the account signed in to Codex.
 
 **Your accounts. Your Mac. No CodexSwap cloud. Optional local metadata telemetry.**
@@ -52,15 +51,12 @@ CodexSwap solves the problem at the routing layer:
 
 | | Capability | What it means in practice |
 | --- | --- | --- |
-| 🔁 | **Quota-aware routing** | Select an eligible account for each new thread or run without replacing auth files mid-session. |
-| 📌 | **Sticky active work** | Usage polling and idle time never move an active thread or Task Board run. |
-| 📍 | **Runtime account lock** | Double-click an account row to keep normal traffic there until a real quota error; double-click again to release it. |
+| 🔁 | **Quota-aware routing** | The embedded gateway selects eligible credentials using the configured routing strategy. |
+| 📌 | **Session affinity** | Configure how the gateway reuses and rebinds credentials across requests. |
 | 📊 | **Quota cockpit** | Monitor usage in the menu bar—or ask Codex for a safe, live all-account quota report. |
-| 🧭 | **Clear exhaustion policies** | Choose Reset Current First, Switch First, or Stop & Notify separately for interactive work and automation. |
-| 🗂️ | **Automated Task Board** | Queue plan-first `codex exec` work for the next available quota window. |
-| ♾️ | **Evergreen tasks** | Run bounded improvement cycles continuously, with archived plans and resumable handoffs. |
-| 🛡️ | **Local safety boundaries** | Loopback-only proxy, reversible Codex configuration, optional local-only metadata telemetry, and no approval bypass for task runs. |
-| 🔌 | **Flexible onboarding** | Import CodexBar-managed accounts or use standalone accounts created through `codex login`. |
+| 🗂️ | **Task Board** | Organize task cards and review run history. |
+| 🛡️ | **Local safety boundaries** | Loopback-only proxy, reversible Codex configuration, and optional local-only metadata telemetry. |
+| 🔌 | **Account sign-in** | Add Codex and other supported provider accounts through the gateway. |
 | 🌉 | **Bridged free models** | Serve non-Codex models (Chat Completions gateways) through the same proxy with full Responses-API translation — configurable in Advanced Settings, never touches account quota. |
 
 ## Quick start
@@ -79,16 +75,14 @@ open dist/CodexSwap.app
 
 The source build is ad-hoc signed locally. `build-universal.sh` produces a universal Apple silicon and Intel app; the public release adds Developer ID signing, notarization, stapling, and Gatekeeper verification.
 
-See the [embedded gateway guide](docs/CLIPROXYAPI-GATEWAY.md) and [cutover guide](docs/CUTOVER.md) to run and switch Codex routing onto the bundled `CLIProxyAPI` gateway (`v8.1.14`).
+The bundled CLIProxyAPI gateway (`v8.1.14`) starts by default. [Embedded gateway guide](docs/CLIPROXYAPI-GATEWAY.md)
 
 ### Set up routing
 
-1. Open CodexSwap. It appears in the macOS menu bar, not the Dock.
-2. Open **Settings…** (`⌘,`).
-3. In **Accounts**, choose **Add in CodexBar…**. If you do not use CodexBar, choose **Add Standalone…** and complete the Terminal login in its fresh, private Codex home. This does not replace your normal Codex login.
-4. Choose **Rescan Accounts** if the new account does not appear immediately.
-5. In **General**, enable **Route Codex through CodexSwap**.
-6. Restart existing Codex CLI or desktop sessions once so they load the new route.
+1. Open CodexSwap from the macOS menu bar.
+2. Choose **Providers → Add Account → Codex** and complete sign-in.
+3. In **Settings → General**, enable **Route Codex through CodexSwap**.
+4. Restart existing Codex CLI or desktop sessions so they load the new route.
 
 That is the only required setup. **Launch CodexSwap at Login** is a separate option and is never enabled behind your back.
 
@@ -108,24 +102,17 @@ Release archives will appear on [GitHub Releases](https://github.com/M1Vj/CodexS
 
 ## How routing works
 
-CodexSwap keeps Codex's built-in `openai` provider identity. It changes only `openai_base_url` for model requests, then replaces the authorization header locally with the selected account's current credential.
+CodexSwap keeps Codex's built-in `openai` provider identity and changes its `openai_base_url` for model requests. The Swift front door authenticates to the embedded gateway. CLIProxyAPI selects and authenticates the inference account.
 
 ```mermaid
 flowchart LR
     C["Codex CLI or desktop"] -->|"identity and history"| H["Normally signed-in Codex account"]
     C -->|"model requests"| P["CodexSwap · 127.0.0.1:58432"]
-    P --> R{"Eligible account"}
-    R --> B["CodexBar-managed account"]
-    R --> S["Standalone Codex account"]
-    B --> O["OpenAI Codex service"]
-    S --> O
+    P --> G["CLIProxyAPI · 127.0.0.1:58433"]
+    G -->|"selected credential"| O["OpenAI Codex service"]
 ```
 
-This design has three important consequences:
-
-1. **History is not replaced or migrated.** Login and history remain tied to the account signed in to Codex.
-2. **A live thread is sticky.** Priority and round-robin selection apply when a new thread begins, not during every request. Stable thread metadata keeps later turns on that account when available; legacy opaque metadata remains supported as a fallback.
-3. **Routing is reversible.** CodexSwap backs up displaced configuration and restores it when routing is disabled. If another tool changes the managed block, CodexSwap asks before repairing it.
+Login and history remain tied to the account signed in to Codex. CodexSwap backs up displaced configuration and restores it when routing is disabled. If another tool changes the managed block, CodexSwap asks before repairing it.
 
 Earlier CodexSwap builds used a separate provider identity that could hide existing history. They did not delete it. Current builds migrate that configuration to the built-in-provider route automatically; restart Codex once after migration.
 
@@ -148,35 +135,14 @@ which currently serves that model anonymously.
 
 ## Task Board
 
-Open **Task Board…** (`⌘T`) to turn spare quota into completed repository work.
-
-Each card can define:
-
-- a prompt, repository, and working branch;
-- a primary model and fallback chain;
-- reasoning effort and sandbox network access;
-- the accounts allowed to serve that task;
-- a one-shot job or an evergreen sequence of bounded cycles.
-
-Queued work starts as a sandboxed background `codex exec` session when an allowed account has enough headroom. Every task plans first in `.codexswap/tasks/<slug>/PLAN.md`, records chronological work in `WORKLOG.md`, and reaches **Done** only after the process exits successfully with its checklist complete.
-
-The inspector exposes the evidence instead of hiding it: live logs, run duration and outcome, token usage, accounts used, parsed checklist progress, commits, diff totals, and unexpected-branch warnings. Waiting cards explain whether they are blocked by quota, backoff, a busy repository, or concurrency.
-
-Task runs use Codex's workspace-write sandbox and never bypass approvals. Repository paths are serialized so two runs cannot race in the same working tree. Transient failures use bounded backoff, rejected models follow the configured fallback chain, and stalled streams are stopped and retried instead of occupying a slot forever.
+Open **Task Board…** (`⌘T`) to create, edit, archive, and restore task cards. The inspector shows saved run logs, outcomes, and checklist progress. Manual and automatic account-scoped launches are disabled with the embedded gateway.
 
 ## Routing and reset rules
 
-CodexSwap is intentionally conservative about account changes:
-
-- A new interactive thread or Task Board run selects by priority or round-robin.
-- Stable thread metadata keeps later turns on the same eligible account; legacy clients retain affinity while their opaque turn key stays unchanged. Pins are bounded, in-memory state, not a guarantee across proxy restarts.
-- This may improve upstream cache locality, but CodexSwap does not guarantee a cache hit or savings.
-- The menu labels the most recently routed account separately from the default account for new tasks; concurrent threads may use different accounts.
-- Displayed usage percentage, polling, and idle time never trigger a switch.
-- A semantic upstream `usage_limit_reached` response may invoke the configured policy once, with at most one retry.
-- **Disable Routing** pauses one account without deleting credentials, history, or saved Task Board choices.
-- Automatic reset-credit use is off by default and skips protected or paused accounts.
-- Manual **Use Reset…** always asks for confirmation and selects the earliest-expiring usable credit.
+- The gateway selects accounts within the available priority tier using round robin, fill first, or weighted round robin. Session affinity and rebind policy control credential reuse.
+- **Disable Routing** pauses a credential while preserving the sign-in.
+- Automatic expiry reset-credit use is off by default and skips protected or paused accounts.
+- Manual **Use Reset…** asks for confirmation and selects the earliest-expiring usable credit.
 
 Reset-credit access uses an undocumented internal endpoint and may change without notice. Ordinary account routing does not depend on that endpoint.
 
@@ -214,7 +180,7 @@ CodexSwap handles authentication tokens, so its trust boundary is intentionally 
 | **No CodexSwap cloud** | Model requests go to OpenAI; account data is not sent to the maintainer. |
 | **Local metadata telemetry** | Off by default; when enabled, bounded request metadata stays local with 30-day event, 365-day aggregate, and until-cleared lifetime retention. It records counts, categories, timings, token completeness, retry outcomes, and estimated-cost provenance. It never records prompts, responses, commands, paths, headers, OAuth data, or raw errors, and never uploads telemetry. Latency includes local and network time; metrics do not infer interactive quality or productivity. |
 | **Restricted local data** | Settings and imported state live under `~/Library/Application Support/CodexSwap/` with user-only permissions where supported. |
-| **Credential ownership** | CodexBar, normal Codex, and legacy imported credentials are read-only. A confirmed Remove can retire only CodexSwap-owned isolated standalone homes; it never overwrites external auth files or revokes an OpenAI session. |
+| **Credential ownership** | The embedded gateway owns its credential files. CodexSwap reads the access tokens for quota checks and explicitly targeted warm-up. |
 | **Recoverable configuration** | Routing changes are backed up and restored rather than silently replacing unrelated configuration. |
 
 Never attach auth files, tokens, account IDs, or verbose request headers to a public issue. Read the complete [Privacy policy](PRIVACY.md) and [Security policy](SECURITY.md). Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/M1Vj/CodexSwap/security/advisories/new).
@@ -230,19 +196,13 @@ No. Current routing changes only the model endpoint. Identity and history traffi
 <details>
 <summary><strong>Does it switch accounts in the middle of every request?</strong></summary>
 
-No. A new thread or run selects an account, then stays pinned when stable thread metadata is available; legacy clients keep affinity for the same opaque turn key. Quota errors, hard ineligibility, or explicit sticky overrides can change the route for ongoing work.
+Credential selection depends on the gateway's priority, strategy, and session affinity settings. The configured retry and rebind rules govern when a request changes credentials.
 </details>
 
 <details>
 <summary><strong>Do I need CodexBar?</strong></summary>
 
-No. CodexBar remains the login owner for accounts it already manages. **Add Standalone…** creates a separate native login without replacing your normal Codex home. Existing default-home accounts remain importable. Standalone isolation does not provide unattended credential renewal or prevent provider-side revocation; do not migrate existing accounts merely to work around an unexplained sign-out. See [authentication troubleshooting](docs/TROUBLESHOOTING.md#an-account-says-sign-in-is-required).
-</details>
-
-<details>
-<summary><strong>What does Remove do for a standalone account?</strong></summary>
-
-After confirmation, CodexSwap retires every valid isolated login home for that account ID, verifies the account-store write, and removes the account from future routing. Retired homes remain private under CodexSwap support data for recovery but are no longer imported. If CodexBar, normal Codex, or a legacy auth bundle also owns the same account, removal refuses safely; use that owner or Archive the account locally.
+Use **Providers → Add Account → Codex** to sign in to the embedded gateway. CodexBar keeps ownership of accounts it already manages.
 </details>
 
 <details>
@@ -292,13 +252,13 @@ Scripts/build-app.sh
 
 The codebase is split into:
 
-- `Sources/SwapKit` — routing, account state, quota, reset, warm-up, automation, cutover orchestration, gateway supervision, and proxy logic.
-- `Sources/CodexSwapApp` — native menu-bar, Settings (including Gateway & Cutover), Usage Monitor, and Task Board interfaces.
-- `Sources/swapd` — headless agent, gateway, cutover, and diagnostic commands.
+- `Sources/SwapKit` — gateway supervision, proxy routing, account state, quota, reset, warm-up, and Task Board logic.
+- `Sources/CodexSwapApp` — native menu-bar, Settings, Usage Monitor, and Task Board interfaces.
+- `Sources/swapd` — headless agent, gateway, quota, and diagnostic commands.
 - `Gateway` — Go wrapper embedding `CLIProxyAPI` (`v8.1.14`) as `codexswap-gateway`.
 - `Scripts` — reproducible build, gateway sync, universal packaging, signing, notarization, verification, and cask tooling.
 
-Start with [Contributing](CONTRIBUTING.md), [Embedded gateway](docs/CLIPROXYAPI-GATEWAY.md), [Cutover](docs/CUTOVER.md), [Troubleshooting](docs/TROUBLESHOOTING.md), and the [release process](docs/RELEASING.md). Releases follow [Semantic Versioning](https://semver.org/) and are recorded in the [Changelog](CHANGELOG.md).
+Start with [Contributing](CONTRIBUTING.md), [Embedded gateway](docs/CLIPROXYAPI-GATEWAY.md), [Troubleshooting](docs/TROUBLESHOOTING.md), and the [release process](docs/RELEASING.md). Releases follow [Semantic Versioning](https://semver.org/) and are recorded in the [Changelog](CHANGELOG.md).
 
 ## Contributing
 

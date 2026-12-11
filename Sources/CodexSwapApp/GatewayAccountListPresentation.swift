@@ -246,7 +246,7 @@ enum GatewayAccountListPresentation {
         settingsLocked: Bool,
         lockReason: String?
     ) -> String? {
-        if settingsLocked { return lockReason ?? CutoverPresentation.switchingLockReason }
+        if settingsLocked { return lockReason ?? GatewayEditLock.fallbackReason }
         if !account.canManage { return unmanagedHelp }
         return nil
     }

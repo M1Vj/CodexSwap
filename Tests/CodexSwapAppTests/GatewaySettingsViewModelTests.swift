@@ -26,7 +26,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
     ) -> GatewayViewModel {
         GatewayViewModel(
             runtime: runtime,
-            cutoverSettingsLocked: locked,
+            legacyJournalStatus: locked ? .applying : .absent,
             settingsStore: settingsStore ?? store,
             actions: actions
         )
@@ -46,8 +46,8 @@ final class GatewaySettingsViewModelTests: XCTestCase {
 
     // MARK: Atomic policy persistence
 
-    func testGivenRapidEditsAcrossEverySectionWhenDebounceElapsesThenOneSavePersistsThemAllWithoutClobberingEngineFields() async throws {
-        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: false, port: 61_234, engine: .gateway))
+    func testGivenRapidEditsAcrossEverySectionWhenDebounceElapsesThenOneSavePersistsThemAllWithoutClobberingEndpointSettings() async throws {
+        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: false, port: 61_234))
         let model = makeModel()
 
         model.updateRouting { $0.strategy = .fillFirst }
@@ -65,26 +65,24 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertTrue(stored.providers.codexOptimizeMultiAgentV2)
         XCTAssertEqual(stored.modelRules.excludedModels.map(\.pattern), ["gpt-5-codex-mini"])
         XCTAssertEqual(stored.pollSeconds, 60)
-        XCTAssertEqual(stored.engine, .gateway)
         XCTAssertEqual(stored.port, 61_234)
         XCTAssertFalse(stored.embeddedGatewayEnabled)
         XCTAssertEqual(model.configuration, stored)
         XCTAssertEqual(model.routingSaveStatus, .savedPendingRestart)
     }
 
-    func testGivenEngineWrittenByCutoverAfterEditWhenSavingThenStoredEngineAndPortSurvive() async throws {
+    func testGivenEndpointWrittenAfterPolicyEditWhenSavingThenNewPortSurvives() async throws {
         let model = makeModel()
         model.updateNetwork { $0.passthroughHeaders = true }
-        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: false, port: 60_001, pollSeconds: 90,
-                                               engine: .gateway))
+        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: false, port: 60_001, pollSeconds: 90))
 
         try await waitForSave(model)
         let stored = try XCTUnwrap(store.load())
         XCTAssertTrue(stored.network.passthroughHeaders)
-        XCTAssertEqual(stored.engine, .gateway)
         XCTAssertEqual(stored.port, 60_001)
+        XCTAssertFalse(stored.embeddedGatewayEnabled)
         XCTAssertEqual(stored.pollSeconds, GatewayConfiguration.defaultPollSeconds)
-        XCTAssertEqual(model.configuration.engine, .gateway)
+        XCTAssertEqual(model.configuration, stored)
     }
 
     func testGivenOutOfRangePollSecondsWhenSetThenValueIsClampedBeforePersisting() async throws {
@@ -148,12 +146,183 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertEqual(stored.modelRules, GatewayModelRulesOptions())
     }
 
-    // MARK: Cutover lock
+    // MARK: Gateway settings lock
 
-    func testGivenCutoverLockWhenEditingAnyPolicyThenNothingChangesOrPersists() async throws {
-        for locked in [true, false] {
-            let model = makeModel(locked: locked)
-            if !locked { model.setCutoverOperation(.rollback) }
+    func testGivenUnlockedGatewayWhenEditingEndpointThenChangesAreAllowed() throws {
+        let model = makeModel()
+        XCTAssertFalse(model.isGatewayEditLocked)
+        XCTAssertTrue(model.canChangeGatewayEndpoint)
+
+        model.setPort("60123")
+
+        XCTAssertEqual(model.configuration.port, 60_123)
+        XCTAssertEqual(try store.load()?.port, 60_123)
+    }
+
+    func testGivenInterruptedLegacyJournalWhenEditingEndpointThenChangesAreBlocked() throws {
+        let model = makeModel(locked: true)
+        let initialConfiguration = model.configuration
+        XCTAssertTrue(model.isGatewayEditLocked)
+        XCTAssertFalse(model.canChangeGatewayEndpoint)
+        XCTAssertEqual(model.gatewayEditLockReason, "A previous migration was interrupted.")
+
+        model.setPort("60123")
+        model.setEnabled(!initialConfiguration.embeddedGatewayEnabled)
+
+        XCTAssertEqual(model.configuration, initialConfiguration)
+        XCTAssertNil(try store.load())
+    }
+
+    func testGivenAccountOperationInFlightWhenEditingEndpointThenChangesAreBlockedUntilItSettles() async throws {
+        let gate = AsyncCancellationGate()
+        let model = makeModel(actions: GatewayViewModelActions(
+            verifyAccount: { _ in
+                try await gate.wait()
+                return GatewayCredentialVerificationResult(verified: true)
+            }
+        ))
+        XCTAssertTrue(model.canChangeGatewayEndpoint)
+
+        model.perform(.verify, on: account())
+        try await waitUntil { await gate.isWaiting() }
+        XCTAssertTrue(model.accountOperationInFlight)
+        XCTAssertFalse(model.isGatewayEditLocked)
+        XCTAssertFalse(model.canChangeGatewayEndpoint)
+
+        let initialConfiguration = model.configuration
+        model.setPort("60123")
+        model.setEnabled(!initialConfiguration.embeddedGatewayEnabled)
+        XCTAssertEqual(model.configuration, initialConfiguration)
+        XCTAssertNil(try store.load())
+
+        await gate.resume()
+        try await waitUntil { !model.accountOperationInFlight }
+        XCTAssertFalse(model.accountOperationInFlight)
+        XCTAssertTrue(model.canChangeGatewayEndpoint)
+    }
+
+    func testGivenRollbackFailedAndUnreadableJournalsWhenPresentedThenRecoveryCopyIsDistinctAndActionable() {
+        let journalURL = directory
+            .appendingPathComponent("Cutover", isDirectory: true)
+            .appendingPathComponent("journal.json")
+        func model(_ status: LocalProxyLifecycle.LegacyJournalStatus) -> GatewayViewModel {
+            GatewayViewModel(runtime: GatewayRuntime(), legacyJournalStatus: status,
+                             settingsStore: store, legacyJournalURL: journalURL)
+        }
+        let interrupted = model(.applying)
+        let rollbackFailed = model(.rollbackFailed)
+        let unreadable = model(.unreadable)
+
+        XCTAssertEqual(rollbackFailed.gatewayStartupBlockReason, "A previous migration rollback failed.")
+        XCTAssertEqual(unreadable.gatewayStartupBlockReason, "The previous migration journal could not be verified.")
+
+        let rollbackGuidance = rollbackFailed.gatewayRecoveryGuidance
+        let unreadableGuidance = unreadable.gatewayRecoveryGuidance
+        XCTAssertNotNil(rollbackGuidance)
+        XCTAssertNotNil(unreadableGuidance)
+        XCTAssertNotEqual(rollbackGuidance, unreadableGuidance)
+        XCTAssertNotEqual(rollbackGuidance, interrupted.gatewayRecoveryGuidance)
+
+        XCTAssertTrue(rollbackGuidance?.contains("retry rollback") == true)
+        XCTAssertTrue(rollbackGuidance?.contains("previous build") == true)
+
+        XCTAssertEqual(unreadable.legacyJournalURL, journalURL)
+        XCTAssertTrue(unreadableGuidance?.contains(unreadable.legacyJournalDisplayPath) == true)
+        XCTAssertTrue(unreadableGuidance?.contains("Cutover/journal.json") == true)
+        XCTAssertTrue(unreadableGuidance?.contains("Reveal the journal") == true)
+        XCTAssertTrue(unreadableGuidance?.contains("docs/CLIPROXYAPI-GATEWAY.md") == true)
+        XCTAssertFalse(unreadableGuidance?.contains("open the previous build") == true)
+
+        XCTAssertNil(model(.absent).gatewayRecoveryGuidance)
+        XCTAssertNil(model(.applied).gatewayRecoveryGuidance)
+        XCTAssertNil(model(.rolledBack).gatewayRecoveryGuidance)
+    }
+
+    func testGivenFrontDoorProxyPortWhenSavingTheSameGatewayPortThenItIsRejectedInline() throws {
+        let model = makeModel()
+        model.setFrontDoorProxyPort(61_000)
+        let initialConfiguration = model.configuration
+
+        model.setPort("61000")
+
+        XCTAssertEqual(model.configuration, initialConfiguration)
+        XCTAssertNil(try store.load())
+        XCTAssertEqual(model.settingsError, GatewayViewModel.frontDoorPortConflictMessage(61_000))
+
+        model.setPort("61001")
+
+        XCTAssertEqual(model.configuration.port, 61_001)
+        XCTAssertEqual(try store.load()?.port, 61_001)
+        XCTAssertNil(model.settingsError)
+    }
+
+    func testGivenNoFrontDoorProxyPortWhenSavingAnyValidPortThenItIsAccepted() throws {
+        let model = makeModel()
+        XCTAssertNil(model.frontDoorProxyPort)
+
+        model.setPort(String(Settings.defaultProxyPort))
+
+        XCTAssertEqual(model.configuration.port, Settings.defaultProxyPort)
+        XCTAssertNil(model.settingsError)
+    }
+
+    func testGivenFrontDoorOnDefaultGatewayPortWhenStartingWithoutSavedSettingsThenGatewayAvoidsIt() {
+        let model = makeModel()
+        model.start(avoidingProxyPort: EmbeddedGatewaySettings.defaultPort)
+        defer { _ = model.prepareForQuit() }
+
+        XCTAssertEqual(model.frontDoorProxyPort, EmbeddedGatewaySettings.defaultPort)
+        XCTAssertNotEqual(model.configuration.port, EmbeddedGatewaySettings.defaultPort)
+        XCTAssertNil(model.settingsError)
+    }
+
+    func testGivenLegacyCollidingPortWhenSavingRoutingOrFlushingOnQuitThenMigratedPortIsPreserved() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacyJSON = Data(#"{"engine":"legacy","embeddedGatewayEnabled":false,"port":58433}"#.utf8)
+        let settingsURL = directory.appendingPathComponent("gateway-settings.json")
+        try legacyJSON.write(to: settingsURL)
+
+        let model = makeModel()
+        model.start(avoidingProxyPort: 58_433)
+        XCTAssertEqual(model.configuration.port, 58_434)
+
+        // Quit-time flush must keep the migrated non-colliding port instead of writing 58433 back.
+        model.updateRouting { $0.strategy = .fillFirst }
+        model.flushPendingPolicyOnQuit()
+        XCTAssertEqual(try store.load()?.port, 58_434)
+        XCTAssertEqual(try store.load()?.routing.strategy, .fillFirst)
+
+        // Reset disk back to legacy 58433 and verify debounced saveRouting() also preserves 58434.
+        try legacyJSON.write(to: settingsURL)
+        model.updateRouting { $0.strategy = .weightedRoundRobin }
+        model.saveRouting()
+        XCTAssertEqual(model.configuration.port, 58_434)
+        XCTAssertEqual(try store.load()?.port, 58_434)
+        XCTAssertEqual(try store.load()?.routing.strategy, .weightedRoundRobin)
+        _ = model.prepareForQuit()
+    }
+
+    func testGivenLocalProxyRestoreFeedbackWhenRetrySettlesThenTheModelClearsIt() {
+        let model = makeModel()
+        XCTAssertNil(model.localProxyRestoreError)
+        XCTAssertFalse(model.retryingLocalProxyRestore)
+
+        let message = "The local proxy did not start."
+        model.setLocalProxyRestoreError(message)
+        model.setRetryingLocalProxyRestore(true)
+        XCTAssertEqual(model.localProxyRestoreError, message)
+        XCTAssertTrue(model.retryingLocalProxyRestore)
+
+        model.setLocalProxyRestoreError(nil)
+        model.setRetryingLocalProxyRestore(false)
+        XCTAssertNil(model.localProxyRestoreError)
+        XCTAssertFalse(model.retryingLocalProxyRestore)
+    }
+
+    func testGivenGatewayEditLockWhenEditingAnyPolicyThenNothingChangesOrPersists() async throws {
+        let terminatingModel = makeModel()
+        terminatingModel.setTerminating(true)
+        for model in [makeModel(locked: true), terminatingModel] {
             XCTAssertFalse(model.canEditRouting)
             let before = model.configuration
 
@@ -172,17 +341,23 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertNil(try store.load())
     }
 
-    func testGivenPendingPolicySaveWhenPausingForCutoverThenTheSaveIsCancelledAndNeverWritten() async throws {
+    func testGivenPendingPolicySaveWhenQuitIsRefusedThenTheDraftIsSaved() throws {
         let model = makeModel()
+        model.adoptConfiguration(EmbeddedGatewaySettings(embeddedGatewayEnabled: false))
         model.updateProviders { $0.codexResponseSteering = true }
         XCTAssertNotNil(model.routingSaveTask)
 
-        await model.pauseForCutover()
-        XCTAssertNil(model.routingSaveTask)
-        XCTAssertEqual(model.routingSaveStatus, .idle)
+        model.setTerminating(true)
+        model.saveRouting()
+        XCTAssertEqual(model.routingSaveStatus, .pending)
+        XCTAssertNotNil(model.routingSaveTask)
         XCTAssertFalse(model.canEditRouting)
-        try await Task.sleep(for: .milliseconds(600))
         XCTAssertNil(try store.load())
+
+        model.setTerminating(false)
+        XCTAssertNil(model.routingSaveTask)
+        XCTAssertEqual(model.routingSaveStatus, .savedPendingRestart)
+        XCTAssertEqual(try store.load()?.providers.codexResponseSteering, true)
     }
 
     func testGivenPendingPolicySaveWhenQuittingThenEditsFlushWithoutInvokingConfigure() async throws {
@@ -190,7 +365,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         let model = makeModel(actions: GatewayViewModelActions(
             configure: { await configured.record($0) }
         ))
-        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 61_444, engine: .gateway))
+        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 61_444))
         model.updateNetwork { $0.streamBootstrapRetries = 2; $0.kvStoreDisabled = true }
         model.updateRouting { $0.strategy = .weightedRoundRobin }
         model.updateProviders { $0.claudeSessionDatePinDays = 14 }
@@ -208,7 +383,6 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertEqual(stored.modelRules.excludedModels.map(\.id), ["kimi-ai:kimi-old-*"])
         XCTAssertEqual(stored.pollSeconds, 90)
         XCTAssertEqual(stored.port, 61_444)
-        XCTAssertEqual(stored.engine, .gateway)
         XCTAssertTrue(stored.embeddedGatewayEnabled)
 
         try await Task.sleep(for: .milliseconds(550))
@@ -223,7 +397,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
             configure: { await configured.record($0) },
             syncModelCatalog: { await synced.increment() }
         ))
-        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 60_555, engine: .gateway))
+        try store.save(EmbeddedGatewaySettings(embeddedGatewayEnabled: true, port: 60_555))
         model.updateRouting { $0.strategy = .fillFirst }
         XCTAssertEqual(model.routingSaveStatus, .pending)
 
@@ -316,6 +490,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
 
     func testGivenPendingPolicySaveWhenSavingTheEndpointThenDraftPoliciesRideAlong() throws {
         let model = makeModel()
+        model.adoptConfiguration(EmbeddedGatewaySettings(embeddedGatewayEnabled: false))
         model.updateModelRules { $0.aliases.append(.init(channel: .claude, name: "claude-sonnet-4", alias: "sonnet")) }
         model.setPort("59124")
         XCTAssertNil(model.routingSaveTask)
@@ -361,7 +536,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertNil(model.modelDefinitionsTask)
     }
 
-    func testGivenReloadInFlightWhenPausingForCutoverThenItIsCancelledWithoutStatus() async throws {
+    func testGivenReloadInFlightWhenQuittingThenItIsCancelledWithoutStatus() async throws {
         let gate = AsyncCancellationGate()
         let listed = ActionCounter()
         let model = makeModel(
@@ -381,7 +556,9 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         try await waitUntil { await gate.isWaiting() }
         XCTAssertTrue(model.modelDefinitionsRefreshing)
 
-        await model.pauseForCutover()
+        let reload = try XCTUnwrap(model.modelDefinitionsTask)
+        _ = model.prepareForQuit()
+        await reload.value
         XCTAssertFalse(model.modelDefinitionsRefreshing)
         XCTAssertNil(model.modelDefinitionsTask)
         XCTAssertNil(model.modelDefinitionsStatus)
@@ -545,7 +722,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
 
         let failure = await task.value
 
-        XCTAssertEqual(failure, CutoverPresentation.switchingLockReason)
+        XCTAssertEqual(failure, "The account update was cancelled.")
         let recorded = await calls.values
         XCTAssertEqual(recorded, [
             .setPriority("first", 2), .setPriority("second", 1),
@@ -764,7 +941,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertEqual(recorded, [.setDisabled("managed", true), .refresh, .setDisabled("managed", false), .refresh])
     }
 
-    func testSetGatewayAccountDisabledRejectsUnmanagedAccountsAndCutoverLock() async {
+    func testSetGatewayAccountDisabledRejectsUnmanagedAccountsAndShutdownLock() async {
         let calls = ActionRecorder<RoutingCall>()
         let model = makeRoutingModel(recording: calls)
         let external = GatewayAccount(id: "external", provider: "claude", disabled: false)
@@ -772,10 +949,10 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         let unmanagedFailure = await model.setGatewayAccountDisabled(true, for: external)
         XCTAssertEqual(unmanagedFailure, GatewayAccountListPresentation.unmanagedHelp)
 
-        model.setCutoverOperation(.apply)
+        model.setTerminating(true)
         XCTAssertFalse(model.canEditRouting)
         let lockedFailure = await model.setGatewayAccountDisabled(true, for: managedRoutingAccount("managed"))
-        XCTAssertEqual(lockedFailure, model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+        XCTAssertEqual(lockedFailure, "CodexSwap is shutting down.")
         let recorded = await calls.values
         XCTAssertTrue(recorded.isEmpty)
     }
@@ -875,7 +1052,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertEqual(model.accountActionFeedback?.tone, .failure)
     }
 
-    func testGivenActionInFlightWhenPausingForCutoverThenItIsCancelledWithoutFeedback() async throws {
+    func testGivenActionInFlightWhenQuittingThenItIsCancelledWithoutFeedback() async throws {
         let gate = AsyncCancellationGate()
         let refreshed = ActionCounter()
         let model = makeModel(actions: GatewayViewModelActions(
@@ -890,7 +1067,9 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertTrue(model.accountOperationInFlight)
         XCTAssertEqual(model.accountOperationSummary, "Verifying dev@example.com…")
 
-        await model.pauseForCutover()
+        let action = try XCTUnwrap(model.credentialTask)
+        _ = model.prepareForQuit()
+        await action.value
         XCTAssertFalse(model.accountOperationInFlight)
         XCTAssertNil(model.accountOperationSummary)
         XCTAssertNil(model.accountActionFeedback)
@@ -968,7 +1147,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertEqual(refreshAfterAffinity, 3)
     }
 
-    func testGivenCutoverOperationOrUnmanagedAccountWhenRunningSettingsActionThenItIsBlocked() async {
+    func testGivenShutdownLockOrUnmanagedAccountWhenRunningSettingsActionThenItIsBlocked() async {
         let verifyCalls = ActionCounter()
         let model = makeModel(actions: GatewayViewModelActions(
             verifyAccount: { _ in
@@ -976,12 +1155,12 @@ final class GatewaySettingsViewModelTests: XCTestCase {
                 return GatewayCredentialVerificationResult(verified: true)
             }
         ))
-        model.setCutoverOperation(.apply)
+        model.setTerminating(true)
         model.perform(.verify, on: account())
         XCTAssertFalse(model.accountOperationInFlight)
         XCTAssertNil(model.accountActionFeedback)
 
-        model.setCutoverOperation(nil)
+        model.setTerminating(false)
         let unmanaged = GatewayAccount(id: "ext", provider: "codex", email: "ext@example.com")
         model.perform(.verify, on: unmanaged)
         XCTAssertFalse(model.accountOperationInFlight)
@@ -1008,7 +1187,9 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertEqual(model.accountOperationSummary, "Refreshing credentials for dev@example.com…")
         try await waitUntil { await gate.isWaiting() }
 
-        await model.pauseForCutover()
+        let action = try XCTUnwrap(model.credentialTask)
+        _ = model.prepareForQuit()
+        await action.value
         XCTAssertFalse(model.accountOperationInFlight)
         XCTAssertNil(model.accountOperationSummary)
         let cancelled = await gate.wasCancelled()
@@ -1159,8 +1340,8 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertFalse(cancelRecorded.contains("refreshAccounts"))
     }
 
-    func testPauseForCutoverAwaitsInFlightOAuthAndFinalizationSkipsRefreshAccountsAndExposesFinalizingState() async throws {
-        // 1. pauseForCutover() during in-flight waitForOAuth awaits signInTask completion and skips refreshAccounts.
+    func testLifecycleCancellationDuringOAuthAndFinalizationSkipsAccountRefresh() async throws {
+        // Cancel during the OAuth poll and wait for sign-in cleanup.
         let oauthGate = AsyncCancellationGate()
         let oauthRefreshes = ActionCounter()
         let oauthModel = makeModel(actions: GatewayViewModelActions(
@@ -1169,7 +1350,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
                 GatewayAccountManagement(request: { method, path, _, _ in
                     switch (method, path) {
                     case ("POST", "oauth/auth-url"):
-                        return Data(#"{"status":"ok","url":"https://auth.example.test/cutover","state":"state-cutover","flow":"browser","expires_in":60}"#.utf8)
+                        return Data(#"{"status":"ok","url":"https://auth.example.test/cancel","state":"state-cancel","flow":"browser","expires_in":60}"#.utf8)
                     case ("GET", "oauth/status"):
                         try await oauthGate.wait()
                         return Data(#"{"status":"ok"}"#.utf8)
@@ -1183,7 +1364,9 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         try await waitUntil { await oauthGate.isWaiting() }
         XCTAssertNotNil(oauthModel.signInTask)
 
-        await oauthModel.pauseForCutover()
+        let oauthTask = try XCTUnwrap(oauthModel.signInTask)
+        oauthModel.cancelSignInForLifecycle()
+        await oauthTask.value
         XCTAssertNil(oauthModel.signInTask)
         XCTAssertNil(oauthModel.signIn)
         let oauthCancelled = await oauthGate.wasCancelled()
@@ -1191,9 +1374,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         let oauthRefreshCount = await oauthRefreshes.value
         XCTAssertEqual(oauthRefreshCount, 0)
 
-        // 2. pauseForCutover() during in-flight onCodexSignInCompleted observes finalizing == true,
-        //    user cancelGatewaySignIn() is a no-op during finalizing, onSignInChange fires through transitions,
-        //    and pauseForCutover() cancels & awaits completion while skipping refreshAccounts!
+        // Finalization blocks user cancellation while lifecycle cancellation still stops the task.
         let finalizeGate = AsyncCancellationGate()
         let finalizeRefreshes = ActionCounter()
         var observedFinalizing = false
@@ -1235,7 +1416,9 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         let cancelledByUser = await finalizeGate.wasCancelled()
         XCTAssertFalse(cancelledByUser)
 
-        await finalizeModel.pauseForCutover()
+        let finalizeTask = try XCTUnwrap(finalizeModel.signInTask)
+        finalizeModel.cancelSignInForLifecycle()
+        await finalizeTask.value
         XCTAssertNil(finalizeModel.signInTask)
         XCTAssertNil(finalizeModel.signIn)
         let finalizeCancelled = await finalizeGate.wasCancelled()
@@ -1246,7 +1429,7 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         XCTAssertTrue(signInSnapshots.contains("Finishing Codex sign-in…"))
         XCTAssertEqual(signInSnapshots.last ?? "non-nil", nil)
 
-        // 3. Non-Codex provider ALSO enters finalizing state during refreshAccounts and fires onSignInChange -> nil.
+        // Other providers stay in finalization until the account refresh completes.
         let claudeRefreshGate = AsyncCancellationGate()
         var claudeTransitions: [String?] = []
         let claudeModel = makeModel(actions: GatewayViewModelActions(

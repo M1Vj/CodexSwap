@@ -223,30 +223,20 @@ struct MenuPinToggleGate: Equatable {
     }
 
     func canBegin(
-        engine: CodexRoutingEngine,
-        cutoverActive: Bool,
-        cutoverSettingsLocked: Bool,
+        settingsLocked: Bool,
         gatewayReachable: Bool,
         accountOperationInFlight: Bool
     ) -> Bool {
-        guard !cutoverActive, !inFlight else { return false }
-        if engine == .gateway {
-            return !cutoverSettingsLocked && gatewayReachable && !accountOperationInFlight
-        }
-        return true
+        !inFlight && !settingsLocked && gatewayReachable && !accountOperationInFlight
     }
 
     mutating func tryBegin(
-        engine: CodexRoutingEngine,
-        cutoverActive: Bool,
-        cutoverSettingsLocked: Bool,
+        settingsLocked: Bool,
         gatewayReachable: Bool,
         accountOperationInFlight: Bool
     ) -> Bool {
         guard canBegin(
-            engine: engine,
-            cutoverActive: cutoverActive,
-            cutoverSettingsLocked: cutoverSettingsLocked,
+            settingsLocked: settingsLocked,
             gatewayReachable: gatewayReachable,
             accountOperationInFlight: accountOperationInFlight
         ) else {
@@ -263,7 +253,6 @@ struct MenuPinToggleGate: Equatable {
 
 struct RankingRequest: Equatable, Sendable {
     let orderedAliases: [String]
-    let expectedEngine: CodexRoutingEngine
     let fromMenu: Bool
 }
 
@@ -280,22 +269,16 @@ struct RankingRequestCoalescer: Equatable, Sendable {
 
     mutating func enqueue(
         _ request: RankingRequest,
-        cutoverActive: Bool,
         gatewaySettingsLocked: Bool,
         gatewayLockReason: String?,
         gatewayReachable: Bool,
         accountOperationInFlight: Bool
     ) -> RankingEnqueueDecision {
-        if cutoverActive {
-            return .rejected(shouldRevertMenu: request.fromMenu, alertMessage: nil)
-        }
-        if request.expectedEngine == .gateway {
-            if gatewaySettingsLocked || !gatewayReachable || accountOperationInFlight {
-                let message = request.fromMenu
-                    ? nil
-                    : (gatewayLockReason ?? "The embedded gateway isn’t ready to update rankings right now.")
-                return .rejected(shouldRevertMenu: request.fromMenu, alertMessage: message)
-            }
+        if gatewaySettingsLocked || !gatewayReachable || accountOperationInFlight {
+            let message = request.fromMenu
+                ? nil
+                : (gatewayLockReason ?? "The embedded gateway isn’t ready to update rankings right now.")
+            return .rejected(shouldRevertMenu: request.fromMenu, alertMessage: message)
         }
         pending = request
         if isRunning {
@@ -343,7 +326,7 @@ enum TerminationDrainOutcome: Equatable, Sendable {
 }
 
 /// Tracks active non-`@MainActor` engine mutation operations (ranking and pin writes)
-/// plus unreconciled recovery errors so cutover and quit can drain them without
+/// plus unreconciled recovery errors so quit can drain them without
 /// main-thread deadlocks, fence conflicting mutations until authoritative reconciliation
 /// succeeds, prevent ghost re-insertion by completion observers, and reject pre-start
 /// spawns when cancelled.
@@ -370,15 +353,13 @@ final class EngineMutationLifecycleTracker {
     }
 
     /// Spawns a detached non-`@MainActor` engine mutation only if caller is not cancelled,
-    /// cutover and termination are inactive, no prior tracked mutation is still settling,
+    /// termination is inactive, no prior tracked mutation is still settling,
     /// and no unreconciled recovery error is pending.
     func launch(
-        cutoverActive: Bool,
         isCallerCancelled: Bool = Task.isCancelled,
         operation: @escaping @Sendable () async -> String?
     ) -> TrackedEngineOperation? {
         guard !isCallerCancelled,
-              !cutoverActive,
               !preparingToTerminate,
               inFlightOps.isEmpty,
               pendingRecoveryOrder.isEmpty else {
@@ -501,14 +482,6 @@ final class EngineMutationLifecycleTracker {
         preparingToTerminate = false
     }
 
-    func cancelAndSnapshotForCutover() -> [TrackedEngineOperation] {
-        let ops = Array(inFlightOps.values)
-        for op in ops {
-            op.task.cancel()
-        }
-        return ops
-    }
-
     /// Drains active ops (captured synchronously via `beginTermination()`) and checks
     /// retained unreconciled recovery errors for quit. Delivers `replyToTerminate(false)`
     /// synchronously BEFORE `cancelTermination()` or any async refresh work, and NEVER
@@ -566,17 +539,6 @@ final class EngineMutationLifecycleTracker {
             replyToTerminate(true)
             return .clean
         }
-    }
-
-    /// Drains pending engine operations (captured synchronously via `cancelAndSnapshotForCutover()`)
-    /// before cutover and reports any failure or retained unreconciled recovery error WITHOUT
-    /// clearing the recovery gate until authoritative reconciliation succeeds.
-    func drainAndCheckCutoverPrecondition(pendingOps: [TrackedEngineOperation]) async -> [String] {
-        for op in pendingOps {
-            let message = await op.task.value
-            claimFinishedOperation(op, errorMessage: message)
-        }
-        return unresolvedRecoveryErrors
     }
 
     private func recordRecoveryError(id: UUID, message: String) {
@@ -739,11 +701,10 @@ struct GatewayUsageAutoRefreshTracker: Equatable {
     mutating func nextBatch(
         accounts: [Account],
         isGatewayMode: Bool,
-        isCutoverActive: Bool,
         isGatewayReachable: Bool,
         isTaskInFlight: Bool
     ) -> (generation: UInt64, accountIDs: Set<UUID>, aliases: Set<String>)? {
-        guard isGatewayMode, !isCutoverActive else {
+        guard isGatewayMode else {
             reset()
             return nil
         }
@@ -801,43 +762,24 @@ struct GatewayMenuPresentation {
     static let embeddedRosterCaption = "Click to collapse · drag to rank · double-click to pin."
 
     static func rosterPolicy(
-        engine: CodexRoutingEngine,
-        cutoverActive: Bool,
-        cutoverSettingsLocked: Bool,
-        cutoverLockReason: String?,
+        settingsLocked: Bool = false,
+        lockReason: String? = nil,
         gatewaySnapshot: GatewaySnapshot,
         gatewayPhase: GatewayRuntime.Phase?
     ) -> EmbeddedMenuRosterPolicy {
-        switch engine {
-        case .legacy:
+        if settingsLocked {
+            let reason = lockReason ?? GatewayEditLock.fallbackReason
+            return EmbeddedMenuRosterPolicy(isEnabled: false, caption: reason, disabledReason: reason)
+        }
+        if gatewaySnapshot.status != .reachable {
+            let status = statusText(gatewaySnapshot, phase: gatewayPhase)
             return EmbeddedMenuRosterPolicy(
-                isEnabled: !cutoverActive,
-                caption: "",
-                disabledReason: cutoverActive ? CutoverPresentation.switchingLockReason : nil
-            )
-        case .gateway:
-            if cutoverActive || cutoverSettingsLocked {
-                let reason = cutoverLockReason ?? CutoverPresentation.switchingLockReason
-                return EmbeddedMenuRosterPolicy(
-                    isEnabled: false,
-                    caption: reason,
-                    disabledReason: reason
-                )
-            }
-            if gatewaySnapshot.status != .reachable {
-                let status = statusText(gatewaySnapshot, phase: gatewayPhase)
-                return EmbeddedMenuRosterPolicy(
-                    isEnabled: false,
-                    caption: "Embedded engine — \(status)",
-                    disabledReason: "Embedded gateway: \(status)"
-                )
-            }
-            return EmbeddedMenuRosterPolicy(
-                isEnabled: true,
-                caption: embeddedRosterCaption,
-                disabledReason: nil
+                isEnabled: false,
+                caption: "Embedded gateway — \(status)",
+                disabledReason: "Embedded gateway: \(status)"
             )
         }
+        return EmbeddedMenuRosterPolicy(isEnabled: true, caption: embeddedRosterCaption, disabledReason: nil)
     }
 
     static func routingDetailsTitles(pinnedAlias: String?) -> [String] {
@@ -858,13 +800,11 @@ struct GatewayMenuPresentation {
     init(
         _ snapshot: GatewaySnapshot,
         phase: GatewayRuntime.Phase? = nil,
-        engine: CodexRoutingEngine = .legacy,
         settingsLocked: Bool = false
     ) {
         self.settingsLocked = settingsLocked
-        needsAttention = Self.needsAttention(status: snapshot.status, phase: phase, engine: engine)
-        recoveryAction = Self.recoveryAction(status: snapshot.status, phase: phase, engine: engine,
-                                             settingsLocked: settingsLocked)
+        needsAttention = Self.needsAttention(status: snapshot.status, phase: phase)
+        recoveryAction = Self.recoveryAction(status: snapshot.status, phase: phase, settingsLocked: settingsLocked)
         title = (needsAttention ? "⚠ " : "") + "Providers · \(Self.statusText(snapshot, phase: phase))"
         let accounts = snapshot.status == .reachable ? snapshot.accounts : []
         groups = Dictionary(grouping: accounts, by: \.provider).map { provider, accounts in
@@ -1027,21 +967,18 @@ struct GatewayMenuPresentation {
         return snapshot.status.message
     }
 
-    /// A quiet "Not configured" line is expected while the legacy engine runs
-    /// without the embedded gateway; everything else that isn't reachable warns.
-    static func needsAttention(status: GatewayStatus, phase: GatewayRuntime.Phase?, engine: CodexRoutingEngine) -> Bool {
+    /// The embedded gateway routes Codex, so any non-reachable state warns.
+    static func needsAttention(status: GatewayStatus, phase: GatewayRuntime.Phase?) -> Bool {
         if phase == .crashed { return true }
-        if phase == .starting || status == .reachable { return false }
-        return status != .notConfigured || engine == .gateway
+        return phase != .starting && status != .reachable
     }
 
     static func recoveryAction(
         status: GatewayStatus,
         phase: GatewayRuntime.Phase?,
-        engine: CodexRoutingEngine,
         settingsLocked: Bool = false
     ) -> ProvidersRecoveryAction? {
-        guard needsAttention(status: status, phase: phase, engine: engine) else { return nil }
+        guard needsAttention(status: status, phase: phase) else { return nil }
         if phase == .crashed || status == .unreachable {
             return settingsLocked ? .openGatewaySettings : .restartGateway
         }
@@ -1185,8 +1122,8 @@ struct GatewayMenuPresentation {
         includeAccountRows: Bool = true,
         recovery: ((ProvidersRecoveryAction) -> Void)? = nil
     ) {
-        let locked = settingsLocked || (model?.cutoverSettingsLocked ?? false)
-        let lockTip = model?.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+        let locked = settingsLocked || (model?.isGatewayEditLocked ?? false)
+        let lockTip = model?.gatewayEditLockReason ?? GatewayEditLock.fallbackReason
         let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
         if needsAttention { header.toolTip = "The providers gateway needs attention." }
         menu.addItem(header)
@@ -1256,7 +1193,7 @@ struct GatewayMenuPresentation {
                 actions.addItem(item)
                 actions.addItem(.separator())
                 for action in GatewayMenuAccountAction.available(
-                    for: account, showsPriority: model.configuration.engine == .gateway
+                    for: account, showsPriority: true
                 ) {
                     let command = NSMenuItem(title: action.title, action: #selector(GatewayViewModel.manageGatewayAccount(_:)), keyEquivalent: "")
                     command.target = model
@@ -1340,5 +1277,167 @@ private struct GatewayAccountRow: View {
             displayIdentity: displayIdentity,
             now: now
         ))
+    }
+}
+
+// MARK: - Menu bar status
+
+/// Single health tier for the menu bar icon and summary. Each tier has its own
+/// glyph so state never depends on color alone.
+enum MenuHealthTier: String, Equatable, CaseIterable {
+    case ok, working, degraded, error, offline
+
+    var label: String {
+        switch self {
+        case .ok: "Ready"
+        case .working: "Working"
+        case .degraded: "Degraded"
+        case .error: "Needs attention"
+        case .offline: "Offline"
+        }
+    }
+}
+
+enum MenuStatusTint: Equatable {
+    case none, green, orange, red
+
+    var color: NSColor? {
+        switch self {
+        case .none: nil
+        case .green: .systemGreen
+        case .orange: .systemOrange
+        case .red: .systemRed
+        }
+    }
+}
+
+struct MenuStatusInput {
+    var proxyPort: Int?
+    var routingState: CodexRoutingState = .enabled
+    var servedCount = 0
+    var lastActivityAt: Date?
+    var lastActivityAlias: String?
+    var tasksRunning = false
+    var gatewayEnabled = true
+    var gatewayPhase: GatewayRuntime.Phase = .stopped
+    var gatewayStatus: GatewayStatus = .notConfigured
+    /// Set while an interrupted legacy engine-switch journal blocks the gateway.
+    var gatewayBlockedReason: String?
+    var settingsLocked = false
+    var localProxyRestoreFailed = false
+    var accountCount = 0
+    var eligibleAccountCount = 0
+    var now = Date()
+}
+
+struct MenuStatusPresentation: Equatable {
+    let tier: MenuHealthTier
+    let reason: String
+    let symbolName: String
+    let tint: MenuStatusTint
+    let summaryTitle: String
+    let accessibilityDescription: String
+
+    var usesTemplateImage: Bool { tint == .none }
+
+    static let recentActivityWindow: TimeInterval = 90
+
+    init(_ input: MenuStatusInput) {
+        let (tier, reason) = Self.tier(input)
+        self.tier = tier
+        self.reason = reason
+        switch tier {
+        case .ok:
+            symbolName = "arrow.triangle.2.circlepath.circle.fill"
+            tint = .none
+        case .working:
+            symbolName = input.tasksRunning ? "play.circle.fill" : "bolt.horizontal.circle.fill"
+            tint = .green
+        case .degraded:
+            symbolName = "exclamationmark.circle.fill"
+            tint = .orange
+        case .error:
+            symbolName = "xmark.octagon.fill"
+            tint = .red
+        case .offline:
+            symbolName = "bolt.slash.circle"
+            tint = .none
+        }
+        summaryTitle = Self.summaryTitle(input)
+        let state = reason.isEmpty ? tier.label : "\(tier.label) — \(reason)"
+        accessibilityDescription = "CodexSwap, \(state)"
+    }
+
+    private static func blockedReason(_ input: MenuStatusInput) -> String? {
+        guard let reason = input.gatewayBlockedReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !reason.isEmpty else { return nil }
+        return reason
+    }
+
+    private static func isRecentlyActive(_ input: MenuStatusInput) -> Bool {
+        input.routingState == .enabled && input.lastActivityAt.map {
+            input.now.timeIntervalSince($0) < recentActivityWindow
+        } == true
+    }
+
+    static func tier(_ input: MenuStatusInput) -> (MenuHealthTier, String) {
+        guard input.proxyPort != nil else { return (.offline, "proxy not running") }
+        if blockedReason(input) != nil { return (.error, "gateway blocked") }
+        if case .needsRepair = input.routingState { return (.error, "routing needs repair") }
+        if !input.gatewayEnabled { return (.error, "gateway off") }
+        if input.gatewayPhase == .crashed { return (.error, "gateway crashed") }
+        if input.gatewayPhase == .starting { return (.degraded, "gateway starting") }
+        if input.gatewayStatus != .reachable {
+            return (.degraded, "gateway \(input.gatewayStatus.message.lowercased())")
+        }
+        if input.localProxyRestoreFailed { return (.degraded, "local proxy didn't start") }
+        if input.accountCount > 0, input.eligibleAccountCount == 0 { return (.degraded, "no accounts available") }
+        if input.tasksRunning { return (.working, "tasks running") }
+        if isRecentlyActive(input) { return (.working, "routing requests") }
+        return (.ok, "")
+    }
+
+    static func summaryTitle(_ input: MenuStatusInput) -> String {
+        guard let port = input.proxyPort else { return "○ Offline — proxy not running" }
+        if let blocked = blockedReason(input) { return "⚠ Gateway blocked — \(blocked)" }
+        if case .needsRepair = input.routingState {
+            return "⚠ Proxy ready — routing needs repair"
+        }
+        if !input.gatewayEnabled { return "⚠ Embedded gateway off — turn it on in Gateway settings" }
+        let crashAction = input.settingsLocked ? "open Gateway settings" : "restart from Providers"
+        switch input.gatewayPhase {
+        case .crashed: return "⚠ Gateway crashed — \(crashAction)"
+        case .starting: return "◌ Gateway starting…"
+        case .stopped, .running:
+            if input.gatewayStatus != .reachable {
+                return "⚠ Gateway \(input.gatewayStatus.message.lowercased())"
+            }
+        }
+        if input.localProxyRestoreFailed {
+            return "⚠ Local proxy didn't start — open Gateway settings"
+        }
+        if input.accountCount > 0, input.eligibleAccountCount == 0 {
+            return "⚠ Degraded — no accounts available"
+        }
+        switch input.routingState {
+        case .disabled:
+            return "● Proxy ready — routing disabled"
+        case .needsRepair:
+            return "⚠ Proxy ready — routing needs repair"
+        case .enabled:
+            if input.servedCount == 0 { return "● Ready — waiting for Codex on :\(port)" }
+            if let last = input.lastActivityAt, input.now.timeIntervalSince(last) < recentActivityWindow {
+                return "● Working — \(input.lastActivityAlias ?? "account") · \(ago(last, now: input.now))"
+            }
+            return "● Ready — idle · \(input.servedCount) served"
+        }
+    }
+
+    static func ago(_ date: Date, now: Date) -> String {
+        let s = Int(now.timeIntervalSince(date))
+        if s < 5 { return "just now" }
+        if s < 60 { return "\(s)s ago" }
+        if s < 3600 { return "\(s / 60)m ago" }
+        return "\(s / 3600)h ago"
     }
 }

@@ -38,9 +38,9 @@ final class GatewayMenuPresentationTests: XCTestCase {
         }
     }
 
-    func testUnconfiguredAndUnreachableEachShowASingleQuietLine() {
+    func testUnconfiguredAndUnreachableEachShowASingleWarningLine() {
         for (status, title) in [
-            (GatewayStatus.notConfigured, "Providers · Not configured"),
+            (GatewayStatus.notConfigured, "⚠ Providers · Not configured"),
             (.unreachable, "⚠ Providers · Unreachable"),
         ] {
             let presentation = GatewayMenuPresentation(GatewaySnapshot(status: status))
@@ -181,13 +181,12 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertTrue(GatewayMenuPresentation.usageWindows(for: .init(id: "none", provider: "claude"), now: now).isEmpty)
     }
 
-    func testLegacyNotConfiguredStaysQuietButEmbeddedNotConfiguredWarns() {
-        XCTAssertFalse(GatewayMenuPresentation.needsAttention(status: .notConfigured, phase: nil, engine: .legacy))
-        XCTAssertTrue(GatewayMenuPresentation.needsAttention(status: .notConfigured, phase: nil, engine: .gateway))
-        XCTAssertFalse(GatewayMenuPresentation.needsAttention(status: .reachable, phase: .running, engine: .gateway))
-        XCTAssertFalse(GatewayMenuPresentation.needsAttention(status: .unreachable, phase: .starting, engine: .gateway))
-        XCTAssertTrue(GatewayMenuPresentation.needsAttention(status: .notConfigured, phase: .crashed, engine: .legacy))
-        XCTAssertEqual(GatewayMenuPresentation(GatewaySnapshot(status: .notConfigured), engine: .gateway).title,
+    func testProviderWarningsReflectGatewayHealthAndStartup() {
+        XCTAssertTrue(GatewayMenuPresentation.needsAttention(status: .notConfigured, phase: nil))
+        XCTAssertFalse(GatewayMenuPresentation.needsAttention(status: .reachable, phase: .running))
+        XCTAssertFalse(GatewayMenuPresentation.needsAttention(status: .unreachable, phase: .starting))
+        XCTAssertTrue(GatewayMenuPresentation.needsAttention(status: .notConfigured, phase: .crashed))
+        XCTAssertEqual(GatewayMenuPresentation(GatewaySnapshot(status: .notConfigured)).title,
                        "⚠ Providers · Not configured")
     }
 
@@ -214,11 +213,10 @@ final class GatewayMenuPresentationTests: XCTestCase {
             (.unreachable, .starting, nil),
         ]
         for (status, phase, expected) in cases {
-            XCTAssertEqual(GatewayMenuPresentation.recoveryAction(status: status, phase: phase, engine: .gateway), expected,
+            XCTAssertEqual(GatewayMenuPresentation.recoveryAction(status: status, phase: phase), expected,
                            "\(status) \(String(describing: phase))")
         }
-        XCTAssertNil(GatewayMenuPresentation.recoveryAction(status: .notConfigured, phase: nil, engine: .legacy))
-        XCTAssertEqual(GatewayMenuPresentation.recoveryAction(status: .unreachable, phase: .running, engine: .gateway,
+        XCTAssertEqual(GatewayMenuPresentation.recoveryAction(status: .unreachable, phase: .running,
                                                               settingsLocked: true), .openGatewaySettings)
         XCTAssertEqual(ProvidersRecoveryAction.restartGateway.title, "Restart Gateway")
         XCTAssertEqual(ProvidersRecoveryAction.openGatewaySettings.title, "Open Gateway Settings…")
@@ -227,7 +225,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
     func testGatewayFailuresOfferSettingsWithoutADiagnosticsMenuItem() throws {
         let statuses: [GatewayStatus] = [.unsupported, .invalidResponse, .keychainUnavailable]
         for status in statuses {
-            let presentation = GatewayMenuPresentation(GatewaySnapshot(status: status), phase: .running, engine: .gateway)
+            let presentation = GatewayMenuPresentation(GatewaySnapshot(status: status), phase: .running)
             var received: [ProvidersRecoveryAction] = []
             let menu = NSMenu()
             presentation.append(to: menu) { received.append($0) }
@@ -241,7 +239,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
     }
 
     func testRecoveryItemIsAppendedOnlyWithAHandlerAndInvokesTheMatchedAction() throws {
-        let presentation = GatewayMenuPresentation(GatewaySnapshot(status: .unreachable), phase: .running, engine: .gateway)
+        let presentation = GatewayMenuPresentation(GatewaySnapshot(status: .unreachable), phase: .running)
         let quiet = NSMenu()
         presentation.append(to: quiet)
         XCTAssertEqual(quiet.items.count, 1)
@@ -281,7 +279,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
         model.updateSignIn(GatewaySignInPresentation(provider: "Claude"))
         let menu = NSMenu()
         var received: [ProvidersRecoveryAction] = []
-        GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway).append(
+        GatewayMenuPresentation(snapshot, phase: .running).append(
             to: menu, model: model, includeAccountRows: false
         ) { received.append($0) }
 
@@ -345,7 +343,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
 
     func testSettingsLockedStateDisablesRestartRecoveryAndPreservesLockFlag() {
         let locked = GatewayMenuPresentation(
-            GatewaySnapshot(status: .unreachable), phase: .running, engine: .gateway, settingsLocked: true
+            GatewaySnapshot(status: .unreachable), phase: .running, settingsLocked: true
         )
         XCTAssertTrue(locked.settingsLocked)
         XCTAssertEqual(locked.recoveryAction, .openGatewaySettings)
@@ -369,8 +367,8 @@ final class GatewayMenuPresentationTests: XCTestCase {
         let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.8", accounts: [account])
         let runtime = GatewayRuntime(.running, connection: snapshot)
 
-        let lockedModel = GatewayViewModel(runtime: runtime, cutoverSettingsLocked: true)
-        let lockedPresentation = GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway, settingsLocked: true)
+        let lockedModel = GatewayViewModel(runtime: runtime, legacyJournalStatus: .applying)
+        let lockedPresentation = GatewayMenuPresentation(snapshot, phase: .running, settingsLocked: true)
         let lockedMenu = NSMenu()
         lockedPresentation.append(to: lockedMenu, model: lockedModel)
 
@@ -383,14 +381,14 @@ final class GatewayMenuPresentationTests: XCTestCase {
         let lockedSubmenu = try XCTUnwrap(lockedManage.submenu)
         XCTAssertFalse(lockedSubmenu.autoenablesItems)
         let lockedActions = lockedSubmenu.items.filter { $0.action != nil }
-        XCTAssertEqual(lockedActions.map(\.title), ["Disable", "Refresh Credentials", "Remove Account…"])
+        XCTAssertEqual(lockedActions.map(\.title), ["Disable", "Set Priority…", "Refresh Credentials", "Remove Account…"])
         for actionItem in lockedActions {
             XCTAssertFalse(actionItem.isEnabled, "\(actionItem.title) must be disabled when locked")
             XCTAssertNotNil(actionItem.toolTip, "\(actionItem.title) should explain why it is locked")
         }
 
-        let unlockedModel = GatewayViewModel(runtime: runtime, cutoverSettingsLocked: false)
-        let unlockedPresentation = GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway, settingsLocked: false)
+        let unlockedModel = GatewayViewModel(runtime: runtime)
+        let unlockedPresentation = GatewayMenuPresentation(snapshot, phase: .running, settingsLocked: false)
         let unlockedMenu = NSMenu()
         unlockedPresentation.append(to: unlockedMenu, model: unlockedModel)
 
@@ -400,13 +398,13 @@ final class GatewayMenuPresentationTests: XCTestCase {
 
         let unlockedManage = try XCTUnwrap(unlockedMenu.items.first(where: { $0.title == "managed@example.test" }))
         let unlockedActions = try XCTUnwrap(unlockedManage.submenu).items.filter { $0.action != nil }
-        XCTAssertEqual(unlockedActions.map(\.title), ["Disable", "Refresh Credentials", "Remove Account…"])
+        XCTAssertEqual(unlockedActions.map(\.title), ["Disable", "Set Priority…", "Refresh Credentials", "Remove Account…"])
         for actionItem in unlockedActions {
             XCTAssertTrue(actionItem.isEnabled, "\(actionItem.title) should be enabled when unlocked")
         }
     }
 
-    func testEmbeddedModeRosterCaptionAndCutoverLockedDisabledRow() {
+    func testEmbeddedRosterCaptionAndLockedDisabledRow() {
         XCTAssertEqual(
             GatewayMenuPresentation.embeddedRosterCaption,
             "Click to collapse · drag to rank · double-click to pin."
@@ -423,9 +421,9 @@ final class GatewayMenuPresentationTests: XCTestCase {
             windows: [],
             costEstimate: nil,
             allowsSingleClick: false,
-            disabledReason: CutoverPresentation.switchingLockReason
+            disabledReason: GatewayEditLock.fallbackReason
         )
-        XCTAssertTrue(lockedRow.accessibilitySummary.contains(CutoverPresentation.switchingLockReason))
+        XCTAssertTrue(lockedRow.accessibilitySummary.contains(GatewayEditLock.fallbackReason))
         XCTAssertFalse(lockedRow.accessibilitySummary.contains("Unavailable"))
         XCTAssertFalse(lockedRow.accessibilitySummary.contains("double-click to pin"))
 
@@ -436,42 +434,14 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertTrue(bare.accessibilitySummary.contains("Unavailable"))
     }
 
-    func testRosterPolicyCoversLegacyGatewayCutoverAndGatewayHealthStates() {
+    func testRosterPolicyCoversSettingsLocksAndGatewayHealthStates() {
         let reachable = GatewaySnapshot(status: .reachable, version: "8.1.14")
         let unreachable = GatewaySnapshot(status: .unreachable)
         let notConfigured = GatewaySnapshot(status: .notConfigured)
 
-        // Legacy unlocked & cutover active.
-        XCTAssertEqual(
-            GatewayMenuPresentation.rosterPolicy(
-                engine: .legacy,
-                cutoverActive: false,
-                cutoverSettingsLocked: true,
-                cutoverLockReason: "Ignored in legacy",
-                gatewaySnapshot: unreachable,
-                gatewayPhase: .crashed
-            ),
-            EmbeddedMenuRosterPolicy(isEnabled: true, caption: "", disabledReason: nil)
-        )
-        XCTAssertEqual(
-            GatewayMenuPresentation.rosterPolicy(
-                engine: .legacy,
-                cutoverActive: true,
-                cutoverSettingsLocked: false,
-                cutoverLockReason: nil,
-                gatewaySnapshot: reachable,
-                gatewayPhase: .running
-            ),
-            EmbeddedMenuRosterPolicy(isEnabled: false, caption: "", disabledReason: CutoverPresentation.switchingLockReason)
-        )
-
         // Gateway reachable unlocked.
         XCTAssertEqual(
             GatewayMenuPresentation.rosterPolicy(
-                engine: .gateway,
-                cutoverActive: false,
-                cutoverSettingsLocked: false,
-                cutoverLockReason: nil,
                 gatewaySnapshot: reachable,
                 gatewayPhase: .running
             ),
@@ -482,81 +452,64 @@ final class GatewayMenuPresentationTests: XCTestCase {
             )
         )
 
-        // Gateway cutover active / settings locked.
+        // A lock uses the fallback copy unless given a specific reason.
         XCTAssertEqual(
             GatewayMenuPresentation.rosterPolicy(
-                engine: .gateway,
-                cutoverActive: true,
-                cutoverSettingsLocked: false,
-                cutoverLockReason: nil,
+                settingsLocked: true,
                 gatewaySnapshot: reachable,
                 gatewayPhase: .running
             ),
             EmbeddedMenuRosterPolicy(
                 isEnabled: false,
-                caption: CutoverPresentation.switchingLockReason,
-                disabledReason: CutoverPresentation.switchingLockReason
+                caption: GatewayEditLock.fallbackReason,
+                disabledReason: GatewayEditLock.fallbackReason
             )
         )
         XCTAssertEqual(
             GatewayMenuPresentation.rosterPolicy(
-                engine: .gateway,
-                cutoverActive: false,
-                cutoverSettingsLocked: true,
-                cutoverLockReason: "Finish or roll back the interrupted engine switch.",
+                settingsLocked: true,
+                lockReason: "A previous migration was interrupted.",
                 gatewaySnapshot: reachable,
                 gatewayPhase: .running
             ),
             EmbeddedMenuRosterPolicy(
                 isEnabled: false,
-                caption: "Finish or roll back the interrupted engine switch.",
-                disabledReason: "Finish or roll back the interrupted engine switch."
+                caption: "A previous migration was interrupted.",
+                disabledReason: "A previous migration was interrupted."
             )
         )
 
         // Gateway unreachable, starting, and crashed.
         XCTAssertEqual(
             GatewayMenuPresentation.rosterPolicy(
-                engine: .gateway,
-                cutoverActive: false,
-                cutoverSettingsLocked: false,
-                cutoverLockReason: nil,
                 gatewaySnapshot: unreachable,
                 gatewayPhase: .running
             ),
             EmbeddedMenuRosterPolicy(
                 isEnabled: false,
-                caption: "Embedded engine — Unreachable",
+                caption: "Embedded gateway — Unreachable",
                 disabledReason: "Embedded gateway: Unreachable"
             )
         )
         XCTAssertEqual(
             GatewayMenuPresentation.rosterPolicy(
-                engine: .gateway,
-                cutoverActive: false,
-                cutoverSettingsLocked: false,
-                cutoverLockReason: nil,
                 gatewaySnapshot: unreachable,
                 gatewayPhase: .starting
             ),
             EmbeddedMenuRosterPolicy(
                 isEnabled: false,
-                caption: "Embedded engine — Starting…",
+                caption: "Embedded gateway — Starting…",
                 disabledReason: "Embedded gateway: Starting…"
             )
         )
         XCTAssertEqual(
             GatewayMenuPresentation.rosterPolicy(
-                engine: .gateway,
-                cutoverActive: false,
-                cutoverSettingsLocked: false,
-                cutoverLockReason: nil,
                 gatewaySnapshot: notConfigured,
                 gatewayPhase: .crashed
             ),
             EmbeddedMenuRosterPolicy(
                 isEnabled: false,
-                caption: "Embedded engine — Gateway crashed",
+                caption: "Embedded gateway — Gateway crashed",
                 disabledReason: "Embedded gateway: Gateway crashed"
             )
         )
@@ -573,89 +526,34 @@ final class GatewayMenuPresentationTests: XCTestCase {
         )
     }
 
-    func testMenuPinToggleGateEnforcesEngineLocksReachabilityAndInFlightExclusivity() {
+    func testMenuPinToggleGateEnforcesSettingsLocksReachabilityAndInFlightExclusivity() {
         var gate = MenuPinToggleGate()
 
-        // Legacy mode ignores gateway-only locks, respects cutoverActive and inFlight.
-        XCTAssertTrue(gate.canBegin(
-            engine: .legacy,
-            cutoverActive: false,
-            cutoverSettingsLocked: true,
-            gatewayReachable: false,
-            accountOperationInFlight: true
+        XCTAssertFalse(gate.canBegin(
+            settingsLocked: true, gatewayReachable: true, accountOperationInFlight: false
         ))
         XCTAssertFalse(gate.canBegin(
-            engine: .legacy,
-            cutoverActive: true,
-            cutoverSettingsLocked: false,
-            gatewayReachable: true,
-            accountOperationInFlight: false
-        ))
-
-        // Gateway mode enforces every gate condition.
-        XCTAssertFalse(gate.canBegin(
-            engine: .gateway,
-            cutoverActive: true,
-            cutoverSettingsLocked: false,
-            gatewayReachable: true,
-            accountOperationInFlight: false
+            settingsLocked: false, gatewayReachable: false, accountOperationInFlight: false
         ))
         XCTAssertFalse(gate.canBegin(
-            engine: .gateway,
-            cutoverActive: false,
-            cutoverSettingsLocked: true,
-            gatewayReachable: true,
-            accountOperationInFlight: false
-        ))
-        XCTAssertFalse(gate.canBegin(
-            engine: .gateway,
-            cutoverActive: false,
-            cutoverSettingsLocked: false,
-            gatewayReachable: false,
-            accountOperationInFlight: false
-        ))
-        XCTAssertFalse(gate.canBegin(
-            engine: .gateway,
-            cutoverActive: false,
-            cutoverSettingsLocked: false,
-            gatewayReachable: true,
-            accountOperationInFlight: true
+            settingsLocked: false, gatewayReachable: true, accountOperationInFlight: true
         ))
         XCTAssertTrue(gate.tryBegin(
-            engine: .gateway,
-            cutoverActive: false,
-            cutoverSettingsLocked: false,
-            gatewayReachable: true,
-            accountOperationInFlight: false
+            settingsLocked: false, gatewayReachable: true, accountOperationInFlight: false
         ))
         XCTAssertTrue(gate.inFlight)
         XCTAssertFalse(gate.tryBegin(
-            engine: .gateway,
-            cutoverActive: false,
-            cutoverSettingsLocked: false,
-            gatewayReachable: true,
-            accountOperationInFlight: false
-        ))
-        XCTAssertFalse(gate.canBegin(
-            engine: .legacy,
-            cutoverActive: false,
-            cutoverSettingsLocked: false,
-            gatewayReachable: true,
-            accountOperationInFlight: false
+            settingsLocked: false, gatewayReachable: true, accountOperationInFlight: false
         ))
 
         gate.finish()
         XCTAssertFalse(gate.inFlight)
         XCTAssertTrue(gate.canBegin(
-            engine: .gateway,
-            cutoverActive: false,
-            cutoverSettingsLocked: false,
-            gatewayReachable: true,
-            accountOperationInFlight: false
+            settingsLocked: false, gatewayReachable: true, accountOperationInFlight: false
         ))
     }
 
-    func testGatewayUsageAutoRefreshTrackerHandlesSingleAttemptTokenRotationManualRefreshReachabilityCutoverAndStaleCancellation() throws {
+    func testGatewayUsageAutoRefreshTrackerHandlesSingleAttemptTokenRotationManualRefreshReachabilityResetAndStaleCancellation() throws {
         var tracker = GatewayUsageAutoRefreshTracker()
         let idA = UUID()
         let idB = UUID()
@@ -686,7 +584,6 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertNil(tracker.nextBatch(
             accounts: [accountA],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: false,
             isTaskInFlight: false
         ))
@@ -696,7 +593,6 @@ final class GatewayMenuPresentationTests: XCTestCase {
         let batch1 = try XCTUnwrap(tracker.nextBatch(
             accounts: [accountA],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
@@ -706,7 +602,6 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertNil(tracker.nextBatch(
             accounts: [accountA],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
@@ -716,14 +611,12 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertNil(tracker.nextBatch(
             accounts: [accountA, accountB],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: true
         ))
         let batch2 = try XCTUnwrap(tracker.nextBatch(
             accounts: [accountA, accountB],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
@@ -735,7 +628,6 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertNil(tracker.nextBatch(
             accounts: [populatedA],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
@@ -750,7 +642,6 @@ final class GatewayMenuPresentationTests: XCTestCase {
         let batch3 = try XCTUnwrap(tracker.nextBatch(
             accounts: [failedA, attemptedB, attemptedC],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
@@ -765,7 +656,6 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertNil(tracker.nextBatch(
             accounts: [failedA, loggedOutB, disabledC],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
@@ -780,7 +670,6 @@ final class GatewayMenuPresentationTests: XCTestCase {
         let batch4 = try XCTUnwrap(tracker.nextBatch(
             accounts: [rotatedA, recoveredB, reenabledC],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
@@ -800,7 +689,6 @@ final class GatewayMenuPresentationTests: XCTestCase {
         XCTAssertNil(tracker.nextBatch(
             accounts: [rotatedA, populatedB],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
@@ -822,46 +710,28 @@ final class GatewayMenuPresentationTests: XCTestCase {
         let batch5 = try XCTUnwrap(tracker.nextBatch(
             accounts: [rotatedA3],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
         tracker.revertCancelled(accountIDs: batch5.accountIDs, generation: batch5.generation)
         XCTAssertNil(tracker.attempts[idA])
 
-        // 7. Cutover and .legacy mode reset attempts and advance generation.
-        _ = tracker.nextBatch(
+        // 7. Leaving gateway mode resets attempts and advances the generation.
+        let finalBatch = try XCTUnwrap(tracker.nextBatch(
             accounts: [rotatedA3],
             isGatewayMode: true,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
-        )
+        ))
         XCTAssertNotNil(tracker.attempts[idA])
         XCTAssertNil(tracker.nextBatch(
             accounts: [rotatedA3],
-            isGatewayMode: true,
-            isCutoverActive: true,
-            isGatewayReachable: true,
-            isTaskInFlight: false
-        ))
-        XCTAssertTrue(tracker.attempts.isEmpty)
-
-        _ = tracker.nextBatch(
-            accounts: [rotatedA3],
-            isGatewayMode: true,
-            isCutoverActive: false,
-            isGatewayReachable: true,
-            isTaskInFlight: false
-        )
-        XCTAssertNil(tracker.nextBatch(
-            accounts: [rotatedA3],
             isGatewayMode: false,
-            isCutoverActive: false,
             isGatewayReachable: true,
             isTaskInFlight: false
         ))
         XCTAssertTrue(tracker.attempts.isEmpty)
+        XCTAssertGreaterThan(tracker.generation, finalBatch.generation)
     }
 
     func testSignInFinalizingTitleAndMenuHidesCancelItem() {
@@ -874,7 +744,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
         let model = GatewayViewModel(runtime: GatewayRuntime(.running, connection: snapshot))
         model.updateSignIn(presentation)
         let menu = NSMenu()
-        GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway).append(to: menu, model: model)
+        GatewayMenuPresentation(snapshot, phase: .running).append(to: menu, model: model)
         let titles = menu.items.map(\.title)
         XCTAssertTrue(titles.contains("Finishing Codex sign-in…"))
         XCTAssertFalse(titles.contains("Cancel Sign-in"))
@@ -939,7 +809,7 @@ final class GatewayMenuPresentationTests: XCTestCase {
         )
         let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: [emailLessPlus])
         let model = GatewayViewModel(runtime: GatewayRuntime(.running, connection: snapshot))
-        let presentation = GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway)
+        let presentation = GatewayMenuPresentation(snapshot, phase: .running)
 
         XCTAssertNil(GatewayMenuPresentation.menuDisplayIdentity(for: emailLessPlus, among: [emailLessPlus]))
 

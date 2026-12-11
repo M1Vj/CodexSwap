@@ -2,13 +2,7 @@ import Foundation
 import SwapKit
 
 extension GatewayViewModel {
-    /// Gateway policy stays editable after cutover; active, interrupted, or failed engine switches lock it.
-    var canEditRouting: Bool {
-        GatewayRoutingPresentation.canEditRouting(
-            settingsLocked: cutoverSettingsLocked,
-            cutoverOperation: cutoverOperation
-        )
-    }
+    var canEditRouting: Bool { !isGatewayEditLocked }
 
     func updateRouting(_ change: (inout GatewayRoutingOptions) -> Void) {
         updatePolicy {
@@ -75,10 +69,10 @@ extension GatewayViewModel {
         guard routingSaveTask != nil else { return }
         routingSaveTask?.cancel()
         routingSaveTask = nil
-        guard canEditRouting else { return }
+        guard gatewayStartupBlockReason == nil else { return }
         let draft = configuration
         do {
-            var stored = try settings.load() ?? draft
+            var stored = try settings.load(avoidingProxyPort: frontDoorProxyPort) ?? draft
             stored.routing = draft.routing
             stored.network = draft.network
             stored.providers = draft.providers
@@ -91,17 +85,19 @@ extension GatewayViewModel {
     }
 
     /// Persists every policy section (routing, network, providers, model rules, health polling) on top
-    /// of the latest stored settings so a save never overwrites the enable flag, port, or engine another
+    /// of the latest stored settings so a save never overwrites the enable flag or port another
     /// owner wrote, then reconfigures the gateway.
     func saveRouting() {
+        // Keep the draft pending until termination succeeds or is refused.
+        if isTerminating, routingSaveTask != nil { return }
         routingSaveTask = nil
-        guard canEditRouting else {
-            updateRoutingSaveStatus(.failed(cutoverLockReason ?? CutoverPresentation.switchingLockReason))
+        if let gatewayEditLockReason {
+            updateRoutingSaveStatus(.failed(gatewayEditLockReason))
             return
         }
         let draft = configuration
         do {
-            var stored = try settings.load() ?? draft
+            var stored = try settings.load(avoidingProxyPort: frontDoorProxyPort) ?? draft
             stored.routing = draft.routing
             stored.network = draft.network
             stored.providers = draft.providers
@@ -109,7 +105,7 @@ extension GatewayViewModel {
             stored.pollSeconds = draft.pollSeconds
             try settings.save(stored)
             adoptConfiguration(stored)
-            if !cutoverSettingsLocked, stored.embeddedGatewayEnabled {
+            if stored.embeddedGatewayEnabled {
                 apply()
                 updateRoutingSaveStatus(.applied)
             } else {

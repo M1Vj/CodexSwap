@@ -26,7 +26,26 @@ final class UsageMonitorWindowTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: supportDir) }
 
         let store = AccountStore(url: supportDir.appendingPathComponent("accounts.json"))
-        let account = await store.upsert(Account(alias: "fixture", needsLogin: true, routingEnabled: false))
+        let authDirectory = supportDir.appendingPathComponent("Gateway/auth", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: authDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
+        )
+        let credential = authDirectory.appendingPathComponent("fixture.json")
+        try Data(
+            #"{"type":"codex","account_id":"fixture-account","email":"fixture@example.test","access_token":"fixture","disabled":true}"#.utf8
+        ).write(to: credential)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credential.path)
+
+        let gatewayAccounts = GatewayCodexAccounts(supportDirectory: supportDir, legacyStore: store)
+        let roster = await gatewayAccounts.all()
+        let gatewayAccount = try XCTUnwrap(roster.first)
+        let account = await store.upsert(Account(
+            alias: gatewayAccount.alias,
+            accountID: gatewayAccount.accountID,
+            needsLogin: true,
+            routingEnabled: false,
+            telemetryID: gatewayAccount.telemetryID
+        ))
         let telemetry = UsageTelemetryStore(
             url: supportDir.appendingPathComponent(UsageTelemetryStore.defaultFileName),
             enabled: true

@@ -845,13 +845,12 @@ final class OpenCodeProxySettingsTests: XCTestCase {
 
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "strip-test", accountID: "strip-test", accessToken: "test-token"))
-
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         var mutableSettings = Settings.default
         mutableSettings.openCodeProxyModelsEnabled = false
         let disabledSettings = mutableSettings
-        let server = ProxyServer(store: store, config: config, settingsProvider: { disabledSettings })
+        let server = ProxyServer(config: config, settingsProvider: { disabledSettings })
         try await server.start()
         defer { Task { await server.stop() } }
 
@@ -910,9 +909,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         var config = ProxyServer.Config()
         config.dispatcherCatalog = catalogCache
         config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "synthetic-key")) }
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { settingsBox.get() }
         )
@@ -1537,8 +1534,7 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         var config = ProxyServer.Config()
         config.dispatcherCatalog = catalogCache
         config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "synthetic-key")) }
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        let server = ProxyServer(store: store, config: config, settingsProvider: { settings })
+        let server = ProxyServer(config: config, settingsProvider: { settings })
         try await server.start()
         defer { Task { await server.stop() } }
         let boundProxyPort = await server.port()
@@ -1821,9 +1817,8 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
         var config = ProxyServer.Config()
         config.dispatcherCatalog = catalogCache
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        config.gatewayRoute = { .unavailable }
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { settings },
             sink: usageRecorder,
@@ -1834,6 +1829,14 @@ final class OpenCodeProxySettingsTests: XCTestCase {
         try await server.start()
         let boundProxyPort = await server.port()
         let proxyPort = try XCTUnwrap(boundProxyPort)
+
+        var native = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")
+        native.method = .POST
+        native.headers.add(name: "Content-Type", value: "application/json")
+        native.body = .bytes(ByteBuffer(string: #"{"model":"gpt-6.2-sol","input":"hi"}"#))
+        let nativeResponse = try await HTTPClient.shared.execute(native, timeout: .seconds(5))
+        XCTAssertEqual(nativeResponse.status, .badGateway)
+        _ = try await nativeResponse.body.collect(upTo: 4_096)
 
         // A. tinsel-alpha-free with reasoning.effort="medium" clamps to "max" and hits /zen/v1/responses.
         var tinselReq = HTTPClientRequest(url: "http://127.0.0.1:\(proxyPort)/backend-api/codex/responses")

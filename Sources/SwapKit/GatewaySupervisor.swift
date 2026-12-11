@@ -136,10 +136,10 @@ public actor GatewaySupervisor {
         (updates, continuation) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
     }
 
-    public func configure(_ settings: EmbeddedGatewaySettings) {
+    public func configure(_ settings: EmbeddedGatewaySettings, proxyPort: Int? = nil) {
         guard !Task.isCancelled else { return }
         configuredSettings = settings
-        _ = transition(settings.embeddedGatewayEnabled ? settings : nil)
+        _ = transition(settings.embeddedGatewayEnabled ? settings : nil, proxyPort: proxyPort)
     }
 
     public func stop() async {
@@ -187,7 +187,7 @@ public actor GatewaySupervisor {
         return GatewayProxyTarget(port: port, clientAPIKey: try embeddedClientAPIKey())
     }
 
-    private func transition(_ settings: EmbeddedGatewaySettings?) -> Task<Void, Never> {
+    private func transition(_ settings: EmbeddedGatewaySettings?, proxyPort: Int? = nil) -> Task<Void, Never> {
         managedInstance = nil
         invalidateProbeGeneration()
         let previous = lifecycle
@@ -196,7 +196,7 @@ public actor GatewaySupervisor {
             await previous?.value
             guard !Task.isCancelled else { return }
             if let settings {
-                await supervise(settings)
+                await supervise(settings, proxyPort: proxyPort)
             } else {
                 publish(GatewayRuntime())
             }
@@ -217,14 +217,6 @@ public actor GatewaySupervisor {
         try await accountManagement().refreshModelDefinitions()
     }
 
-    func cutoverSnapshot() async throws -> GatewaySnapshot {
-        guard let (instance, client) = managedInstance, process?.isRunning == true else { throw GatewayError.unavailable }
-        let snapshot = await probe(client)
-        guard managedInstance?.0.secret == instance.secret, process?.isRunning == true,
-              snapshot.status == .reachable else { throw GatewayError.unavailable }
-        return snapshot
-    }
-
     func managementSession() async throws -> (GatewaySnapshot, GatewayAccountManagement) {
         guard let (instance, client) = managedInstance, process?.isRunning == true else { throw GatewayError.unavailable }
         let snapshot = await probe(client)
@@ -233,9 +225,6 @@ public actor GatewaySupervisor {
               snapshot.status == .reachable else { throw GatewayError.unavailable }
         return (snapshot, try client.accountManagement())
     }
-
-    func managesPort(_ port: Int) -> Bool { managedInstance?.0.port == port && process?.isRunning == true }
-    func hasBundledExecutable() -> Bool { FileManager.default.isExecutableFile(atPath: binary.path) }
 
     public func refreshAccounts() async {
         _ = await performAccountRefresh()
@@ -342,7 +331,28 @@ public actor GatewaySupervisor {
         continuation.yield(value)
     }
 
-    private func supervise(_ settings: EmbeddedGatewaySettings) async {
+    private func reportLaunchBlock(_ settings: EmbeddedGatewaySettings, proxyPort: Int?) -> Bool {
+        let supportDirectory = dataDirectory.deletingLastPathComponent()
+        let status = LocalProxyLifecycle.legacyJournalStatus(in: supportDirectory)
+        if !status.allowsGatewayStartup {
+            let error: LocalProxyLifecycleError = status == .unreadable ? .journalUnavailable : .journalRequiresRecovery
+            diagnosticsLog.record(component: .proxy, operation: .configuration, outcome: .failed,
+                                  level: .error, code: status == .unreadable ? .io : .unavailable)
+            publish(GatewayRuntime(.stopped, lastError: error.localizedDescription))
+            return true
+        }
+        let frontDoorPort = proxyPort ?? GatewaySettingsStore.configuredProxyPort(in: supportDirectory)
+        if settings.conflictsWithProxyPort(frontDoorPort) {
+            diagnosticsLog.record(component: .proxy, operation: .configuration, outcome: .failed,
+                                  level: .error, code: .invalidInput)
+            publish(GatewayRuntime(.crashed, lastError: "The gateway port must differ from the CodexSwap front-door proxy port."))
+            return true
+        }
+        return false
+    }
+
+    private func supervise(_ settings: EmbeddedGatewaySettings, proxyPort: Int?) async {
+        guard !reportLaunchBlock(settings, proxyPort: proxyPort) else { return }
         guard FileManager.default.isExecutableFile(atPath: binary.path) else {
             diagnosticsLog.record(component: .proxy, operation: .configuration, outcome: .failed,
                                   level: .error, code: .notFound)
@@ -400,6 +410,9 @@ public actor GatewaySupervisor {
         var delay = initialBackoff
         var lastError: String?
         while !Task.isCancelled {
+            // Fetch the cached catalog before checking the journal so no suspension can intervene before launch.
+            let knownSlugs = await DispatcherCatalogCache.shared.cachedKnownDispatcherSlugs()
+            guard !Task.isCancelled, !reportLaunchBlock(settings, proxyPort: proxyPort) else { return }
             invalidateProbeGeneration()
             publish(GatewayRuntime(.starting, lastError: lastError))
             let started = ContinuousClock.now
@@ -412,8 +425,6 @@ public actor GatewaySupervisor {
                 let client = try CLIProxyAPIClient(
                     configuration: settings.connection, managementKey: key, embeddedInstanceSecret: instance.secret
                 )
-                // Use cached dispatcher provenance only (zero network requests when OpenCode Proxy is disabled).
-                let knownSlugs = await DispatcherCatalogCache.shared.cachedKnownDispatcherSlugs()
                 _ = try? sanitizeExistingModelCatalogIfNeeded(knownDispatcherSlugs: knownSlugs)
                 let child = try launch(instance, managementKey: key, secrets: [key, hashed, clientKey, instance.secret])
                 process = child

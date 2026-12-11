@@ -196,25 +196,6 @@ final class UsageLimitTests: XCTestCase {
         XCTAssertEqual(afterReset?.alias, "first")
     }
 
-    func testCappedAccountsAreExcludedFromDrainingLunaAndTaskSelection() async throws {
-        let settings = AccountUsageLimitSettings(enabled: true, fiveHourPercent: 80, weeklyPercent: 90)
-        let store = AccountStore(url: storeURL("paths"))
-        await store.upsert(account("capped", priority: 2, usage: [window("5h", 80, seconds: 18_000)], limits: settings))
-        await store.upsert(account("fallback", priority: 1, usage: [window("5h", 10, seconds: 18_000)], limits: settings))
-        await store.setDrainingAliases(["capped"])
-        let current = await store.current(now: now)
-        XCTAssertEqual(current?.alias, "fallback")
-        let opportunity = await store.reserveLunaOpportunity(now: now)
-        XCTAssertNil(opportunity)
-
-        let task = await selectProxyAccount(store: store, mode: .task(allowed: ["capped", "fallback"]), now: now)
-        XCTAssertEqual(task?.alias, "fallback")
-        XCTAssertEqual(AppEngine.automationAccount(from: [
-            account("capped", priority: 2, usage: [window("5h", 80, seconds: 18_000)], limits: settings),
-            account("fallback", priority: 1, usage: [window("5h", 10, seconds: 18_000)], limits: settings)
-        ], settings: .default, now: now)?.alias, "fallback")
-    }
-
     func testAllCappedAccountsHaveNoEligibleFallback() async throws {
         let settings = AccountUsageLimitSettings(enabled: true, fiveHourPercent: 80, weeklyPercent: 90)
         let store = AccountStore(url: storeURL("all-capped"))

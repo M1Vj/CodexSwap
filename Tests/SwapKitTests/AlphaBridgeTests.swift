@@ -817,18 +817,17 @@ final class AlphaBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "probe", accountID: "acct", accessToken: "token"))
-
         var config = ProxyServer.Config()
         config.port = 0
         config.upstream = codexURL
+        let gatewayPort = try XCTUnwrap(codexURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         var settings = Settings.default
         settings.bridgedModels = [
             BridgedModel(modelID: "x-preview-f-free", displayName: "Ox Alpha Free", baseURL: chatURL.absoluteString)
         ]
         let fixedSettings = settings
-        let server = ProxyServer(store: store, config: config, settingsProvider: { fixedSettings })
+        let server = ProxyServer(config: config, settingsProvider: { fixedSettings })
         try await server.start()
         defer { Task { await server.stop() } }
 
@@ -861,14 +860,13 @@ final class AlphaBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
 
         var config = ProxyServer.Config()
         config.port = 0
         var settings = Settings.default
         settings.bridgedModels = [BridgedModel(modelID: "x-preview-f-free", baseURL: chatURL.absoluteString)]
         let fixedSettings = settings
-        let server = ProxyServer(store: store, config: config, settingsProvider: { fixedSettings })
+        let server = ProxyServer(config: config, settingsProvider: { fixedSettings })
         try await server.start()
         defer { Task { await server.stop() } }
 
@@ -903,16 +901,17 @@ final class AlphaBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
         var config = ProxyServer.Config()
         config.port = 0
         config.upstream = chatURL
+        let gatewayPort = try XCTUnwrap(chatURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         var settings = Settings.default
         settings.bridgedModels = [
             BridgedModel(modelID: "x-preview-f-free", baseURL: chatURL.absoluteString)
         ]
         let fixedSettings = settings
-        let server = ProxyServer(store: store, config: config, settingsProvider: { fixedSettings })
+        let server = ProxyServer(config: config, settingsProvider: { fixedSettings })
         try await server.start()
         defer { Task { await server.stop() } }
 
@@ -956,18 +955,17 @@ final class AlphaBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "probe", accountID: "acct", accessToken: "token"))
-
         var config = ProxyServer.Config()
         config.port = 0
         config.upstream = codexURL
+        let gatewayPort = try XCTUnwrap(codexURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         var settings = Settings.default
         settings.bridgedModels = [
             BridgedModel(modelID: "x-preview-f-free", displayName: "Ox Alpha Free", baseURL: chatURL.absoluteString)
         ]
         let fixedSettings = settings
-        let server = ProxyServer(store: store, config: config, settingsProvider: { fixedSettings })
+        let server = ProxyServer(config: config, settingsProvider: { fixedSettings })
         try await server.start()
         defer { Task { await server.stop() } }
 
@@ -1022,19 +1020,18 @@ final class AlphaBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "probe", accountID: "acct", accessToken: "token"))
-
         var config = ProxyServer.Config()
         config.port = 0
         config.upstream = codexURL
+        let gatewayPort = try XCTUnwrap(codexURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         var settings = Settings.default
         settings.bridgedModels = [
             BridgedModel(modelID: "x-preview-f-free", baseURL: chatURL.absoluteString),
             BridgedModel(modelID: "x-preview-f-free", baseURL: bridgeURL.absoluteString),
         ]
         let fixedSettings = settings
-        let server = ProxyServer(store: store, config: config, settingsProvider: { fixedSettings })
+        let server = ProxyServer(config: config, settingsProvider: { fixedSettings })
         try await server.start()
         defer { Task { await server.stop() } }
 
@@ -1237,7 +1234,6 @@ final class AlphaBridgeTests: XCTestCase {
         let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
         let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
         let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
         var config = ProxyServer.Config()
         config.port = 0
         config.dispatcherCatalog = DispatcherCatalogCache(
@@ -1252,7 +1248,6 @@ final class AlphaBridgeTests: XCTestCase {
         ]
         let fixedSettings = mutableSettings
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { fixedSettings },
             diagnosticsLog: diagnosticsLog,
@@ -1305,7 +1300,6 @@ final class AlphaBridgeTests: XCTestCase {
         let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
         let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
         let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
         var config = ProxyServer.Config()
         config.port = 0
         config.dispatcherCatalog = DispatcherCatalogCache(
@@ -1320,7 +1314,6 @@ final class AlphaBridgeTests: XCTestCase {
         ]
         let fixedSettings = mutableSettings
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { fixedSettings },
             diagnosticsLog: diagnosticsLog,
@@ -1372,7 +1365,6 @@ final class AlphaBridgeTests: XCTestCase {
         let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
         let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
         let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
         var config = ProxyServer.Config()
         config.port = 0
         config.dispatcherCatalog = DispatcherCatalogCache(
@@ -1398,7 +1390,6 @@ final class AlphaBridgeTests: XCTestCase {
         ]
         let fixedSettings = mutableSettings
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { fixedSettings },
             diagnosticsLog: diagnosticsLog,
@@ -1437,7 +1428,7 @@ final class AlphaBridgeTests: XCTestCase {
         await upstream.stop()
     }
 
-    func testKeepAliveSecondRequestGracefulFINCancelsAlphaUpstreamInLegacyMode() async throws {
+    func testKeepAliveSecondRequestGracefulFINCancelsAlphaUpstreamWhenGatewayUnavailable() async throws {
         let receivedSecond = expectation(description: "second keep-alive request reached upstream")
         let closedSecond = expectation(description: "second keep-alive upstream connection closed on client FIN")
         let upstream = HangingUpstream(mode: .okFirstThenHoldSecond, received: receivedSecond, closed: closedSecond)
@@ -1451,10 +1442,9 @@ final class AlphaBridgeTests: XCTestCase {
         let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
         let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
         let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
         var config = ProxyServer.Config()
         config.port = 0
-        config.gatewayRoute = nil
+        config.gatewayRoute = { .unavailable }
         config.dispatcherCatalog = DispatcherCatalogCache(
             ttlSeconds: 60,
             upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
@@ -1467,7 +1457,6 @@ final class AlphaBridgeTests: XCTestCase {
         ]
         let fixedSettings = mutableSettings
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { fixedSettings },
             diagnosticsLog: diagnosticsLog,
@@ -1740,8 +1729,6 @@ final class AlphaBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "acct", accountID: "acct", accessToken: "tok"))
         let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
         let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
         let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
@@ -1750,6 +1737,8 @@ final class AlphaBridgeTests: XCTestCase {
         var config = ProxyServer.Config()
         config.port = 0
         config.upstream = upstreamURL
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         config.bridgedMaxBodyBytes = 128
         config.dispatcherCatalog = DispatcherCatalogCache(
             ttlSeconds: 60,
@@ -1764,7 +1753,6 @@ final class AlphaBridgeTests: XCTestCase {
         ]
         let fixedSettings = mutableSettings
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { fixedSettings },
             diagnosticsLog: diagnosticsLog,
@@ -1849,8 +1837,6 @@ final class AlphaBridgeTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
 
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "acct", accountID: "acct", accessToken: "tok"))
         let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
         let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
         let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
@@ -1876,6 +1862,8 @@ final class AlphaBridgeTests: XCTestCase {
         var config = ProxyServer.Config()
         config.port = 0
         config.upstream = codexURL
+        let gatewayPort = try XCTUnwrap(codexURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         config.zstdDecompress = { _, _ in .runtimeUnavailable }
         config.dispatcherCatalog = DispatcherCatalogCache(
             ttlSeconds: 60,
@@ -1883,7 +1871,6 @@ final class AlphaBridgeTests: XCTestCase {
             codexSlugs: CodexCatalogSlugCache(loader: { [] })
         )
         let server = ProxyServer(
-            store: store,
             config: config,
             settingsProvider: { holder.get() },
             diagnosticsLog: diagnosticsLog,
@@ -2100,7 +2087,6 @@ final class AlphaBridgeTests: XCTestCase {
             let diagnosticsLog = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
             let usageStore = BridgedUsageStore(url: root.appendingPathComponent("bridged-usage.json"))
             let routingLog = RoutingDecisionLog(url: root.appendingPathComponent("routing-decisions.jsonl"), diagnosticsLog: diagnosticsLog)
-            let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
             var config = ProxyServer.Config()
             config.port = 0
             config.dispatcherCatalog = catalogCache
@@ -2110,7 +2096,6 @@ final class AlphaBridgeTests: XCTestCase {
             mutableSettings.openCodeProxyFreeModelsOnly = true
             let fixedSettings = mutableSettings
             let server = ProxyServer(
-                store: store,
                 config: config,
                 settingsProvider: { fixedSettings },
                 diagnosticsLog: diagnosticsLog,

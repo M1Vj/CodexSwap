@@ -15,7 +15,7 @@ extension GatewayViewModel {
 
     func refreshModelCatalog() {
         cancelPendingModelCatalog()
-        guard gatewayIsServing, !cutoverSettingsLocked else {
+        guard gatewayIsServing, !isGatewayEditLocked else {
             updateModelCatalog(.idle)
             return
         }

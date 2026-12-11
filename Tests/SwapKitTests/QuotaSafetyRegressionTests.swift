@@ -114,132 +114,23 @@ final class QuotaSafetyRegressionTests: XCTestCase {
         XCTAssertEqual(calls, ["credits", "consume", "credits"])
     }
 
-    func testConclusiveReconciliationNeverResolvesAlternativeForAmbiguousConsumeOutcomes() async throws {
-        let errors: [QuotaResetClientError] = [
-            .malformedResponse,
-            .httpStatus(408),
-            .httpStatus(503),
-            .transport(.network),
-        ]
-        for error in errors {
-            let events = QuotaSafetyEvents()
-            var settings = Settings.default
-            settings.interactiveExhaustionPolicy = .resetCurrentFirst
-            settings.automaticallyResetExhaustedAccounts = true
-            let configuredSettings = settings
-            let fixture = try await makeCoordinator(
-                consumeError: error,
-                postConsumeCreditAvailable: false,
-                settings: configuredSettings
-            )
-            let handler = ExhaustionPolicyHandler(reset: { alias in
-                await fixture.coordinator.reset(alias: alias, trigger: .automatic)
-            })
-
-            let outcome = await handler.decide(
-                settings: configuredSettings,
-                mode: .normal,
-                currentAlias: "alpha",
-                resolveAlternative: {
-                    await events.append("unexpected")
-                    return Account(alias: "beta", accountID: "beta", accessToken: "token")
-                }
-            )
-
-            let recordedEvents = await events.values()
-            let serviceCalls = await fixture.service.calls()
-            XCTAssertEqual(outcome.decision, .retryCurrent, "error: \(error)")
-            XCTAssertNil(outcome.alternative)
-            XCTAssertEqual(recordedEvents, [], "error: \(error)")
-            XCTAssertEqual(serviceCalls, ["credits", "consume", "credits"], "error: \(error)")
-        }
-    }
-
-    func testResetFirstResolvesAlternativeOnlyAfterResetDecision() async {
-        let events = QuotaSafetyEvents()
-        var settings = Settings.default
-        settings.interactiveExhaustionPolicy = .resetCurrentFirst
-        let handler = ExhaustionPolicyHandler(reset: { alias in
-            await events.append("reset:\(alias)")
-            return .noCredit
-        })
-
-        let outcome = await handler.decide(
-            settings: settings,
-            mode: .normal,
-            currentAlias: "alpha",
-            resolveAlternative: {
-                await events.append("fresh-alternative")
-                return Account(alias: "beta", accountID: "beta", accessToken: "token")
-            }
-        )
-
-        XCTAssertEqual(outcome.decision, .switchTo("beta"))
-        XCTAssertEqual(outcome.alternative?.alias, "beta")
-        let recordedEvents = await events.values()
-        XCTAssertEqual(recordedEvents, ["reset:alpha", "fresh-alternative"])
-    }
-
-    func testAmbiguousResetNeverResolvesOrSwitchesAlternative() async {
-        let events = QuotaSafetyEvents()
-        var settings = Settings.default
-        settings.interactiveExhaustionPolicy = .resetCurrentFirst
-        let handler = ExhaustionPolicyHandler(reset: { _ in .ambiguousFailure })
-
-        let outcome = await handler.decide(
-            settings: settings,
-            mode: .normal,
-            currentAlias: "alpha",
-            resolveAlternative: {
-                await events.append("unexpected")
-                return Account(alias: "beta", accountID: "beta", accessToken: "token")
-            }
-        )
-
-        XCTAssertEqual(outcome.decision, .stopAndNotify)
-        XCTAssertNil(outcome.alternative)
-        let recordedEvents = await events.values()
-        XCTAssertEqual(recordedEvents, [])
-    }
-
-    func testUsage429ReplayUnauthorizedIsDeliveredWithoutThirdForward() async throws {
-        try await assertFinalReplay401(sessionInvalidated: false)
-    }
-
-    func testUsage429ReplaySessionInvalidatedIsDeliveredWithoutFailoverOrThirdForward() async throws {
-        try await assertFinalReplay401(sessionInvalidated: true)
-    }
-
-    func testUsage429ReplayUsageLimitIsDeliveredWithoutAnotherDecisionOrThirdForward() async throws {
-        try await assertFinalReplay(
-            behavior: .usageLimitAlways(state: "replay"),
-            expectedStatusCode: 429
-        )
-    }
-
-    func testLargeNonUsage429IsForwardedCompletelyWithoutExhaustionDecision() async throws {
+    func testGatewayForwardsLargeNonUsage429Completely() async throws {
         let expectedBody = Data(repeating: 0x78, count: 96 * 1024)
-        let upstream = LargeNonUsage429Upstream(body: expectedBody)
+        let upstream = QuotaResponseUpstream(body: expectedBody)
         let upstreamURL = try await upstream.start()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "alpha", accountID: "alpha", accessToken: "token"))
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         config.dispatcherCatalog = DispatcherCatalogCache(
             ttlSeconds: 60,
             upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
             codexSlugs: CodexCatalogSlugCache(loader: { [] })
         )
-        let decisions = QuotaSafetyDecisionCount()
         let server = ProxyServer(
-            store: store,
             config: config,
-            settingsProvider: { .default },
-            automaticQuotaReset: { _ in
-                await decisions.record()
-                return .noCredit
-            }
+            settingsProvider: { .default }
         )
         try await server.start()
         defer {
@@ -263,24 +154,22 @@ final class QuotaSafetyRegressionTests: XCTestCase {
         XCTAssertEqual(httpResponse.value(forHTTPHeaderField: "Content-Length"), String(expectedBody.count))
         XCTAssertEqual(httpResponse.value(forHTTPHeaderField: "x-large-response-marker"), "preserved")
         XCTAssertEqual(body, expectedBody)
-        let decisionCount = await decisions.value()
         let requestCount = await upstream.requestCount()
-        XCTAssertEqual(decisionCount, 0)
         XCTAssertEqual(requestCount, 1)
         await server.stop()
         await upstream.stop()
     }
 
-    func testLargeSemantic429StopResponseIsForwardedCompletely() async throws {
+    func testGatewayForwardsLargeSemantic429Completely() async throws {
         var expectedBody = Data(#"{"error":{"code":"usage_limit_reached"}}"#.utf8)
         expectedBody.append(Data(repeating: 0x20, count: 96 * 1024 - expectedBody.count))
-        let upstream = LargeNonUsage429Upstream(body: expectedBody)
+        let upstream = QuotaResponseUpstream(body: expectedBody)
         let upstreamURL = try await upstream.start()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "alpha", accountID: "alpha", accessToken: "token"))
         var config = ProxyServer.Config()
         config.upstream = upstreamURL
+        let gatewayPort = try XCTUnwrap(upstreamURL.port)
+        config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
         config.dispatcherCatalog = DispatcherCatalogCache(
             ttlSeconds: 60,
             upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
@@ -289,15 +178,9 @@ final class QuotaSafetyRegressionTests: XCTestCase {
         var settings = Settings.default
         settings.interactiveExhaustionPolicy = .stopAndNotify
         let configuredSettings = settings
-        let decisions = QuotaSafetyDecisionCount()
         let server = ProxyServer(
-            store: store,
             config: config,
-            settingsProvider: { configuredSettings },
-            automaticQuotaReset: { _ in
-                await decisions.record()
-                return .noCredit
-            }
+            settingsProvider: { configuredSettings }
         )
         try await server.start()
         defer {
@@ -316,13 +199,11 @@ final class QuotaSafetyRegressionTests: XCTestCase {
 
         let (body, response) = try await URLSession.shared.data(for: request)
         let httpResponse = try XCTUnwrap(response as? HTTPURLResponse)
-        let decisionCount = await decisions.value()
         let requestCount = await upstream.requestCount()
 
         XCTAssertEqual(httpResponse.statusCode, 429)
         XCTAssertEqual(httpResponse.value(forHTTPHeaderField: "Content-Length"), String(expectedBody.count))
         XCTAssertEqual(body, expectedBody)
-        XCTAssertEqual(decisionCount, 0)
         XCTAssertEqual(requestCount, 1)
         await server.stop()
         await upstream.stop()
@@ -353,69 +234,6 @@ final class QuotaSafetyRegressionTests: XCTestCase {
         return (coordinator, service)
     }
 
-    private func assertFinalReplay401(sessionInvalidated: Bool) async throws {
-        try await assertFinalReplay(
-            behavior: .usageLimitThenUnauthorized(
-                state: "replay",
-                sessionInvalidated: sessionInvalidated
-            ),
-            expectedStatusCode: 503,
-            expectedNeedsLogin: sessionInvalidated
-        )
-    }
-
-    private func assertFinalReplay(
-        behavior: LocalRoutingUpstream.Behavior,
-        expectedStatusCode: Int,
-        expectedNeedsLogin: Bool = false
-    ) async throws {
-        let upstream = LocalRoutingUpstream(behavior)
-        let upstreamURL = try await upstream.start()
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-        await store.upsert(Account(alias: "alpha", accountID: "alpha", accessToken: "token", refreshToken: "refresh"))
-        var config = ProxyServer.Config()
-        config.upstream = upstreamURL
-        config.dispatcherCatalog = DispatcherCatalogCache(
-            ttlSeconds: 60,
-            upstream: DispatcherUpstream(baseURL: "http://127.0.0.1:1"),
-            codexSlugs: CodexCatalogSlugCache(loader: { [] })
-        )
-        var settings = Settings.default
-        settings.interactiveExhaustionPolicy = .resetCurrentFirst
-        let configuredSettings = settings
-        let server = ProxyServer(
-            store: store,
-            config: config,
-            settingsProvider: { configuredSettings },
-            automaticQuotaReset: { _ in .reset(windowsReset: 1) }
-        )
-        try await server.start()
-        defer {
-            Task {
-                await server.stop()
-                await upstream.stop()
-            }
-        }
-        let boundPort = await server.port()
-        let port = try XCTUnwrap(boundPort)
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/backend-api/codex/responses")!)
-        request.httpMethod = "POST"
-        request.httpBody = Data(#"{}"#.utf8)
-        request.timeoutInterval = 3
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-
-        let (_, response) = try await URLSession.shared.data(for: request)
-        let statusCode = try XCTUnwrap(response as? HTTPURLResponse).statusCode
-        let forwards = await upstream.requestCount()
-
-        XCTAssertEqual(statusCode, expectedStatusCode)
-        XCTAssertEqual(forwards, 2)
-        let account = await store.account("alpha")
-        XCTAssertEqual(account?.needsLogin, expectedNeedsLogin)
-        await server.stop()
-        await upstream.stop()
-    }
 }
 
 private actor QuotaSafetyRequestCapture {
@@ -456,26 +274,18 @@ private struct QuotaSafetyUsageService: UsageFetching {
     func fetch(accessToken: String, accountID: String) async throws -> [UsageWindow] { [] }
 }
 
-private actor QuotaSafetyEvents {
-    private var events: [String] = []
-    func append(_ event: String) { events.append(event) }
-    func values() -> [String] { events }
-}
-
-private actor QuotaSafetyDecisionCount {
-    private var count = 0
-    func record() { count += 1 }
-    func value() -> Int { count }
-}
-
-private actor LargeNonUsage429Upstream {
+actor QuotaResponseUpstream {
     private let body: Data
+    private let retryAfter: String?
     private let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     private var channel: Channel?
     private var servingTask: Task<Void, Never>?
     private var requests = 0
 
-    init(body: Data) { self.body = body }
+    init(body: Data, retryAfter: String? = nil) {
+        self.body = body
+        self.retryAfter = retryAfter
+    }
 
     func start() async throws -> URL {
         let channel = try await ServerBootstrap(group: group)
@@ -518,6 +328,7 @@ private actor LargeNonUsage429Upstream {
                 headers.add(name: "Content-Type", value: "application/octet-stream")
                 headers.add(name: "Content-Length", value: String(self.body.count))
                 headers.add(name: "x-large-response-marker", value: "preserved")
+                if let retryAfter = self.retryAfter { headers.add(name: "Retry-After", value: retryAfter) }
                 try await outbound.write(.head(HTTPResponseHead(version: .http1_1, status: .tooManyRequests, headers: headers)))
                 for offset in stride(from: 0, to: self.body.count, by: 32 * 1024) {
                     let end = min(offset + 32 * 1024, self.body.count)

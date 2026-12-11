@@ -115,24 +115,22 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertEqual(byID["GPT-6.2-Sol"]?.isExposed, false)
     }
 
-    func testRankingRequestCoalescerHandlesCoalescingCutoverRejectionAndReset() {
+    func testRankingRequestCoalescerRejectsBlockedRequestsCoalescesAndResets() {
         var coalescer = RankingRequestCoalescer()
 
-        // 1. Cutover rejection from menu reverts optimistic menu row order without alert.
-        let cutoverReject = coalescer.enqueue(
-            RankingRequest(orderedAliases: ["b", "a"], expectedEngine: .legacy, fromMenu: true),
-            cutoverActive: true,
-            gatewaySettingsLocked: false,
+        // 1. Gateway lock rejection from menu reverts optimistic menu row order without alert.
+        let lockedMenu = coalescer.enqueue(
+            RankingRequest(orderedAliases: ["b", "a"], fromMenu: true),
+            gatewaySettingsLocked: true,
             gatewayLockReason: nil,
             gatewayReachable: true,
             accountOperationInFlight: false
         )
-        XCTAssertEqual(cutoverReject, .rejected(shouldRevertMenu: true, alertMessage: nil))
+        XCTAssertEqual(lockedMenu, .rejected(shouldRevertMenu: true, alertMessage: nil))
 
-        // 2. Gateway accountOperationInFlight rejects menu drop with revert, and settings drop with message.
+        // 2. An account operation blocks menu drops, and a settings lock surfaces its reason.
         let busyMenu = coalescer.enqueue(
-            RankingRequest(orderedAliases: ["b", "a"], expectedEngine: .gateway, fromMenu: true),
-            cutoverActive: false,
+            RankingRequest(orderedAliases: ["b", "a"], fromMenu: true),
             gatewaySettingsLocked: false,
             gatewayLockReason: nil,
             gatewayReachable: true,
@@ -140,20 +138,30 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         )
         XCTAssertEqual(busyMenu, .rejected(shouldRevertMenu: true, alertMessage: nil))
 
-        let busySettings = coalescer.enqueue(
-            RankingRequest(orderedAliases: ["b", "a"], expectedEngine: .gateway, fromMenu: false),
-            cutoverActive: false,
+        let lockedSettings = coalescer.enqueue(
+            RankingRequest(orderedAliases: ["b", "a"], fromMenu: false),
             gatewaySettingsLocked: true,
-            gatewayLockReason: "Switch in progress.",
+            gatewayLockReason: "A previous migration was interrupted.",
             gatewayReachable: true,
             accountOperationInFlight: false
         )
-        XCTAssertEqual(busySettings, .rejected(shouldRevertMenu: false, alertMessage: "Switch in progress."))
+        XCTAssertEqual(lockedSettings, .rejected(shouldRevertMenu: false, alertMessage: "A previous migration was interrupted."))
+
+        let unreachableSettings = coalescer.enqueue(
+            RankingRequest(orderedAliases: ["b", "a"], fromMenu: false),
+            gatewaySettingsLocked: false,
+            gatewayLockReason: nil,
+            gatewayReachable: false,
+            accountOperationInFlight: false
+        )
+        XCTAssertEqual(unreachableSettings, .rejected(
+            shouldRevertMenu: false,
+            alertMessage: "The embedded gateway isn’t ready to update rankings right now."
+        ))
 
         // 3. Valid drops coalesce latest order while a drain is running.
         let first = coalescer.enqueue(
-            RankingRequest(orderedAliases: ["b", "a", "c"], expectedEngine: .gateway, fromMenu: true),
-            cutoverActive: false,
+            RankingRequest(orderedAliases: ["b", "a", "c"], fromMenu: true),
             gatewaySettingsLocked: false,
             gatewayLockReason: nil,
             gatewayReachable: true,
@@ -169,8 +177,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
 
         XCTAssertEqual(
             coalescer.enqueue(
-                RankingRequest(orderedAliases: ["c", "b", "a"], expectedEngine: .gateway, fromMenu: true),
-                cutoverActive: false,
+                RankingRequest(orderedAliases: ["c", "b", "a"], fromMenu: true),
                 gatewaySettingsLocked: false,
                 gatewayLockReason: nil,
                 gatewayReachable: true,
@@ -180,8 +187,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         )
         XCTAssertEqual(
             coalescer.enqueue(
-                RankingRequest(orderedAliases: ["c", "a", "b"], expectedEngine: .gateway, fromMenu: true),
-                cutoverActive: false,
+                RankingRequest(orderedAliases: ["c", "a", "b"], fromMenu: true),
                 gatewaySettingsLocked: false,
                 gatewayLockReason: nil,
                 gatewayReachable: true,
@@ -195,11 +201,10 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
 
         // 4. Reset cancels pending work and isolates stale generations.
         let second = coalescer.enqueue(
-            RankingRequest(orderedAliases: ["a", "b"], expectedEngine: .legacy, fromMenu: false),
-            cutoverActive: false,
+            RankingRequest(orderedAliases: ["a", "b"], fromMenu: false),
             gatewaySettingsLocked: false,
             gatewayLockReason: nil,
-            gatewayReachable: false,
+            gatewayReachable: true,
             accountOperationInFlight: false
         )
         guard case let .startDrain(gen2) = second else {
@@ -443,7 +448,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         //    completes cleanly BEFORE shutdown runs.
         let cleanTracker = EngineMutationLifecycleTracker()
         let timeline = Timeline()
-        let op1 = try XCTUnwrap(cleanTracker.launch(cutoverActive: false) {
+        let op1 = try XCTUnwrap(cleanTracker.launch {
             await Task.detached {
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 timeline.append("rollback-complete")
@@ -471,7 +476,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         //    until refusal is delivered, and retains the recovery gate until explicitly reconciled.
         let failedTracker = EngineMutationLifecycleTracker()
         let incompleteMsg = "Account ranking failed and partial priority changes could not be rolled back for alpha."
-        let failOp = try XCTUnwrap(failedTracker.launch(cutoverActive: false) {
+        let failOp = try XCTUnwrap(failedTracker.launch {
             await Task.detached {
                 try? await Task.sleep(nanoseconds: 20_000_000)
             }.value
@@ -524,12 +529,11 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertFalse(failedTracker.hasUnresolvedRecoveryErrors, "Completion observer must not re-insert claimed error")
 
         // 3. Timed-out quit -> held op finishes late with incomplete rollback -> handle disappears ->
-        //    BOTH consecutive quit attempts AND an alternating cutover attempt AND conflicting
-        //    pin/rank launches ALL stay blocked until authoritative reconciliation succeeds!
+        //    Subsequent quit attempts and pin or rank mutations stay blocked until reconciliation succeeds.
         let lateFailTracker = EngineMutationLifecycleTracker()
         let lateGate = Gate()
         let lateErrMsg = "Partial rollback failure for team-work."
-        let lateOp = try XCTUnwrap(lateFailTracker.launch(cutoverActive: false) {
+        let lateOp = try XCTUnwrap(lateFailTracker.launch {
             await lateGate.waitUntilReleased()
             lateGate.markFinished()
             return lateErrMsg
@@ -554,7 +558,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         // While op is still held after timeout, conflicting pin/rank work is fenced.
         let fencedCounter = Counter()
         XCTAssertTrue(lateFailTracker.hasInFlightOperation)
-        XCTAssertNil(lateFailTracker.launch(cutoverActive: false) {
+        XCTAssertNil(lateFailTracker.launch {
             fencedCounter.increment()
             return nil
         })
@@ -597,29 +601,20 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertEqual(retry2Outcome, .failed([lateErrMsg]))
         XCTAssertEqual(retry2Replies, [false])
 
-        // Alternating cutover attempt (STILL unreconciled!) -> MUST STILL abort with 0 cutover calls!
-        let altCutoverPending = lateFailTracker.cancelAndSnapshotForCutover()
-        let altCutoverErrors = await lateFailTracker.drainAndCheckCutoverPrecondition(pendingOps: altCutoverPending)
-        XCTAssertEqual(altCutoverErrors, [lateErrMsg])
-
         // Conflicting mutation launch while unreconciled -> STILL fenced!
-        XCTAssertNil(lateFailTracker.launch(cutoverActive: false) {
+        XCTAssertNil(lateFailTracker.launch {
             fencedCounter.increment()
             return nil
         })
         XCTAssertEqual(fencedCounter.value, 0)
 
-        // Failed reconciliation keeps everything blocked; successful reconciliation unlocks quit, cutover & launches!
+        // Successful reconciliation clears the recovery gate.
         let lateEpoch = try XCTUnwrap(lateFailTracker.beginAuthoritativeReconciliation())
         XCTAssertFalse(lateFailTracker.completeAuthoritativeReconciliation(epoch: lateEpoch, succeeded: false))
         XCTAssertTrue(lateFailTracker.hasUnresolvedRecoveryErrors)
 
         XCTAssertTrue(lateFailTracker.completeAuthoritativeReconciliation(epoch: lateEpoch, succeeded: true))
         XCTAssertFalse(lateFailTracker.hasUnresolvedRecoveryErrors)
-        let unlockedCutoverErrors = await lateFailTracker.drainAndCheckCutoverPrecondition(
-            pendingOps: lateFailTracker.cancelAndSnapshotForCutover()
-        )
-        XCTAssertTrue(unlockedCutoverErrors.isEmpty)
         var cleanAfterRecoveryReplies: [Bool] = []
         let cleanAfterRecoveryOutcome = await lateFailTracker.settleQuit(
             pendingOps: lateFailTracker.beginTermination(),
@@ -632,37 +627,11 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertEqual(cleanAfterRecoveryOutcome, .clean)
         XCTAssertEqual(cleanAfterRecoveryReplies, [true])
 
-        // 4. Cutover precondition aborts with ZERO cutover.run calls when a held op finishes
-        //    with an incomplete rollback error, and after reconciliation no ghost error re-appears.
-        let cutoverTracker = EngineMutationLifecycleTracker()
-        let cutoverGate = Gate()
-        let cutoverErr = "Incomplete ranking rollback for plus-work."
-        let cutoverOp = try XCTUnwrap(cutoverTracker.launch(cutoverActive: false) {
-            await cutoverGate.waitUntilReleased()
-            return cutoverErr
-        })
-        let cutoverPending = cutoverTracker.cancelAndSnapshotForCutover()
-        XCTAssertEqual(cutoverPending.count, 1)
-        cutoverGate.release()
-        var cutoverRunCount = 0
-        let cutoverBlockingErrors = await cutoverTracker.drainAndCheckCutoverPrecondition(pendingOps: cutoverPending)
-        if cutoverBlockingErrors.isEmpty {
-            cutoverRunCount += 1
-        }
-        XCTAssertEqual(cutoverBlockingErrors, [cutoverErr])
-        XCTAssertEqual(cutoverRunCount, 0, "Cutover must not run after an incomplete rollback")
-        _ = await cutoverOp.task.value
-        let cutoverEpoch = try XCTUnwrap(cutoverTracker.beginAuthoritativeReconciliation())
-        XCTAssertTrue(cutoverTracker.completeAuthoritativeReconciliation(epoch: cutoverEpoch, succeeded: true))
-        await Task.yield()
-        try await Task.sleep(nanoseconds: 25_000_000)
-        XCTAssertFalse(cutoverTracker.hasUnresolvedRecoveryErrors, "Observer must not ghost-reinsert claimed cutover error")
-
-        // 5. Pre-start cancellation before first @MainActor tick produces ZERO engine calls.
+        // 4. Pre-start cancellation before first @MainActor tick produces ZERO engine calls.
         let preCancelTracker = EngineMutationLifecycleTracker()
         let preCancelCalls = Counter()
         let queuedPinWrapper = Task { @MainActor in
-            guard let op = preCancelTracker.launch(cutoverActive: false, operation: {
+            guard let op = preCancelTracker.launch(operation: {
                 preCancelCalls.increment()
                 return nil
             }) else { return }
@@ -673,19 +642,27 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         await queuedPinWrapper.value
         XCTAssertEqual(preCancelCalls.value, 0, "Cancelled pre-start pin wrapper must never invoke the engine")
 
-        // 6. Late cancelled foreground wrapper calling `claimFinishedOperation` AFTER drainer
+        // 5. Late cancelled foreground wrapper calling `claimFinishedOperation` AFTER drainer
         //    claimed the op and reconciliation cleared it MUST NOT ghost-reinsert the error!
         let ghostTracker = EngineMutationLifecycleTracker()
         let ghostGate = Gate()
         let ghostErr = "Partial ranking rollback for alpha."
-        let ghostOp = try XCTUnwrap(ghostTracker.launch(cutoverActive: false) {
+        let ghostOp = try XCTUnwrap(ghostTracker.launch {
             await ghostGate.waitUntilReleased()
             return ghostErr
         })
-        let ghostPending = ghostTracker.cancelAndSnapshotForCutover()
+        let ghostPending = ghostTracker.beginTermination()
         ghostGate.release()
-        let drainedGhostErrors = await ghostTracker.drainAndCheckCutoverPrecondition(pendingOps: ghostPending)
-        XCTAssertEqual(drainedGhostErrors, [ghostErr])
+        var ghostReplies: [Bool] = []
+        let ghostOutcome = await ghostTracker.settleQuit(
+            pendingOps: ghostPending,
+            replyToTerminate: { ghostReplies.append($0) },
+            onCleanBeforeReply: { XCTFail("Expected rollback failure to block quit") },
+            onTimedOutAfterRefusal: { XCTFail("Expected rollback failure") },
+            onFailedAfterRefusal: { XCTAssertEqual($0, [ghostErr]) }
+        )
+        XCTAssertEqual(ghostOutcome, .failed([ghostErr]))
+        XCTAssertEqual(ghostReplies, [false])
         let ghostEpoch = try XCTUnwrap(ghostTracker.beginAuthoritativeReconciliation())
         XCTAssertTrue(ghostTracker.completeAuthoritativeReconciliation(epoch: ghostEpoch, succeeded: true))
         XCTAssertFalse(ghostTracker.hasUnresolvedRecoveryErrors)
@@ -734,7 +711,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
 
         let tracker = EngineMutationLifecycleTracker()
         let err = "Account ranking failed and partial priority changes could not be rolled back for alpha."
-        let failedOp = try XCTUnwrap(tracker.launch(cutoverActive: false) { err })
+        let failedOp = try XCTUnwrap(tracker.launch { err })
         let returnedErr = await failedOp.task.value
         tracker.claimFinishedOperation(failedOp, errorMessage: returnedErr)
         XCTAssertTrue(tracker.hasUnresolvedRecoveryErrors)
@@ -749,18 +726,16 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
             )
         }
 
-        // 1. Stale `.reachable` snapshot + failing live probe -> MUST stay blocked across quit, cutover, and mutations!
+        // 1. A stale reachable snapshot cannot clear recovery when the live probe fails.
         probeReachable.set(false)
         engineStateVerified.set(true)
         let clearedWhenProbeFails = await runProductionReconciliation()
         XCTAssertFalse(clearedWhenProbeFails, "Failing live gateway probe must not trust stale cached .reachable snapshot")
         XCTAssertTrue(tracker.hasUnresolvedRecoveryErrors)
-        XCTAssertNil(tracker.launch(cutoverActive: false) { nil })
-        let blockedCutover1 = await tracker.drainAndCheckCutoverPrecondition(pendingOps: tracker.cancelAndSnapshotForCutover())
-        XCTAssertEqual(blockedCutover1, [err])
+        XCTAssertNil(tracker.launch { nil })
+        XCTAssertEqual(tracker.unresolvedRecoveryErrors, [err])
 
-        // 2. Live gateway IS reachable, BUT engine authoritative verification fails (mismatched / unrecovered priorities)
-        //    -> MUST STILL stay blocked across quit, cutover, and mutations!
+        // 2. Reachability alone cannot clear recovery if the routing state mismatches.
         probeReachable.set(true)
         engineStateVerified.set(false)
         let clearedWhenMismatched = await runProductionReconciliation()
@@ -790,8 +765,6 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         let clearedWhenVerified = await runProductionReconciliation()
         XCTAssertTrue(clearedWhenVerified, "Full live probe + snapshot + authoritative parity check must unlock")
         XCTAssertFalse(tracker.hasUnresolvedRecoveryErrors)
-        let unlockedCutover = await tracker.drainAndCheckCutoverPrecondition(pendingOps: tracker.cancelAndSnapshotForCutover())
-        XCTAssertTrue(unlockedCutover.isEmpty)
         var cleanQuitReplies: [Bool] = []
         let cleanQuit = await tracker.settleQuit(
             pendingOps: tracker.beginTermination(),
@@ -804,37 +777,11 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertEqual(cleanQuit, .clean)
         XCTAssertEqual(cleanQuitReplies, [true])
 
-        // 5. Legacy mode also blocks if snapshot refresh fails/aborts and unlocks once fresh readback succeeds.
-        let legacyTracker = EngineMutationLifecycleTracker()
-        let legacyErr = "Legacy ranking update failed."
-        let legacyOp = try XCTUnwrap(legacyTracker.launch(cutoverActive: false) { legacyErr })
-        let legacyReturned = await legacyOp.task.value
-        legacyTracker.claimFinishedOperation(legacyOp, errorMessage: legacyReturned)
-        XCTAssertTrue(legacyTracker.hasUnresolvedRecoveryErrors)
-        let legacyFailedRefresh = await legacyTracker.reconcileRecoveryState(
-            isGatewayMode: { false },
-            isBlockedByLifecycle: { false },
-            refreshGatewayAuthoritatively: { XCTFail("Legacy mode must not probe gateway"); return false },
-            refreshSnapshotAuthoritatively: { false },
-            verifyEngineRoutingState: { true }
-        )
-        XCTAssertFalse(legacyFailedRefresh)
-        XCTAssertTrue(legacyTracker.hasUnresolvedRecoveryErrors)
-        let legacyVerifiedRefresh = await legacyTracker.reconcileRecoveryState(
-            isGatewayMode: { false },
-            isBlockedByLifecycle: { false },
-            refreshGatewayAuthoritatively: { XCTFail("Legacy mode must not probe gateway"); return false },
-            refreshSnapshotAuthoritatively: { true },
-            verifyEngineRoutingState: { true }
-        )
-        XCTAssertTrue(legacyVerifiedRefresh)
-        XCTAssertFalse(legacyTracker.hasUnresolvedRecoveryErrors)
-
-        // 6. Manual Refresh Usage stays strictly read-only and NEVER silently adopts unrecovered state:
+        // 5. Manual Refresh Usage stays strictly read-only and NEVER silently adopts unrecovered state:
         //    only deliberate confirmation when disk == live parity holds may invoke explicit adoption.
         let manualTracker = EngineMutationLifecycleTracker()
         let manualErr = "Account ranking failed and partial priority changes could not be rolled back for alpha."
-        let manualOp = try XCTUnwrap(manualTracker.launch(cutoverActive: false) { manualErr })
+        let manualOp = try XCTUnwrap(manualTracker.launch { manualErr })
         manualTracker.claimFinishedOperation(manualOp, errorMessage: await manualOp.task.value)
         XCTAssertTrue(manualTracker.hasUnresolvedRecoveryErrors)
 
@@ -876,7 +823,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertEqual(confirmPrompts, 1)
         XCTAssertEqual(explicitAdoptCalls, 0)
         XCTAssertTrue(manualTracker.hasUnresolvedRecoveryErrors)
-        XCTAssertNil(manualTracker.launch(cutoverActive: false) { nil })
+        XCTAssertNil(manualTracker.launch { nil })
 
         // (c) Parity holds, user clicks "Adopt Current Order" -> deliberate confirmation unlocks!
         userConfirms = true
@@ -887,7 +834,7 @@ final class ModelsAndRankingSettingsTests: XCTestCase {
         XCTAssertFalse(manualTracker.hasUnresolvedRecoveryErrors)
 
         // (d) When read-only verification succeeds directly (e.g. external repair), NO prompt is shown.
-        let repairedOp = try XCTUnwrap(manualTracker.launch(cutoverActive: false) { manualErr })
+        let repairedOp = try XCTUnwrap(manualTracker.launch { manualErr })
         manualTracker.claimFinishedOperation(repairedOp, errorMessage: await repairedOp.task.value)
         readOnlySucceeds = true
         let r4 = await triggerManualRefresh()

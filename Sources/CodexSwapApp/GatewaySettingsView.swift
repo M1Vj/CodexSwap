@@ -144,19 +144,9 @@ final class GatewayViewModel: NSObject, ObservableObject {
     }
     var modelDefinitionsGeneration: UInt = 0
     var signInWindow: NSPanel?
-    @Published private(set) var cutoverSettingsLocked = false
-
-    /// App-owned engine switch commands. The app delegate owns the orchestrator,
-    /// confirmations and lifecycle; the settings view only requests actions.
-    struct CutoverControls {
-        let refresh: @MainActor () -> Void
-        let apply: @MainActor () -> Void
-        let rollback: @MainActor (_ confirm: Bool) -> Void
-        let retryLocalProxyRestore: @MainActor () -> Void
-        let openDiagnostics: @MainActor () -> Void
-    }
-
-    var cutoverControls: CutoverControls?
+    @Published private(set) var legacyJournalStatus: LocalProxyLifecycle.LegacyJournalStatus = .absent
+    @Published private(set) var isTerminating = false
+    var onRetryLocalProxyRestore: (@MainActor () -> Void)?
     /// Called whenever the supervisor publishes a runtime change (status icon & menu refresh).
     var onRuntimeChange: (@MainActor () -> Void)?
     /// Called whenever the OAuth sign-in presentation state changes (menu refresh only).
@@ -165,54 +155,94 @@ final class GatewayViewModel: NSObject, ObservableObject {
     var onCodexSignInWillStart: (@MainActor () async -> Set<String>)?
     /// Reconciles duplicate Codex credentials and refreshes usage after Codex OAuth succeeds.
     var onCodexSignInCompleted: (@MainActor (_ previousNames: Set<String>) async -> Void)?
-    @Published private(set) var cutoverPlan: CutoverPlan?
-    @Published private(set) var cutoverOperation: CutoverOperation?
-    @Published private(set) var localProxyRestoreError: CutoverPresentation.FailureCopy?
+    @Published private(set) var localProxyRestoreError: String?
     @Published private(set) var retryingLocalProxyRestore = false
+    /// The CodexSwap front-door proxy port; the gateway must never bind the same port.
+    @Published private(set) var frontDoorProxyPort: Int?
+    let legacyJournalURL: URL
 
     override init() {
         let supervisor = GatewaySupervisor()
         self.supervisor = supervisor
         self.settings = GatewaySettingsStore()
         self.actions = .live(supervisor)
+        self.legacyJournalURL = Self.defaultLegacyJournalURL
         super.init()
     }
 
     init(
         runtime: GatewayRuntime,
-        cutoverSettingsLocked: Bool = false,
+        legacyJournalStatus: LocalProxyLifecycle.LegacyJournalStatus = .absent,
         settingsStore: GatewaySettingsStore = GatewaySettingsStore(),
+        legacyJournalURL: URL = GatewayViewModel.defaultLegacyJournalURL,
         actions: GatewayViewModelActions? = nil
     ) {
         let supervisor = GatewaySupervisor()
         self.supervisor = supervisor
         self.runtime = runtime
-        self.cutoverSettingsLocked = cutoverSettingsLocked
+        self.legacyJournalStatus = legacyJournalStatus
         self.settings = settingsStore
+        self.legacyJournalURL = legacyJournalURL
         self.actions = actions ?? .live(supervisor)
         super.init()
     }
 
-    var canChangeGatewayEndpoint: Bool { !cutoverSettingsLocked && configuration.engine == .legacy }
-
-    var cutoverLockReason: String? {
-        CutoverPresentation.lockReason(
-            engine: configuration.engine,
-            settingsLocked: cutoverSettingsLocked,
-            operationRunning: cutoverOperation != nil,
-            planStatus: cutoverPlan?.status
-        )
+    nonisolated static var defaultLegacyJournalURL: URL {
+        AppPaths.supportDir()
+            .appendingPathComponent("Cutover", isDirectory: true)
+            .appendingPathComponent("journal.json")
     }
 
-    func updateCutover(plan: CutoverPlan?) {
-        // A busy reply describes a rejected request, not the live journal.
-        guard plan?.failureCode != "busy" else { return }
-        cutoverPlan = plan
+    var legacyJournalDisplayPath: String {
+        (legacyJournalURL.path as NSString).abbreviatingWithTildeInPath
     }
 
-    func setCutoverOperation(_ operation: CutoverOperation?) { cutoverOperation = operation }
+    var isGatewayEditLocked: Bool { isTerminating || !legacyJournalStatus.allowsGatewayStartup }
+    var canChangeGatewayEndpoint: Bool { !isGatewayEditLocked && !accountOperationInFlight }
 
-    func setLocalProxyRestoreError(_ error: CutoverPresentation.FailureCopy?) {
+    var gatewayEditLockReason: String? {
+        isTerminating ? "CodexSwap is shutting down." : gatewayStartupBlockReason
+    }
+
+    var gatewayStartupBlockReason: String? {
+        switch legacyJournalStatus {
+        case .absent, .applied, .rolledBack: nil
+        case .applying, .rollingBack: "A previous migration was interrupted."
+        case .rollbackFailed: "A previous migration rollback failed."
+        case .unreadable: "The previous migration journal could not be verified."
+        }
+    }
+
+    var gatewayRecoveryGuidance: String? {
+        switch legacyJournalStatus {
+        case .absent, .applied, .rolledBack:
+            nil
+        case .applying, .rollingBack:
+            "Quit CodexSwap and open the previous build. In Settings → Gateway → Cutover, finish the migration or roll it back. Keep the migration journal and credential archives. Reopen this build once recovery is complete."
+        case .rollbackFailed:
+            "Quit CodexSwap and open the previous build. In Settings → Gateway → Cutover, read the reported port, launch-agent, or credential problem, resolve it, then retry rollback. Keep the migration journal and credential archives. Reopen this build once the previous build reports the migration rolled back."
+        case .unreadable:
+            "CodexSwap could not read or validate the migration journal at \(legacyJournalDisplayPath), so a previous build cannot use it either. Reveal the journal and confirm you own the Cutover folder (permissions 700) and the journal file (permissions 600); restore a damaged journal from a backup. Keep the journal and its credential archives in place, then reopen CodexSwap. See “Recover an interrupted migration” in docs/CLIPROXYAPI-GATEWAY.md."
+        }
+    }
+
+    func setFrontDoorProxyPort(_ port: Int?) {
+        frontDoorProxyPort = port
+    }
+
+    static func frontDoorPortConflictMessage(_ port: Int) -> String {
+        "Port \(port) is CodexSwap's Codex proxy port. Choose a different gateway port."
+    }
+
+    func setTerminating(_ terminating: Bool) {
+        isTerminating = terminating
+        if !terminating, let pendingSave = routingSaveTask {
+            pendingSave.cancel()
+            saveRouting()
+        }
+    }
+
+    func setLocalProxyRestoreError(_ error: String?) {
         localProxyRestoreError = error
     }
 
@@ -250,7 +280,12 @@ final class GatewayViewModel: NSObject, ObservableObject {
         return String(line.dropFirst("version=".count))
     }()
 
-    func start(allowsGatewayStartup: Bool = true) {
+    func start(
+        legacyJournalStatus: LocalProxyLifecycle.LegacyJournalStatus = .absent,
+        avoidingProxyPort proxyPort: Int? = nil
+    ) {
+        self.legacyJournalStatus = legacyJournalStatus
+        if let proxyPort { frontDoorProxyPort = proxyPort }
         let stream = supervisor.updates
         updates = Task { [weak self] in
             for await runtime in stream {
@@ -259,9 +294,8 @@ final class GatewayViewModel: NSObject, ObservableObject {
             }
         }
         do {
-            configuration = try settings.load() ?? EmbeddedGatewaySettings()
-            cutoverSettingsLocked = !allowsGatewayStartup
-            if allowsGatewayStartup { apply() }
+            configuration = try settings.loadOrDefault(avoidingProxyPort: frontDoorProxyPort)
+            apply()
         } catch {
             settingsError = GatewayError.settingsUnavailable.localizedDescription
         }
@@ -274,50 +308,24 @@ final class GatewayViewModel: NSObject, ObservableObject {
     }
 
     func setPort(_ value: String) {
+        guard canChangeGatewayEndpoint else { return }
         guard let port = Int(value), EmbeddedGatewaySettings.portRange.contains(port) else {
             settingsError = "Enter a port from 1 to 65535."
             return
         }
         var draft = configuration
         draft.port = port
+        if let frontDoorProxyPort, draft.conflictsWithProxyPort(frontDoorProxyPort) {
+            settingsError = Self.frontDoorPortConflictMessage(port)
+            return
+        }
         save(draft)
     }
 
-    func restart() { if !cutoverSettingsLocked { apply() } }
-
-    func pauseForCutover() async {
-        cutoverSettingsLocked = true
-        let pendingSignIn = signInTask
-        cancelSignInForLifecycle()
-        pendingSignIn?.cancel()
-        request?.cancel()
-        catalog?.cancel()
-        credentialTask?.cancel()
-        cancelPendingRoutingSave()
-        let pendingModels = modelCatalogTask
-        cancelPendingModelCatalog()
-        let pendingDefinitions = modelDefinitionsTask
-        cancelModelDefinitionsReload()
-        updateModelDefinitionsStatus(nil)
-        updateAccountActionFeedback(nil)
-        updateAccountOperationSummary(nil)
-        await pendingSignIn?.value
-        await request?.value
-        await catalog?.value
-        await credentialTask?.value
-        await pendingModels?.value
-        await pendingDefinitions?.value
-    }
-
-    func reloadAfterCutover(allowsGatewayStartup: Bool, clearLocalProxyRestoreError: Bool = false) {
-        cutoverSettingsLocked = !allowsGatewayStartup
-        if clearLocalProxyRestoreError {
-            localProxyRestoreError = nil
-        }
-        configuration = (try? settings.load()) ?? EmbeddedGatewaySettings()
-    }
+    func restart() { if canChangeGatewayEndpoint { apply() } }
 
     func prepareForQuit() -> GatewaySupervisor {
+        setTerminating(true)
         updates?.cancel()
         request?.cancel()
         catalog?.cancel()
@@ -349,6 +357,7 @@ final class GatewayViewModel: NSObject, ObservableObject {
     }
 
     func apply() {
+        guard !isGatewayEditLocked else { return }
         cancelSignInForLifecycle()
         cancelPendingModelCatalog()
         cancelModelDefinitionsReload()
@@ -414,9 +423,9 @@ struct GatewaySettingsView: View {
             Form {
                 switch tab.wrappedValue {
                 case .overview:
+                    recoverySection
                     statusSection
                     embeddedGatewaySection
-                    CutoverSection(model: model)
                 case .routing:
                     GatewayRoutingSection(model: model)
                 case .network:
@@ -431,7 +440,6 @@ struct GatewaySettingsView: View {
         .onAppear {
             port = String(model.configuration.port)
             applyRequestedTab(model.requestedGatewayTab)
-            model.cutoverControls?.refresh()
         }
         .onChange(of: model.configuration.port) { _, newPort in port = String(newPort) }
         .onChange(of: model.requestedGatewayTab) { _, requested in applyRequestedTab(requested) }
@@ -446,6 +454,49 @@ struct GatewaySettingsView: View {
         model.requestedGatewayTab = nil
     }
 
+    @ViewBuilder
+    private var recoverySection: some View {
+        if let reason = model.gatewayStartupBlockReason {
+            Section("Gateway recovery") {
+                TintedStatusLabel(reason, systemImage: "exclamationmark.triangle.fill", tint: .orange,
+                                  font: .callout, emphasized: true)
+                if let guidance = model.gatewayRecoveryGuidance {
+                    Text(guidance)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                if model.legacyJournalStatus == .unreadable {
+                    Button("Reveal Journal") { revealLegacyJournal() }
+                        .help("Show \(model.legacyJournalDisplayPath) in Finder.")
+                        .disabled(legacyJournalRevealTarget == nil)
+                }
+            }
+        } else if let error = model.localProxyRestoreError {
+            Section("Bundled local proxy") {
+                TintedStatusLabel(error, systemImage: "exclamationmark.triangle.fill", tint: .orange,
+                                  font: .callout, emphasized: true)
+                Button(model.retryingLocalProxyRestore ? "Restoring…" : "Retry Local Proxy Restore") {
+                    model.onRetryLocalProxyRestore?()
+                }
+                .disabled(model.isGatewayEditLocked || model.retryingLocalProxyRestore)
+            }
+        }
+    }
+
+    private var legacyJournalRevealTarget: URL? {
+        let journal = model.legacyJournalURL
+        if FileManager.default.fileExists(atPath: journal.path) { return journal }
+        let folder = journal.deletingLastPathComponent()
+        return FileManager.default.fileExists(atPath: folder.path) ? folder : nil
+    }
+
+    private func revealLegacyJournal() {
+        guard let target = legacyJournalRevealTarget else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([target])
+    }
+
     private var embeddedGatewaySection: some View {
         Section("Embedded Gateway") {
             Toggle("Run embedded gateway", isOn: Binding(
@@ -453,9 +504,11 @@ struct GatewaySettingsView: View {
                 set: { model.setEnabled($0) }
             ))
             .disabled(!model.canChangeGatewayEndpoint)
-            .help(model.cutoverLockReason ?? "Run the bundled CLIProxyAPI gateway inside CodexSwap.")
-            LabeledContent("Codex routing engine",
-                           value: CutoverPresentation.engineDisplayName(model.configuration.engine))
+            .help(model.gatewayEditLockReason ?? model.accountOperationSummary ?? "Run the bundled CLIProxyAPI gateway inside CodexSwap. Turning it off pauses Codex routing until you turn it back on.")
+            Text("Codex requests route through the embedded gateway. Turning it off pauses Codex routing until you turn it back on.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 TextField("Port", text: $port, prompt: Text("1–65535"))
                     .monospacedDigit()
@@ -466,7 +519,7 @@ struct GatewaySettingsView: View {
                     .disabled(port == String(model.configuration.port))
             }
             .disabled(!model.canChangeGatewayEndpoint)
-            .help(model.cutoverLockReason ?? "Port for the embedded gateway, 1–65535.")
+            .help(model.gatewayEditLockReason ?? model.accountOperationSummary ?? "Port for the embedded gateway, 1–65535.")
             GatewayValueStepper(
                 title: "Health poll interval",
                 value: model.configuration.connection.pollingInterval,
@@ -475,16 +528,14 @@ struct GatewaySettingsView: View {
                 label: GatewayPolicyFormat.pollLabel
             ) { value in model.setPollSeconds(value) }
             .disabled(!model.canEditRouting)
-            .help(model.canEditRouting
-                  ? "How often CodexSwap checks the gateway's health and accounts."
-                  : (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason))
+            .help(model.gatewayEditLockReason ?? "How often CodexSwap checks the gateway's health and accounts.")
             if model.routingSaveStatus != .idle {
                 HStack {
                     Spacer()
                     GatewayPolicySaveStatusView(status: model.routingSaveStatus)
                 }
             }
-            if let reason = model.cutoverLockReason {
+            if let reason = model.gatewayEditLockReason, model.gatewayStartupBlockReason == nil {
                 Label(reason, systemImage: "lock.fill")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -509,7 +560,6 @@ struct GatewaySettingsView: View {
                         Text(status)
                             .font(.title3.weight(.semibold))
                         Text(EngineScopePresentation.engineSummary(
-                            engine: model.configuration.engine,
                             gatewayVersion: model.runtime.connection.version ?? model.upstreamVersion
                         ))
                         .font(.callout)
@@ -521,9 +571,7 @@ struct GatewaySettingsView: View {
                 Button("Restart", action: model.restart)
                     .disabled(restartDisabled)
                     .accessibilityLabel("Restart gateway")
-                    .help(model.cutoverSettingsLocked
-                          ? (model.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
-                          : "Restart the bundled gateway.")
+                    .help(model.gatewayEditLockReason ?? model.accountOperationSummary ?? "Restart the bundled gateway.")
                 Button("Reveal Data Folder") {
                     NSWorkspace.shared.activateFileViewerSelecting([model.dataDirectory])
                 }
@@ -541,7 +589,7 @@ struct GatewaySettingsView: View {
     }
 
     private var restartDisabled: Bool {
-        if model.cutoverSettingsLocked { return true }
+        if !model.canChangeGatewayEndpoint { return true }
         return model.runtime.phase != .crashed && !model.configuration.embeddedGatewayEnabled
     }
 

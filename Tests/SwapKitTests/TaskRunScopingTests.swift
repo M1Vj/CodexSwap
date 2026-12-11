@@ -7,6 +7,7 @@ private actor FakeTaskRunner: TaskRunning {
     private let running: Set<UUID>
     private let taskIDsByRunID: [UUID: UUID]
     private var exhaustedTaskIDs: [UUID] = []
+    private(set) var startCount = 0
 
     init(running: Set<UUID>, taskIDsByRunID: [UUID: UUID]) {
         self.running = running
@@ -21,7 +22,7 @@ private actor FakeTaskRunner: TaskRunning {
         proxyURL: URL,
         supportDir: URL,
         onExit: @escaping @Sendable (UUID, TaskRunner.RunExit) async -> Void
-    ) async throws {}
+    ) async throws { startCount += 1 }
 
     func stop(taskID: UUID) async {}
 
@@ -45,6 +46,38 @@ private actor FakeTaskRunner: TaskRunning {
 }
 
 final class TaskRunScopingTests: XCTestCase {
+    func testEmbeddedGatewayBlocksManualAndAutomaticTaskAdmission() async throws {
+        let root = try temporaryDirectory(named: "gateway-task-admission")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let accounts = AccountStore(url: root.appendingPathComponent("accounts.json"))
+        let settings = SettingsStore(url: root.appendingPathComponent("settings.json"))
+        _ = await settings.update { $0.automationEnabled = true }
+        let tasks = TaskStore(url: root.appendingPathComponent("tasks.json"))
+        var task = makeTask()
+        task.column = .queued
+        task.phase = .idle
+        await tasks.add(task)
+        let runner = FakeTaskRunner(running: [], taskIDsByRunID: [:])
+        let engine = AppEngine(
+            store: accounts, settingsStore: settings, taskStore: tasks, taskRunning: runner,
+            autoLog: AutomationLog(url: root.appendingPathComponent("automation.log")),
+            supportDir: root, gatewayAccounts: GatewayCodexAccounts(supportDirectory: root, legacyStore: accounts)
+        )
+        let reason = "Account-scoped Task Board runs are unavailable with the embedded gateway"
+
+        let manual = await engine.runTaskNow(id: task.id)
+        XCTAssertEqual(manual, .blocked(reason: reason))
+        await engine.automationTick()
+        let snapshot = await engine.snapshot()
+        let after = await tasks.task(id: task.id)
+        let starts = await runner.startCount
+        XCTAssertEqual(snapshot.schedulingReasons[task.id.uuidString], reason)
+        XCTAssertEqual(after?.column, .queued)
+        XCTAssertEqual(after?.phase, .idle)
+        XCTAssertEqual(after?.runs.count, 0)
+        XCTAssertEqual(starts, 0)
+    }
+
     private func temporaryDirectory(named name: String) throws -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("\(name)-\(UUID().uuidString)", isDirectory: true)
@@ -92,33 +125,6 @@ final class TaskRunScopingTests: XCTestCase {
             ProxyRequestMode(headers: headers),
             .task(allowed: ["first", "second"], runID: nil)
         )
-    }
-
-    func testTaskTurnKeyUsesRunIDAndFallsBackToJoinedAliases() {
-        XCTAssertEqual(
-            taskTurnKey(for: .task(allowed: ["same", "aliases"], runID: "run-a")),
-            "run-a"
-        )
-        XCTAssertEqual(
-            taskTurnKey(for: .task(allowed: ["same", "aliases"], runID: "run-b")),
-            "run-b"
-        )
-        XCTAssertEqual(
-            taskTurnKey(for: .task(allowed: ["same", "aliases"], runID: nil)),
-            "same,aliases"
-        )
-    }
-
-    func testTaskTurnPruningRemovesExpiredRunKeys() {
-        let now = Date(timeIntervalSince1970: 2_000_000_000)
-        var turns: [String: TaskTurn] = [
-            "expired-run": (alias: "first", at: now.addingTimeInterval(-7)),
-            "active-run": (alias: "second", at: now.addingTimeInterval(-5)),
-        ]
-
-        pruneTaskTurns(&turns, olderThan: now.addingTimeInterval(-6))
-
-        XCTAssertEqual(Set(turns.keys), ["active-run"])
     }
 
     func testProxyUpstreamHeadersStripBothTaskHeaders() {

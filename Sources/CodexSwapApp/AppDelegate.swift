@@ -62,10 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private lazy var engine = AppEngine(settingsStore: SettingsStoreBridge.shared, gatewaySupervisor: gateway.supervisor)
-    private lazy var cutover = CutoverOrchestrator.production(engine: engine, gateway: gateway.supervisor)
+    private let localProxyLifecycle = LocalProxyLifecycle()
     private var startupTask: Task<Void, Never>?
-    private var cutoverCommands: Task<Void, Never>?
-    private var cutoverActive = false
     private var pinToggleTask: Task<Void, Never>?
     private var rankingTask: Task<Void, Never>?
     private var groupMutationTask: Task<Void, Never>?
@@ -83,9 +81,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var gatewayUsageAutoRefreshTracker = GatewayUsageAutoRefreshTracker()
     private var gatewayUsageAutoRefreshTask: Task<Void, Never>?
     private var manualUsageRefreshCount = 0
-    private var cutoverPromptActive = false
-    private var cutoverProgress: Task<Void, Never>?
-    private var quitBlockedAlertVisible = false
     /// The engine owns the live store internally. This app-side handle uses the
     /// same default persistence path for settings-only writes until the engine
     /// exposes a dedicated usage-limit action. AccountStore serializes the
@@ -98,7 +93,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let menu = NSMenu()
     private let gateway = GatewayViewModel()
     private var latest = EngineSnapshot(accounts: [], activeAlias: nil, proxyURL: nil, strategy: .priority)
-    private var settings = Settings.default
+    private var settings = Settings.default {
+        didSet { gateway.setFrontDoorProxyPort(settings.proxyPort) }
+    }
     private var gatewayActiveTracker = GatewayActiveAccountTracker()
     private var lastObservedGatewayServedCount = 0
     private var lastGatewayActivityRefreshAt: Date = .distantPast
@@ -132,7 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             actions: makeTaskBoardActions()
         )
         gateway.onRuntimeChange = { [weak self] in
-            guard let self else { return }
+            guard let self, !self.preparingToTerminate else { return }
             self.gatewayActiveTracker.observeGatewaySnapshot(self.gateway.snapshot)
             self.gatewayActiveTracker.notePinnedAlias(self.latest.stickyAlias)
             self.settingsViewModel?.update(
@@ -141,9 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 accountGroups: self.groupStore.groups
             )
             self.rebuildMenu()
-            if self.latest.routingEngine == .gateway && !self.cutoverActive {
-                self.scheduleGatewaySnapshotRefresh()
-            }
+            self.scheduleSnapshotRefresh()
         }
         gateway.onSignInChange = { [weak self] in
             guard let self, !self.preparingToTerminate else { return }
@@ -154,19 +149,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return await self.engine.gatewayCodexCredentialNames()
         }
         gateway.onCodexSignInCompleted = { [weak self] previousNames in
-            guard let self, !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+            guard let self, !Task.isCancelled, !self.gateway.isGatewayEditLocked else { return }
             await self.engine.reconcileGatewayCodexSignIn(previousCredentialNames: previousNames)
-            guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+            guard !Task.isCancelled, !self.gateway.isGatewayEditLocked else { return }
             await self.refreshSnapshot()
         }
-        gateway.cutoverControls = GatewayViewModel.CutoverControls(
-            refresh: { [weak self] in self?.refreshCutoverPlan() },
-            apply: { [weak self] in self?.confirmCutoverApply() },
-            rollback: { [weak self] confirm in self?.requestCutoverRollback(confirm: confirm) },
-            retryLocalProxyRestore: { [weak self] in self?.retryLocalProxyRestore() },
-            openDiagnostics: { [weak self] in self?.presentSettings(pane: .diagnostics) }
+        gateway.onRetryLocalProxyRestore = { [weak self] in self?.retryLocalProxyRestore() }
+        gateway.start(
+            legacyJournalStatus: localProxyLifecycle.legacyJournalStatus,
+            avoidingProxyPort: Self.persistedProxyPort() ?? settings.proxyPort
         )
-        gateway.start(allowsGatewayStartup: cutover.allowsGatewayStartup())
         rebuildMenu()
 
         if hasBundle {
@@ -200,59 +192,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await self.engine.setEventHandler { [weak self] event in
                 Task { @MainActor in self?.handle(event: event) }
             }
+            self.settingsViewModel.setTaskRunBlockReason(await self.engine.taskRunBlockReason)
+            guard !Task.isCancelled, !self.preparingToTerminate else { return }
             do { try await self.engine.start() } catch {
                 self.notify(title: "CodexSwap", body: "Failed to start proxy: \(error.localizedDescription)")
             }
-            // Accept `swapd agent cutover` requests before the slower account
-            // import and local-proxy restore so the CLI never waits out startup.
-            self.startCutoverCommands()
-            // `latest` is still the empty launch placeholder here; read the real
-            // engine state first so gateway mode (no legacy store) is not mistaken
-            // for an empty legacy roster and Settings still gets its snapshot.
             await self.refreshSnapshot()
-            if !Task.isCancelled, !self.preparingToTerminate,
-               self.latest.routingEngine == .legacy, self.latest.accounts.isEmpty {
-                await self.engine.importAccounts()
-            }
-            if !Task.isCancelled, !self.preparingToTerminate {
-                self.hasLoadedAuthoritativeAccountsSnapshot = true
-                await self.refreshSettingsSnapshot()
-            }
-            if !Task.isCancelled, !self.preparingToTerminate, !self.cutoverActive {
-                do {
-                    try await self.cutover.restoreAppliedLocalProxy()
-                    self.gateway.setLocalProxyRestoreError(nil)
-                    self.rebuildMenu()
-                } catch {
-                    if !Task.isCancelled, !self.preparingToTerminate {
-                        if let copy = CutoverPresentation.localProxyRestoreFailureCopy(for: error) {
-                            self.gateway.setLocalProxyRestoreError(copy)
-                            self.rebuildMenu()
-                            self.notify(
-                                title: "Embedded engine",
-                                body: "The bundled local proxy could not be restored. Open Gateway settings to review the engine switch before retrying.",
-                                category: GatewayNotification.restoreFailureCategory
-                            )
-                        } else {
-                            self.gateway.setLocalProxyRestoreError(nil)
-                            self.rebuildMenu()
-                        }
-                    }
-                }
-            }
-            if !Task.isCancelled, !self.preparingToTerminate, !self.cutoverActive, !self.cutover.allowsGatewayStartup() {
-                self.refreshCutoverPlan()
-            }
+            guard !Task.isCancelled, !self.preparingToTerminate else { return }
+            await self.refreshSettingsSnapshot()
+            await self.restoreLocalProxy(notifyOnFailure: true)
         }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !cutoverActive else {
-            Task { @MainActor [weak self] in self?.presentQuitBlockedAlert() }
-            return .terminateCancel
-        }
         if preparingToTerminate { return .terminateLater }
         let pendingEngineOps = mutationLifecycle.beginTermination()
+        gateway.setTerminating(true)
         startupTask?.cancel()
         pinToggleTask?.cancel()
         pinToggleTask = nil
@@ -266,7 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
         snapshotRefreshCoalescer.reset()
-        cancelGatewayUsageAutoRefresh(clearAttempts: false)
+        cancelGatewayUsageAutoRefresh()
         Task { @MainActor [weak self] in
             guard let self else {
                 sender.reply(toApplicationShouldTerminate: true)
@@ -278,10 +233,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     sender.reply(toApplicationShouldTerminate: shouldTerminate)
                 },
                 onCleanBeforeReply: {
-                    self.cutoverCommands?.cancel()
-                    await self.cutover.shutdownLocalProxyForTermination()
+                    await self.localProxyLifecycle.shutdownLocalProxyForTermination()
                 },
                 onTimedOutAfterRefusal: {
+                    self.gateway.setTerminating(false)
+                    self.rebuildMenu()
                     DiagnosticsLog.shared.record(
                         component: .app,
                         operation: .lifecycle,
@@ -295,6 +251,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 },
                 onFailedAfterRefusal: { errors in
+                    self.gateway.setTerminating(false)
+                    self.rebuildMenu()
                     DiagnosticsLog.shared.record(
                         component: .app,
                         operation: .lifecycle,
@@ -318,8 +276,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let gatewaySupervisor = gateway.prepareForQuit()
         let pendingEngineOps = mutationLifecycle.beginTermination()
         startupTask?.cancel()
-        cutoverCommands?.cancel()
-        cutoverProgress?.cancel()
         pinToggleTask?.cancel()
         pinToggleTask = nil
         rankingTask?.cancel()
@@ -331,12 +287,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snapshotRefreshTask?.cancel()
         snapshotRefreshTask = nil
         snapshotRefreshCoalescer.reset()
-        cancelGatewayUsageAutoRefresh(clearAttempts: false)
+        cancelGatewayUsageAutoRefresh()
         DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .cancelled)
         // Detached: a main-actor Task could never run while the semaphore blocks the main thread.
         // Wait for any in-flight non-@MainActor engine rollback before stopping the gateway and local proxy.
         let sem = DispatchSemaphore(value: 0)
-        Task.detached { [engine, gatewaySupervisor, cutover, pendingEngineOps] in
+        Task.detached { [engine, gatewaySupervisor, localProxyLifecycle, pendingEngineOps] in
             let drainOutcome = await TerminationDrainCoordinator.awaitPendingOperations(
                 pendingEngineOps,
                 timeoutNanoseconds: 2_500_000_000
@@ -361,7 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
             async let gatewayShutdown: Void = gatewaySupervisor.stop()
-            async let localProxyShutdown: Void = cutover.shutdownLocalProxyForTermination()
+            async let localProxyShutdown: Void = localProxyLifecycle.shutdownLocalProxyForTermination()
             await engine.stop()
             await gatewayShutdown
             await localProxyShutdown
@@ -429,11 +385,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshSnapshotAuthoritatively() async -> Bool {
-        guard !preparingToTerminate, !cutoverActive, !Task.isCancelled else { return false }
+        guard !gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
         let currentSettings = await SettingsStoreBridge.current()
-        guard !preparingToTerminate, !cutoverActive, !Task.isCancelled else { return false }
+        guard !gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
         let currentSnapshot = await engine.snapshot()
-        guard !preparingToTerminate, !cutoverActive, !Task.isCancelled else { return false }
+        guard !gateway.isGatewayEditLocked, !Task.isCancelled else { return false }
         settings = currentSettings
         latest = currentSnapshot
         collapseStore.reload()
@@ -446,366 +402,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshSettingsSnapshot() async {
-        settings = await SettingsStoreBridge.current()
-        latest = await engine.settingsSnapshot()
+        let currentSettings = await SettingsStoreBridge.current()
+        let currentSnapshot = await engine.settingsSnapshot()
+        guard !Task.isCancelled, !preparingToTerminate else { return }
+        settings = currentSettings
+        latest = currentSnapshot
         hasLoadedAuthoritativeAccountsSnapshot = true
         publishSnapshot()
     }
 
-    private func scheduleGatewaySnapshotRefresh() {
-        guard latest.routingEngine == .gateway, !cutoverActive, !preparingToTerminate else { return }
-        scheduleSnapshotRefresh()
-    }
-
-    private func startCutoverCommands() {
-        guard !preparingToTerminate else { return }
-        let command = CutoverCommand()
-        cutoverCommands = Task { [weak self] in
-            while !Task.isCancelled, let self {
-                await command.receive { await self.runCutover($0) }
-                do { try await Task.sleep(for: .milliseconds(250)) }
-                catch { return }
-            }
-        }
-    }
-
-    private func runCutover(
-        _ operation: CutoverOperation,
-        expectingLocalProxyAdoptionOnly: Bool = false,
-        expectedApplyLocalProxyAdoption: Bool? = nil,
-        expectedApplyConfirmation: CutoverOrchestrator.ApplyConfirmation? = nil
-    ) async -> CutoverPlan {
-        if operation == .plan {
-            if cutoverActive, let progress = cutover.activeProgress() { return progress }
-            let plan = await cutover.run(operation)
-            if !cutoverActive {
-                gateway.updateCutover(plan: plan)
-                rebuildMenu()
-            }
-            return plan
-        }
-        if cutoverActive || preparingToTerminate { return .busy(operation) }
-        cutoverActive = true
-        gateway.setCutoverOperation(operation)
-        rebuildMenu()
-        if let pendingStartup = startupTask {
-            await pendingStartup.value
-        }
-        if preparingToTerminate {
-            cutoverActive = false
-            gateway.setCutoverOperation(nil)
-            rebuildMenu()
-            return .busy(operation)
-        }
-        let pendingSnapshot = snapshotRefreshTask
-        pendingSnapshot?.cancel()
-        snapshotRefreshTask = nil
-        snapshotRefreshCoalescer.reset()
-        let pendingAutoRefresh = gatewayUsageAutoRefreshTask
-        cancelGatewayUsageAutoRefresh(clearAttempts: true)
-        let pendingPin = pinToggleTask
-        pendingPin?.cancel()
-        let pendingRanking = rankingTask
-        pendingRanking?.cancel()
-        rankingTask = nil
-        let pendingGroupMutation = groupMutationTask
-        pendingGroupMutation?.cancel()
-        groupMutationTask = nil
-        pendingGatewayMemberReorder = nil
-        rankingCoalescer.reset()
-        let pendingEngineOps = mutationLifecycle.cancelAndSnapshotForCutover()
-        await gateway.pauseForCutover()
-        await pendingSnapshot?.value
-        await pendingAutoRefresh?.value
-        await pendingPin?.value
-        await pendingRanking?.value
-        await pendingGroupMutation?.value
-        let blockingErrors = await mutationLifecycle.drainAndCheckCutoverPrecondition(pendingOps: pendingEngineOps)
-        if !blockingErrors.isEmpty {
-            cutoverActive = false
-            gateway.setCutoverOperation(nil)
-            gateway.reloadAfterCutover(allowsGatewayStartup: cutover.allowsGatewayStartup())
-            await reconcileAuthoritativeStateAfterRecoveryFailure()
-            rebuildMenu()
-            showMenuActionError(
-                title: "Resolve account update before switching engines",
-                message: blockingErrors.joined(separator: "\n")
-            )
-            return .busy(operation)
-        }
-        cutoverProgress = startCutoverProgressUpdates()
-        let result = await cutover.run(
-            operation,
-            expectingLocalProxyAdoptionOnly: expectingLocalProxyAdoptionOnly,
-            expectedApplyLocalProxyAdoption: expectedApplyLocalProxyAdoption,
-            expectedApplyConfirmation: expectedApplyConfirmation
-        )
-        cutoverProgress?.cancel()
-        cutoverProgress = nil
-        cutoverActive = false
-        gateway.setCutoverOperation(nil)
-        gateway.updateCutover(plan: result)
-        gateway.reloadAfterCutover(
-            allowsGatewayStartup: cutover.allowsGatewayStartup(),
-            clearLocalProxyRestoreError: CutoverPresentation.shouldClearLocalProxyRestoreError(after: result)
-        )
-        await refreshSnapshot()
-        return result
-    }
-
-    /// The orchestrator journals each step; reading active progress directly from the
-    /// journal gives live step updates without running `prepare()` or writing logs.
-    private func startCutoverProgressUpdates() -> Task<Void, Never> {
-        Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
-                guard let self, self.cutoverActive else { return }
-                guard let plan = self.cutover.activeProgress() else { continue }
-                guard !Task.isCancelled, self.cutoverActive else { return }
-                self.gateway.updateCutover(plan: plan)
-            }
-        }
-    }
-
     private func retryLocalProxyRestore() {
-        guard !cutoverActive, !preparingToTerminate, !gateway.retryingLocalProxyRestore else { return }
+        guard !gateway.isGatewayEditLocked, !gateway.retryingLocalProxyRestore else { return }
+        Task { @MainActor [weak self] in
+            await self?.restoreLocalProxy()
+        }
+    }
+
+    private func restoreLocalProxy(notifyOnFailure: Bool = false) async {
+        guard !Task.isCancelled, !preparingToTerminate, !gateway.retryingLocalProxyRestore,
+              localProxyLifecycle.allowsGatewayStartup() else { return }
         gateway.setRetryingLocalProxyRestore(true)
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.gateway.setRetryingLocalProxyRestore(false) }
-            guard !self.cutoverActive, !self.preparingToTerminate else { return }
-            do {
-                try await self.cutover.restoreAppliedLocalProxy()
-                self.gateway.setLocalProxyRestoreError(nil)
-                self.rebuildMenu()
-            } catch {
-                guard !Task.isCancelled, !self.preparingToTerminate else { return }
-                if let copy = CutoverPresentation.localProxyRestoreFailureCopy(for: error) {
-                    self.gateway.setLocalProxyRestoreError(copy)
-                    self.rebuildMenu()
-                } else {
-                    self.gateway.setLocalProxyRestoreError(nil)
-                    self.refreshCutoverPlan()
-                }
+        defer { gateway.setRetryingLocalProxyRestore(false) }
+        do {
+            try await localProxyLifecycle.restoreAppliedLocalProxy()
+            gateway.setLocalProxyRestoreError(nil)
+        } catch {
+            guard !Task.isCancelled, !preparingToTerminate else { return }
+            let message: String
+            switch error {
+            case let lifecycleError as LocalProxyLifecycleError:
+                message = lifecycleError.localizedDescription
+            case let proxyError as OpenCodeProxyError where proxyError == .portUnavailable:
+                message = "The bundled local proxy port is already in use. Check which service owns it before retrying."
+            default:
+                message = "The bundled local proxy could not start. Check Diagnostics before retrying."
+            }
+            DiagnosticsLog.shared.record(component: .app, operation: .lifecycle, outcome: .failed, level: .error, code: .unavailable)
+            gateway.setLocalProxyRestoreError(message)
+            if notifyOnFailure {
+                notify(title: "Bundled local proxy", body: message, category: GatewayNotification.restoreFailureCategory)
             }
         }
-    }
-
-    private func refreshCutoverPlan() {
-        guard !cutoverActive else { return }
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let plan = await self.cutover.run(.plan)
-            guard !self.cutoverActive else { return }
-            self.gateway.updateCutover(plan: plan)
-            self.rebuildMenu()
-        }
-    }
-
-    /// Every path ends in visible feedback: a sheet on Settings when possible,
-    /// otherwise an app-modal alert.
-    private func presentCutoverAlert(_ alert: NSAlert) async -> NSApplication.ModalResponse {
-        if let window = settingsWindowController?.window, window.isVisible, window.attachedSheet == nil {
-            return await alert.beginSheetModal(for: window)
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        return alert.runModal()
-    }
-
-    private func presentCutoverInfo(title: String, message: String) async {
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = title
-        alert.informativeText = message
-        alert.addButton(withTitle: "OK")
-        _ = await presentCutoverAlert(alert)
-    }
-
-    private static func secondaryAccessory(title: String, body: String, monospaced: Bool) -> NSView {
-        let field = NSTextField(wrappingLabelWithString: "\(title)\n\(body)")
-        field.isSelectable = true
-        field.font = monospaced
-            ? NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-            : NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-        field.textColor = .secondaryLabelColor
-        field.preferredMaxLayoutWidth = 320
-        field.frame = NSRect(x: 0, y: 0, width: 320, height: ceil(field.fittingSize.height))
-        return field
-    }
-
-    private func presentCutoverOutcome(_ result: CutoverPlan) async -> Bool {
-        let outcome = CutoverPresentation.outcome(for: result)
-        let alert = NSAlert()
-        alert.alertStyle = outcome.succeeded ? .informational : .warning
-        alert.messageText = outcome.title
-        alert.informativeText = outcome.message
-        alert.accessoryView = Self.secondaryAccessory(title: "Technical details", body: outcome.details, monospaced: true)
-        alert.addButton(withTitle: "OK")
-        let canRetryRollback = result.status == .rollbackFailed || result.status == .rollingBack
-        if canRetryRollback { alert.addButton(withTitle: "Retry Rollback") }
-        if !outcome.succeeded { alert.addButton(withTitle: "Open Diagnostics") }
-        let response = await presentCutoverAlert(alert)
-        switch response {
-        case .alertSecondButtonReturn where canRetryRollback:
-            return true
-        case .alertSecondButtonReturn, .alertThirdButtonReturn:
-            presentSettings(pane: .diagnostics)
-            return false
-        default:
-            return false
-        }
-    }
-
-    private func runCutoverWithOutcome(
-        _ initialOperation: CutoverOperation,
-        expectingLocalProxyAdoptionOnly: Bool = false,
-        expectedApplyLocalProxyAdoption: Bool? = nil,
-        expectedApplyConfirmation: CutoverOrchestrator.ApplyConfirmation? = nil
-    ) async {
-        var operation: CutoverOperation? = initialOperation
-        var localProxyAdoptionOnly = expectingLocalProxyAdoptionOnly || expectedApplyLocalProxyAdoption == true
-        while let current = operation {
-            let result = await runCutover(
-                current,
-                expectingLocalProxyAdoptionOnly: current == .rollback && localProxyAdoptionOnly,
-                expectedApplyLocalProxyAdoption: current == .apply ? expectedApplyLocalProxyAdoption : nil,
-                expectedApplyConfirmation: current == .apply ? expectedApplyConfirmation : nil
-            )
-            if await presentCutoverOutcome(result) {
-                operation = .rollback
-                localProxyAdoptionOnly = localProxyAdoptionOnly || CutoverPresentation.isActiveLocalProxyAdoption(result)
-            } else {
-                operation = nil
-            }
-        }
-    }
-
-    private func confirmCutoverApply() {
-        presentSettings(pane: .gateway)
-        guard !cutoverPromptActive else { return }
-        cutoverPromptActive = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.cutoverPromptActive = false }
-            guard !self.cutoverActive else {
-                await self.presentCutoverInfo(
-                    title: "An engine switch is already running",
-                    message: "\(CutoverPresentation.switchingLockReason) Progress is shown in Settings › Gateway."
-                )
-                return
-            }
-            let (plan, confirmation) = await self.cutover.planApplyConfirmation()
-            guard !self.cutoverActive else { return }
-            self.gateway.updateCutover(plan: plan)
-            self.rebuildMenu()
-            switch plan.status {
-            case .applied:
-                await self.presentCutoverInfo(
-                    title: "The embedded engine is already active",
-                    message: "Codex already routes through the embedded engine. To go back, use Roll Back to Legacy Routing in Settings › Gateway."
-                )
-                return
-            case .rollingBack, .rollbackFailed:
-                if await self.presentCutoverOutcome(plan) {
-                    await self.runCutoverWithOutcome(
-                        .rollback,
-                        expectingLocalProxyAdoptionOnly: CutoverPresentation.isActiveLocalProxyAdoption(plan)
-                    )
-                }
-                return
-            case .planned, .rolledBack, .applying:
-                break
-            }
-            if plan.status != .applying, plan.failureCode != nil {
-                if await self.presentCutoverOutcome(plan) {
-                    await self.runCutoverWithOutcome(
-                        .rollback,
-                        expectingLocalProxyAdoptionOnly: CutoverPresentation.isActiveLocalProxyAdoption(plan)
-                    )
-                }
-                return
-            }
-            if plan.status != .applying, let reason = CutoverPresentation.blockedReason(for: plan) {
-                await self.presentCutoverInfo(title: "Resolve accounts before switching", message: reason)
-                return
-            }
-            guard let confirmation else { return }
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = CutoverPresentation.applyConfirmationTitle(for: plan)
-            alert.informativeText = CutoverPresentation.applyConfirmationMessage(plan)
-            if !plan.steps.isEmpty {
-                alert.accessoryView = Self.secondaryAccessory(
-                    title: "What happens", body: CutoverPresentation.stepsList(plan), monospaced: false
-                )
-            }
-            let cancel = alert.addButton(withTitle: "Cancel")
-            cancel.keyEquivalent = "\u{1b}"
-            let confirm = alert.addButton(withTitle: CutoverPresentation.applyConfirmationButtonTitle(for: plan))
-            confirm.keyEquivalent = ""
-            confirm.hasDestructiveAction = true
-            guard await self.presentCutoverAlert(alert) == .alertSecondButtonReturn else { return }
-            await self.runCutoverWithOutcome(
-                .apply,
-                expectedApplyLocalProxyAdoption: CutoverPresentation.isLocalProxyAdoption(plan),
-                expectedApplyConfirmation: confirmation
-            )
-        }
-    }
-
-    private func requestCutoverRollback(confirm: Bool) {
-        presentSettings(pane: .gateway)
-        guard !cutoverPromptActive else { return }
-        cutoverPromptActive = true
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.cutoverPromptActive = false }
-            guard !self.cutoverActive else {
-                await self.presentCutoverInfo(
-                    title: "An engine switch is already running",
-                    message: "\(CutoverPresentation.switchingLockReason) Progress is shown in Settings › Gateway."
-                )
-                return
-            }
-            let plan = self.gateway.cutoverPlan
-            let expectingLocalProxyAdoptionOnly = plan.map(CutoverPresentation.isActiveLocalProxyAdoption) == true
-            if confirm {
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = CutoverPresentation.rollbackConfirmationTitle(for: plan)
-                alert.informativeText = CutoverPresentation.rollbackConfirmationMessage(for: plan)
-                let cancel = alert.addButton(withTitle: "Cancel")
-                cancel.keyEquivalent = "\u{1b}"
-                let rollBack = alert.addButton(withTitle: "Roll Back")
-                rollBack.keyEquivalent = ""
-                rollBack.hasDestructiveAction = true
-                guard await self.presentCutoverAlert(alert) == .alertSecondButtonReturn else { return }
-            }
-            await self.runCutoverWithOutcome(
-                .rollback,
-                expectingLocalProxyAdoptionOnly: expectingLocalProxyAdoptionOnly
-            )
-        }
-    }
-
-    private func presentQuitBlockedAlert() {
-        guard cutoverActive, !quitBlockedAlertVisible else { return }
-        quitBlockedAlertVisible = true
-        defer { quitBlockedAlertVisible = false }
-        let alert = NSAlert()
-        alert.alertStyle = .informational
-        alert.messageText = "CodexSwap can't quit while the engine switch runs"
-        alert.informativeText = "Quitting now could leave Codex routing half-switched. Quit again after the switch finishes or rolls back; progress is shown in Settings › Gateway."
-        alert.addButton(withTitle: "OK")
-        alert.addButton(withTitle: "Show Progress")
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn { presentSettings(pane: .gateway) }
+        rebuildMenu()
     }
 
     private func resolvedGatewayActiveAccount(now: Date = Date()) -> GatewayActiveAccountSelection {
-        guard latest.routingEngine == .gateway else {
-            return GatewayActiveAccountSelection(alias: nil, source: nil)
-        }
         let activeAccounts = AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
         return gatewayActiveTracker.resolve(
             roster: activeAccounts,
@@ -816,14 +457,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func projectedSnapshotForSettings() -> EngineSnapshot {
-        guard latest.routingEngine == .gateway else { return latest }
-        return latest.withActiveAlias(resolvedGatewayActiveAccount().alias)
+        latest.withActiveAlias(resolvedGatewayActiveAccount().alias)
     }
 
     private func refreshGatewayAccountsForActivityIfNeeded(now: Date = Date()) {
-        guard latest.routingEngine == .gateway,
-              !cutoverActive,
-              !preparingToTerminate,
+        guard !gateway.isGatewayEditLocked,
               now.timeIntervalSince(lastGatewayActivityRefreshAt) >= 2.0 else {
             return
         }
@@ -833,7 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func publishSnapshot() {
         gatewayActiveTracker.notePinnedAlias(latest.stickyAlias)
-        if latest.routingEngine == .gateway, latest.servedCount > lastObservedGatewayServedCount {
+        if latest.servedCount > lastObservedGatewayServedCount {
             lastObservedGatewayServedCount = latest.servedCount
             refreshGatewayAccountsForActivityIfNeeded()
         }
@@ -848,32 +486,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @discardableResult
-    private func cancelGatewayUsageAutoRefresh(clearAttempts: Bool) -> UInt64 {
-        if clearAttempts {
-            gatewayUsageAutoRefreshTracker.reset()
-        } else {
-            _ = gatewayUsageAutoRefreshTracker.beginManualRefresh()
-        }
+    private func cancelGatewayUsageAutoRefresh() -> UInt64 {
+        let generation = gatewayUsageAutoRefreshTracker.beginManualRefresh()
         gatewayUsageAutoRefreshTask?.cancel()
         gatewayUsageAutoRefreshTask = nil
-        return gatewayUsageAutoRefreshTracker.generation
+        return generation
     }
 
     private func scheduleGatewayUsageAutoRefreshIfNeeded() {
-        guard !preparingToTerminate else { return }
+        guard !gateway.isGatewayEditLocked else { return }
         guard let batch = gatewayUsageAutoRefreshTracker.nextBatch(
             accounts: latest.accounts,
-            isGatewayMode: latest.routingEngine == .gateway,
-            isCutoverActive: cutoverActive,
+            isGatewayMode: true,
             isGatewayReachable: gateway.snapshot.status == .reachable,
             isTaskInFlight: gatewayUsageAutoRefreshTask != nil || manualUsageRefreshCount > 0
-        ) else {
-            if latest.routingEngine != .gateway || cutoverActive {
-                gatewayUsageAutoRefreshTask?.cancel()
-                gatewayUsageAutoRefreshTask = nil
-            }
-            return
-        }
+        ) else { return }
         gatewayUsageAutoRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.engine.refreshUsage(aliases: batch.aliases)
@@ -888,7 +515,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 return
             }
-            guard isCurrent, !self.cutoverActive, !self.preparingToTerminate else { return }
+            guard isCurrent, !self.gateway.isGatewayEditLocked else { return }
             await self.refreshSnapshot()
         }
     }
@@ -912,7 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // The engine dedupes to one event per logged-out episode; this gate lets the
             // user silence even that single reminder.
             if settings.notifyOnNeedsLogin {
-                notify(title: "Account needs authentication", body: "\(alias) requires authentication attention. Open its owning login source, then rescan accounts.")
+                notify(title: "Account needs authentication", body: "Sign in again for \(alias) from Providers.")
             }
         case let .windowReset(alias):
             if settings.notifyOnWindowReset {
@@ -1009,9 +636,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let statusTitle = menuStatusPresentation().summaryTitle
         let activeAccounts = AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
         let archivedAccounts = latest.accounts.filter(\.isArchived)
-        let activeAlias = latest.activeAlias.flatMap { alias in
-            activeAccounts.contains(where: { $0.alias == alias }) ? alias : nil
-        }
         let activeAliases = Set(activeAccounts.map(\.alias))
         let pool = UsageAnalytics.poolSummary(
             accounts: activeAccounts,
@@ -1033,12 +657,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ).makeMenuView(width: 360)
         summary.view = summaryView
         menu.addItem(summary)
-        let embeddedRouting = latest.routingEngine == .gateway
-        let selectionPresentation = AccountMenuSelectionPresentation.resolve(
-            defaultAlias: activeAlias,
-            lastRoutedAlias: latest.lastActivityAlias,
-            accounts: latest.accounts
-        )
         let canReconcileCollapseStore = hasLoadedAuthoritativeAccountsSnapshot
             && !latest.accounts.isEmpty
         if canReconcileCollapseStore {
@@ -1067,10 +685,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             !acc.routingEnabled && !groupStore.isMemberInDisabledGroup(acc.alias, provider: "codex")
         }
         let rosterPolicy = GatewayMenuPresentation.rosterPolicy(
-            engine: latest.routingEngine,
-            cutoverActive: cutoverActive,
-            cutoverSettingsLocked: gateway.cutoverSettingsLocked,
-            cutoverLockReason: gateway.cutoverLockReason,
+            settingsLocked: gateway.isGatewayEditLocked,
+            lockReason: gateway.gatewayEditLockReason,
             gatewaySnapshot: gateway.snapshot,
             gatewayPhase: gateway.runtime.phase
         )
@@ -1084,8 +700,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             visibleCodexRoster: visibleCodexRoster,
             pausedCodexRoster: pausedRoster,
             activeAliases: activeAliases,
-            embeddedRouting: embeddedRouting,
-            selectionPresentation: selectionPresentation,
             rosterPolicy: rosterPolicy,
             now: now
         )
@@ -1116,9 +730,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         delegate: self,
                         width: 360
                     )
-                },
-                onSelectCodex: { [weak self] alias in
-                    self?.activateAccount(alias)
                 },
                 onDoubleClickCodex: { [weak self] alias in
                     self?.togglePinnedAccountFromMenu(alias)
@@ -1164,10 +775,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             displayProviderID = "codex"
             if activeAccounts.isEmpty {
-                let emptyTitle = embeddedRouting
-                    ? "No accounts — add one under Providers below"
-                    : "No accounts — open Settings to add one"
-                let empty = NSMenuItem(title: emptyTitle, action: nil, keyEquivalent: "")
+                let empty = NSMenuItem(title: "No accounts — add one under Providers below", action: nil, keyEquivalent: "")
                 empty.isEnabled = false
                 menu.addItem(empty)
             }
@@ -1193,8 +801,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GatewayMenuPresentation(
             gateway.snapshot,
             phase: gateway.runtime.phase,
-            engine: latest.routingEngine,
-            settingsLocked: gateway.cutoverSettingsLocked
+            settingsLocked: gateway.isGatewayEditLocked
         ).append(
             to: menu,
             model: gateway,
@@ -1230,8 +837,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibleCodexRoster: [Account],
         pausedCodexRoster: [Account],
         activeAliases: Set<String>,
-        embeddedRouting: Bool,
-        selectionPresentation: AccountMenuSelectionPresentation,
         rosterPolicy: EmbeddedMenuRosterPolicy,
         now: Date
     ) -> (panels: [MenuProviderPanelData], pausedEntriesByProvider: [String: [MenuPausedSubmenuEntry]]) {
@@ -1251,31 +856,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let codexGroups = groupStore.groups(forProvider: "codex")
                 let allowsReorder = rosterPolicy.isEnabled
                     && (visibleCodexRoster.count > 1 || codexGroups.count > 1 || (!codexGroups.isEmpty && !visibleCodexRoster.isEmpty))
-                    && (!embeddedRouting || !gateway.accountOperationInFlight)
-                let gatewayActive = embeddedRouting
-                    ? gatewayActiveTracker.resolve(
-                        roster: visibleCodexRoster.filter(\.routingEnabled),
-                        gatewaySnapshot: gateway.snapshot,
-                        pinnedAlias: latest.stickyAlias,
-                        now: now
-                    )
-                    : GatewayActiveAccountSelection(alias: nil, source: nil)
+                    && !gateway.accountOperationInFlight
+                let gatewayActive = gatewayActiveTracker.resolve(
+                    roster: visibleCodexRoster.filter(\.routingEnabled),
+                    gatewaySnapshot: gateway.snapshot,
+                    pinnedAlias: latest.stickyAlias,
+                    now: now
+                )
 
                 let makeCodexEntry: (Account, Bool) -> MenuRosterEntry = { [self] acc, groupRoutingEnabled in
                     let isRowPinned = acc.alias == latest.stickyAlias
-                    let isRowActive = groupRoutingEnabled && (embeddedRouting
-                        ? (acc.alias == gatewayActive.alias)
-                        : (acc.alias == selectionPresentation.displayedAlias))
+                    let isRowActive = groupRoutingEnabled && acc.alias == gatewayActive.alias
                     let (displayAlias, planLabel) = MenuAccountPresentation.displayAliasAndPlanBadge(
                         alias: acc.alias,
                         planType: acc.planType
                     )
-                    let rowSelectionLabel: String
-                    if embeddedRouting {
-                        rowSelectionLabel = isRowActive ? gatewayActive.menuSelectionLabel : "Unpinned"
-                    } else {
-                        rowSelectionLabel = acc.alias == latest.lastActivityAlias ? "Last routed" : "Default for new tasks"
-                    }
+                    let rowSelectionLabel = isRowActive ? gatewayActive.menuSelectionLabel : "Unpinned"
                     let isCollapsed = collapseStore.isCollapsed(
                         alias: acc.alias,
                         needsLogin: acc.needsLogin,
@@ -1297,7 +893,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         },
                         usageLimitSettings: acc.usageLimitSettings,
                         selectionLabel: rowSelectionLabel,
-                        allowsSingleClick: !embeddedRouting,
+                        allowsSingleClick: false,
                         disabledReason: groupRoutingEnabled ? rosterPolicy.disabledReason : "Group routing is off",
                         showDragHandle: allowsReorder,
                         planLabel: planLabel,
@@ -1337,7 +933,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         cooldownUntil: acc.cooldownUntil(now: now),
                         windows: acc.usage,
                         usageLimitSettings: acc.usageLimitSettings,
-                        embeddedRouting: embeddedRouting,
                         disabledReason: rosterPolicy.disabledReason
                     )
                     let canonicalAlias = acc.alias
@@ -1367,7 +962,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         )
                         unmatchedVisibleCount = splitUnmatched.visible.count
                         unmatchedPausedCount = splitUnmatched.paused.count
-                        let codexPreflightReason = groupRoutingPreflightReason(forProvider: "codex", requireGateway: true)
+                        let codexPreflightReason = groupRoutingPreflightReason()
                         let unmatchedEditable = codexPreflightReason == nil
                         let unmatchedDisabledReason = codexPreflightReason ?? rosterPolicy.disabledReason
                         for account in splitUnmatched.visible {
@@ -1443,9 +1038,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 let renumbered = MenuGroupedRosterModel.renumbered(sections)
                 let caption: String?
-                if !embeddedRouting {
-                    caption = codexGroups.isEmpty ? nil : "Click group to collapse · drag to rank."
-                } else if !visibleCodexRoster.isEmpty || !codexGroups.isEmpty {
+                if !visibleCodexRoster.isEmpty || !codexGroups.isEmpty {
                     caption = codexGroups.isEmpty
                         ? rosterPolicy.caption
                         : (rosterPolicy.isEnabled ? "Click group or row to collapse · drag to rank · double-click to pin." : rosterPolicy.caption)
@@ -1455,10 +1048,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let emptyMessage: String
                 if !codexPausedEntries.isEmpty {
                     emptyMessage = "All Codex accounts are paused — open Paused Accounts below."
-                } else if embeddedRouting {
-                    emptyMessage = "No Codex accounts — add one under Providers below."
                 } else {
-                    emptyMessage = "No Codex accounts — open Settings to add one."
+                    emptyMessage = "No Codex accounts — add one under Providers below."
                 }
                 panels.append(MenuProviderPanelData(
                     tab: codexTab,
@@ -1483,7 +1074,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 let visibleProviderAccounts = splitProvider.visible
                 let pausedProviderAccounts = splitProvider.paused
-                let providerDisabledReason = groupRoutingPreflightReason(forProvider: raw.providerID)
+                let providerDisabledReason = groupRoutingPreflightReason()
                 let providerEnabled = providerDisabledReason == nil
                 let managedCount = visibleProviderAccounts.filter(\.canManage).count
                 let allowsReorder = providerEnabled
@@ -1600,13 +1191,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func performProvidersRecovery(_ action: ProvidersRecoveryAction) {
         switch action {
         case .restartGateway:
-            guard !gateway.cutoverSettingsLocked else {
-                presentSettings(pane: .gateway)
+            guard gateway.canChangeGatewayEndpoint else {
+                presentGatewayOverview()
                 return
             }
             gateway.restart()
         case .openGatewaySettings:
-            presentSettings(pane: .gateway)
+            presentGatewayOverview()
         }
     }
 
@@ -1631,7 +1222,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             repairRouting: { [weak self] in self?.repairAutomaticRouting() },
             setLaunchAtLogin: { [weak self] enabled in self?.setLaunchAtLogin(enabled) },
             setStrategy: { [weak self] strategy in self?.changeStrategy(strategy) },
-            switchAccount: { [weak self] alias in self?.activateAccount(alias) },
             restoreAccount: { [weak self] alias in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
@@ -1648,23 +1238,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             setAccountRouting: { [weak self] alias, enabled in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let expectedEngine = self.latest.routingEngine
-                    if expectedEngine == .gateway {
-                        guard !self.cutoverActive,
-                              self.gateway.canEditRouting,
-                              self.gateway.snapshot.status == .reachable,
-                              !self.gateway.accountOperationInFlight else { return }
-                    }
-                    let errorMessage = await self.engine.setAccountRouting(
-                        alias,
-                        enabled: enabled,
-                        expectedEngine: expectedEngine
-                    )
+                    guard let self, self.groupRoutingPreflightReason() == nil else { return }
+                    let errorMessage = await self.engine.setAccountRouting(alias, enabled: enabled)
+                    guard !Task.isCancelled, !self.gateway.isGatewayEditLocked else { return }
                     await self.refreshSnapshot()
-                    if expectedEngine == .gateway || self.latest.routingEngine == .gateway {
-                        self.gateway.refreshGatewayAccounts()
-                    }
+                    self.gateway.refreshGatewayAccounts()
                     if let errorMessage {
                         self.presentMessage("Could not update routing for \(alias): \(errorMessage)")
                     }
@@ -1705,9 +1283,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             },
             removeAccount: { [weak self] alias in self?.removeStandaloneAccount(alias) },
-            importAccounts: { [weak self] in self?.rescanAccounts() },
-            openCodexBar: { [weak self] in self?.openCodexBarForAccount() },
-            addStandaloneAccount: { [weak self] in self?.addStandaloneAccount() },
             setAutomaticWarmup: { [weak self] enabled in self?.setAutomaticWarmup(enabled) },
             setAutomaticReset: { [weak self] enabled in self?.updateSettings { $0.automaticallyResetExhaustedAccounts = enabled } },
             setAutomaticExpiryReset: { [weak self] enabled in self?.updateSettings { $0.automaticallyResetExpiringCredits = enabled } },
@@ -1917,9 +1492,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func openGatewaySettingsFromNotification() {
+    /// Reads the saved front-door port synchronously so the gateway never starts on it.
+    private static func persistedProxyPort() -> Int? {
+        guard let data = try? Data(contentsOf: AppPaths.settingsFile()),
+              let saved = try? JSONDecoder().decode(Settings.self, from: data) else { return nil }
+        return saved.proxyPort
+    }
+
+    private func presentGatewayOverview() {
+        gateway.requestedGatewayTab = .overview
         presentSettings(pane: .gateway)
-        refreshCutoverPlan()
     }
 
     @objc private func showSettings() {
@@ -1995,27 +1577,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func activateAccount(_ alias: String) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            // The menu can remain open while usage refreshes in the engine.
-            // Re-read the account immediately before switching so a newly
-            // capped account cannot be activated through stale menu state.
-            let freshSnapshot = await engine.snapshot()
-            switch AccountActivationGuard.evaluate(snapshot: freshSnapshot, alias: alias) {
-            case .allowed:
-                await engine.switchTo(alias)
-            case .usageLimitReached:
-                presentMessage("\(alias) is paused by a usage cap. Double-click its menu row to pin a manual override.")
-            case .routingDisabled:
-                presentMessage("\(alias) has routing disabled.")
-            case .unavailable:
-                presentMessage("\(alias) is unavailable.")
-            }
-            await refreshSnapshot()
-        }
-    }
-
     private func showMenuActionError(title: String, message: String) {
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -2029,8 +1590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @discardableResult
     private func reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: Bool = false) async -> Bool {
         await mutationLifecycle.reconcileRecoveryState(
-            isGatewayMode: { self.latest.routingEngine == .gateway },
-            isBlockedByLifecycle: { self.preparingToTerminate || self.cutoverActive },
+            isGatewayMode: { true },
+            isBlockedByLifecycle: { self.gateway.isGatewayEditLocked },
             refreshGatewayAuthoritatively: { await self.gateway.refreshGatewayAccountsAuthoritatively() },
             refreshSnapshotAuthoritatively: { await self.refreshSnapshotAuthoritatively() },
             verifyEngineRoutingState: {
@@ -2040,7 +1601,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func confirmAdoptVerifiedRoutingState() -> Bool {
-        guard !preparingToTerminate, !cutoverActive else { return false }
+        guard !gateway.isGatewayEditLocked else { return false }
         let ordered = latest.accounts.enumerated().map { idx, account in
             let pinMark = latest.stickyAlias == account.alias ? " [pinned]" : ""
             return "#\(idx + 1) \(account.alias) (priority \(account.priority))\(pinMark)"
@@ -2068,12 +1629,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !preparingToTerminate,
               !mutationLifecycle.hasInFlightOperation,
               !mutationLifecycle.hasUnresolvedRecoveryErrors else { return }
-        let expectedEngine = latest.routingEngine
         let gate = MenuPinToggleGate(inFlight: pinToggleTask != nil || groupMutationTask != nil || mutationLifecycle.hasInFlightOperation)
         guard gate.canBegin(
-            engine: expectedEngine,
-            cutoverActive: cutoverActive,
-            cutoverSettingsLocked: gateway.cutoverSettingsLocked,
+            settingsLocked: gateway.isGatewayEditLocked,
             gatewayReachable: gateway.snapshot.status == .reachable,
             accountOperationInFlight: gateway.accountOperationInFlight
         ) else { return }
@@ -2081,15 +1639,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pinToggleTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.pinToggleTask = nil }
-            guard let op = self.mutationLifecycle.launch(
-                cutoverActive: self.cutoverActive,
+            guard !self.gateway.isGatewayEditLocked, let op = self.mutationLifecycle.launch(
                 operation: {
-                    await engine.toggleStickyAccount(alias, expectedEngine: expectedEngine)
+                    await engine.toggleStickyAccount(alias)
                 }
             ) else { return }
             let errorMessage = await op.task.value
             self.mutationLifecycle.claimFinishedOperation(op, errorMessage: errorMessage)
-            guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+            guard !Task.isCancelled, !self.gateway.isGatewayEditLocked else { return }
             if errorMessage != nil {
                 self.menu.cancelTracking()
             }
@@ -2097,12 +1654,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self.reconcileAuthoritativeStateAfterRecoveryFailure()
             } else {
                 await self.refreshSnapshot()
-                if expectedEngine == .gateway {
-                    self.gateway.refreshGatewayAccounts()
-                }
+                self.gateway.refreshGatewayAccounts()
             }
             if let errorMessage {
-                guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+                guard !Task.isCancelled, !self.gateway.isGatewayEditLocked else { return }
                 self.showMenuActionError(title: "Couldn’t update pin for \(alias)", message: errorMessage)
             }
         }
@@ -2144,31 +1699,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Account Groups & Multi-Provider Routing
 
-    private func groupRoutingPreflightReason(forProvider provider: String, requireGateway: Bool = false) -> String? {
-        if preparingToTerminate {
-            return "CodexSwap is shutting down."
-        }
-        if cutoverActive {
-            return CutoverPresentation.switchingLockReason
-        }
+    private func groupRoutingPreflightReason() -> String? {
+        if let reason = gateway.gatewayEditLockReason { return reason }
         if mutationLifecycle.hasUnresolvedRecoveryErrors {
             return "Resolve the pending routing recovery check before changing account groups."
         }
         if groupMutationTask != nil || mutationLifecycle.hasInFlightOperation {
             return "Another routing change is still running."
         }
-        let normalized = provider.lowercased()
-        let needsGateway = requireGateway || normalized != "codex" || latest.routingEngine == .gateway
-        if needsGateway {
-            if !gateway.canEditRouting {
-                return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
-            }
-            if gateway.snapshot.status != .reachable {
-                return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
-            }
-            if gateway.accountOperationInFlight {
-                return gateway.accountOperationSummary ?? "Another account change is still running."
-            }
+        if gateway.snapshot.status != .reachable {
+            return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
+        }
+        if gateway.accountOperationInFlight {
+            return gateway.accountOperationSummary ?? "Another account change is still running."
         }
         return nil
     }
@@ -2179,7 +1722,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             applyRanking(orderedAliases, fromMenu: false)
             return
         }
-        if let reason = groupRoutingPreflightReason(forProvider: "codex") {
+        if let reason = groupRoutingPreflightReason() {
             presentMessage(reason)
             return
         }
@@ -2252,7 +1795,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `groupStore` on disk retains its prior authoritative state (preserving archival
     /// protection and concurrent non-routing edits like renames/collapses), then commits
     /// `groupStore` inside the tracked lifecycle operation immediately after backend writes
-    /// succeed so cutover or quit can never split backend state from group metadata.
+    /// succeed so quitting cannot split backend state from group metadata.
     private func executeGroupBackendTransaction(
         delta: AccountGroupRoutingDelta,
         provider: String,
@@ -2278,15 +1821,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         if normalized == "codex" {
-            let expectedEngine = latest.routingEngine
             let engine = self.engine
             let previousCodexOrder = allMemberKeys(forProvider: "codex")
             groupMutationTask = Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer { self.groupMutationTask = nil }
-                guard let op = self.mutationLifecycle.launch(
-                    cutoverActive: self.cutoverActive,
+                guard !self.gateway.isGatewayEditLocked, let op = self.mutationLifecycle.launch(
                     operation: {
+                        let interrupted = "The account group update was interrupted."
                         var disabledApplied: [String] = []
                         var enabledApplied: [String] = []
                         var attemptedDisable: String?
@@ -2296,11 +1838,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
                         for alias in delta.membersToDisable {
                             if Task.isCancelled {
-                                failure = CutoverPresentation.switchingLockReason
+                                failure = interrupted
                                 break
                             }
                             attemptedDisable = alias
-                            let error = await engine.setAccountRouting(alias, enabled: false, expectedEngine: expectedEngine)
+                            let error = await engine.setAccountRouting(alias, enabled: false)
                             if let error {
                                 failure = error
                                 break
@@ -2308,18 +1850,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             attemptedDisable = nil
                             disabledApplied.append(alias)
                             if Task.isCancelled {
-                                failure = CutoverPresentation.switchingLockReason
+                                failure = interrupted
                                 break
                             }
                         }
                         if failure == nil {
                             for alias in delta.membersToEnable {
                                 if Task.isCancelled {
-                                    failure = CutoverPresentation.switchingLockReason
+                                    failure = interrupted
                                     break
                                 }
                                 attemptedEnable = alias
-                                let error = await engine.setAccountRouting(alias, enabled: true, expectedEngine: expectedEngine)
+                                let error = await engine.setAccountRouting(alias, enabled: true)
                                 if let error {
                                     failure = error
                                     break
@@ -2327,30 +1869,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 attemptedEnable = nil
                                 enabledApplied.append(alias)
                                 if Task.isCancelled {
-                                    failure = CutoverPresentation.switchingLockReason
+                                    failure = interrupted
                                     break
                                 }
                             }
                         }
                         if failure == nil, !targetOrder.isEmpty {
                             if Task.isCancelled {
-                                failure = CutoverPresentation.switchingLockReason
+                                failure = interrupted
                             } else {
                                 attemptedRanking = true
-                                let error = await engine.applyRanking(targetOrder, expectedEngine: expectedEngine)
+                                let error = await engine.applyRanking(targetOrder)
                                 if let error {
                                     failure = error
                                 } else if Task.isCancelled {
-                                    failure = CutoverPresentation.switchingLockReason
+                                    failure = interrupted
                                 }
                             }
                         }
                         if failure == nil, !Task.isCancelled {
                             let committed = await MainActor.run { [weak self] () -> Bool? in
-                                guard let self,
-                                      self.latest.routingEngine == expectedEngine,
-                                      !self.cutoverActive,
-                                      !self.preparingToTerminate else {
+                                guard let self, !self.gateway.isGatewayEditLocked else {
                                     return nil
                                 }
                                 return commit()
@@ -2360,7 +1899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             }
                             failure = committed == false
                                 ? "Couldn’t save account group changes."
-                                : CutoverPresentation.switchingLockReason
+                                : interrupted
                         }
                         // Run compensation detached so cancellation of the outer task does not
                         // abort rollback calls; include attempted writes whose response may
@@ -2371,23 +1910,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         let rollbackFailed = await Task.detached { [enablesToRestore, disablesToRestore, shouldRestoreRanking, previousCodexOrder] in
                             var failed = false
                             if shouldRestoreRanking {
-                                if await engine.applyRanking(previousCodexOrder, expectedEngine: expectedEngine) != nil {
+                                if await engine.applyRanking(previousCodexOrder) != nil {
                                     failed = true
                                 }
                             }
                             for alias in enablesToRestore.reversed() {
-                                if await engine.setAccountRouting(alias, enabled: false, expectedEngine: expectedEngine) != nil {
+                                if await engine.setAccountRouting(alias, enabled: false) != nil {
                                     failed = true
                                 }
                             }
                             for alias in disablesToRestore.reversed() {
-                                if await engine.setAccountRouting(alias, enabled: true, expectedEngine: expectedEngine) != nil {
+                                if await engine.setAccountRouting(alias, enabled: true) != nil {
                                     failed = true
                                 }
                             }
                             return failed
                         }.value
-                        let resolvedFailure = failure ?? CutoverPresentation.switchingLockReason
+                        let resolvedFailure = failure ?? interrupted
                         if rollbackFailed {
                             return "\(resolvedFailure) Some routing changes could not be rolled back; refresh accounts to verify state."
                         }
@@ -2399,7 +1938,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 let errorMessage = await op.task.value
                 self.mutationLifecycle.claimFinishedOperation(op, errorMessage: errorMessage)
-                guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else {
+                guard !Task.isCancelled, !self.gateway.isGatewayEditLocked else {
                     self.rebuildMenu()
                     return
                 }
@@ -2412,13 +1951,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.presentMessage("Couldn’t update Codex group routing: \(errorMessage)")
                     }
                 } else {
-                    if expectedEngine == .gateway || self.latest.routingEngine == .gateway {
-                        self.gatewayActiveTracker.clearObservedActivity()
-                    }
+                    self.gatewayActiveTracker.clearObservedActivity()
                     await self.refreshSnapshot()
-                    if expectedEngine == .gateway || self.latest.routingEngine == .gateway {
-                        self.gateway.refreshGatewayAccounts()
-                    }
+                    self.gateway.refreshGatewayAccounts()
                 }
             }
             return
@@ -2444,15 +1979,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         groupMutationTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.groupMutationTask = nil }
-            guard let op = self.mutationLifecycle.launch(
-                cutoverActive: self.cutoverActive,
+            guard !self.gateway.isGatewayEditLocked, let op = self.mutationLifecycle.launch(
                 operation: { [weak self] in
                     guard let self else { return nil }
                     return await MainActor.run { self.gateway }.applyGatewayGroupMutation(
                         disable: toDisable,
                         enable: toEnable,
                         rankedAccounts: rankedAccounts,
-                        commit: commit
+                        commit: { [weak self] in
+                            guard let self, !self.gateway.isGatewayEditLocked else { return false }
+                            return commit()
+                        }
                     )
                 }
             ) else {
@@ -2479,7 +2016,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func createAccountGroup(name: String, provider: String, memberKeys: [String]) {
         let normalized = provider.lowercased()
-        if !memberKeys.isEmpty, let reason = groupRoutingPreflightReason(forProvider: normalized) {
+        if !memberKeys.isEmpty, let reason = groupRoutingPreflightReason() {
             presentMessage(reason)
             return
         }
@@ -2534,7 +2071,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let existing = groupStore.group(id: groupID) else { return }
         let normalized = existing.provider
         let affectsRouting = !existing.memberKeys.isEmpty || !existing.membersPausedByGroup.isEmpty
-        if affectsRouting, let reason = groupRoutingPreflightReason(forProvider: normalized) {
+        if affectsRouting, let reason = groupRoutingPreflightReason() {
             presentMessage(reason)
             return
         }
@@ -2561,7 +2098,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setAccountGroupRouting(groupID: UUID, enabled: Bool, fromMenu: Bool) {
         guard let group = groupStore.group(id: groupID) else { return }
         let normalized = group.provider
-        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+        if let reason = groupRoutingPreflightReason() {
             if !fromMenu { presentMessage(reason) }
             rebuildMenu()
             return
@@ -2602,7 +2139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func assignAccountToGroup(memberKey: String, provider: String, groupID: UUID?) {
         let normalized = provider.lowercased()
-        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+        if let reason = groupRoutingPreflightReason() {
             presentMessage(reason)
             return
         }
@@ -2644,7 +2181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func reorderAccountGroups(provider: String, orderedGroupIDs: [UUID], fromMenu: Bool) {
         let normalized = provider.lowercased()
-        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+        if let reason = groupRoutingPreflightReason() {
             if !fromMenu { presentMessage(reason) }
             rebuildMenu()
             return
@@ -2672,7 +2209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func reorderAccountGroupMembers(groupID: UUID, orderedMemberKeys: [String]) {
         guard let group = groupStore.group(id: groupID) else { return }
-        if let reason = groupRoutingPreflightReason(forProvider: group.provider) {
+        if let reason = groupRoutingPreflightReason() {
             presentMessage(reason)
             return
         }
@@ -2712,7 +2249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pendingReorder = pendingGatewayMemberReorder
         pendingGatewayMemberReorder = nil
         guard normalized != "codex" else { return }
-        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+        if let reason = groupRoutingPreflightReason() {
             if !fromMenu { presentMessage(reason) }
             rebuildMenu()
             return
@@ -2746,7 +2283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fromMenu: Bool
     ) {
         let normalized = provider.lowercased()
-        if let reason = groupRoutingPreflightReason(forProvider: normalized) {
+        if let reason = groupRoutingPreflightReason() {
             if !fromMenu { presentMessage(reason) }
             rebuildMenu()
             return
@@ -2802,7 +2339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setGatewayAccountDisabledFromMenu(memberKey: String, disabled: Bool) {
         guard let account = gateway.snapshot.accounts.first(where: { $0.stableGroupKey == memberKey }),
               account.canManage,
-              groupRoutingPreflightReason(forProvider: account.provider, requireGateway: true) == nil else {
+              groupRoutingPreflightReason() == nil else {
             rebuildMenu()
             return
         }
@@ -2820,28 +2357,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func enableRoutingFromMenu(alias: String) {
-        let expectedEngine = latest.routingEngine
-        guard !cutoverActive else { return }
-        if expectedEngine == .gateway {
-            guard !gateway.cutoverSettingsLocked,
-                  gateway.snapshot.status == .reachable,
-                  !gateway.accountOperationInFlight else { return }
-        }
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            let errorMessage = await self.engine.setAccountRouting(
-                alias,
-                enabled: true,
-                expectedEngine: expectedEngine
-            )
-            guard !Task.isCancelled, !self.cutoverActive else { return }
+            guard let self, self.groupRoutingPreflightReason() == nil else { return }
+            let errorMessage = await self.engine.setAccountRouting(alias, enabled: true)
+            guard !Task.isCancelled, !self.gateway.isGatewayEditLocked else { return }
             await self.refreshSnapshot()
-            if expectedEngine == .gateway {
-                self.gateway.refreshGatewayAccounts()
-            }
+            self.gateway.refreshGatewayAccounts()
             if let errorMessage {
                 self.showMenuActionError(title: "Couldn’t enable routing for \(alias)", message: errorMessage)
-            } else if self.latest.routingEngine == expectedEngine {
+            } else {
                 self.presentMessage("\(alias) is back in the rotation.")
             }
         }
@@ -2863,14 +2387,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let request = RankingRequest(
             orderedAliases: orderedAliases,
-            expectedEngine: latest.routingEngine,
             fromMenu: fromMenu
         )
         let decision = rankingCoalescer.enqueue(
             request,
-            cutoverActive: cutoverActive,
-            gatewaySettingsLocked: gateway.cutoverSettingsLocked,
-            gatewayLockReason: gateway.cutoverLockReason,
+            gatewaySettingsLocked: gateway.isGatewayEditLocked,
+            gatewayLockReason: gateway.gatewayEditLockReason,
             gatewayReachable: gateway.snapshot.status == .reachable,
             accountOperationInFlight: gateway.accountOperationInFlight
         )
@@ -2903,13 +2425,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
                 while let next = self.rankingCoalescer.nextRequest(generation: generation) {
-                    guard let op = self.mutationLifecycle.launch(
-                        cutoverActive: self.cutoverActive,
+                    guard !self.gateway.isGatewayEditLocked, let op = self.mutationLifecycle.launch(
                         operation: {
-                            await engine.applyRanking(
-                                next.orderedAliases,
-                                expectedEngine: next.expectedEngine
-                            )
+                            await engine.applyRanking(next.orderedAliases)
                         }
                     ) else {
                         if next.fromMenu {
@@ -2919,7 +2437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                     let errorMessage = await op.task.value
                     self.mutationLifecycle.claimFinishedOperation(op, errorMessage: errorMessage)
-                    guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate,
+                    guard !Task.isCancelled, !self.gateway.isGatewayEditLocked,
                           self.rankingCoalescer.generation == generation else { return }
                     if errorMessage != nil && next.fromMenu {
                         self.menu.cancelTracking()
@@ -2928,16 +2446,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         await self.reconcileAuthoritativeStateAfterRecoveryFailure()
                         self.rebuildMenu()
                     } else {
-                        if next.expectedEngine == .gateway || self.latest.routingEngine == .gateway {
-                            self.gatewayActiveTracker.clearObservedActivity()
-                        }
+                        self.gatewayActiveTracker.clearObservedActivity()
                         await self.refreshSnapshot()
-                        if next.expectedEngine == .gateway || self.latest.routingEngine == .gateway {
-                            self.gateway.refreshGatewayAccounts()
-                        }
+                        self.gateway.refreshGatewayAccounts()
                     }
                     if let errorMessage {
-                        guard !Task.isCancelled, !self.cutoverActive, !self.preparingToTerminate else { return }
+                        guard !Task.isCancelled, !self.gateway.isGatewayEditLocked else { return }
                         if next.fromMenu {
                             self.showMenuActionError(title: "Couldn’t update account ranking", message: errorMessage)
                         } else {
@@ -2975,12 +2489,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func changePriority(_ alias: String, priority: Int) {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.groupRoutingPreflightReason() == nil else { return }
             await self.engine.setPriority(alias, priority: priority)
             await self.refreshSnapshot()
-            if self.latest.routingEngine == .gateway {
-                self.gateway.refreshGatewayAccounts()
-            }
+            self.gateway.refreshGatewayAccounts()
         }
     }
 
@@ -3024,9 +2536,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func refreshUsage() {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let startedInGatewayMode = self.latest.routingEngine == .gateway
             self.manualUsageRefreshCount += 1
-            let manualGeneration = self.cancelGatewayUsageAutoRefresh(clearAttempts: false)
+            let manualGeneration = self.cancelGatewayUsageAutoRefresh()
             defer {
                 self.manualUsageRefreshCount -= 1
                 if self.manualUsageRefreshCount == 0 {
@@ -3041,8 +2552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         await self.reconcileAuthoritativeStateAfterRecoveryFailure(explicitAdoption: false)
                     },
                     canExplicitlyAdopt: {
-                        guard !self.preparingToTerminate, !self.cutoverActive,
-                              self.latest.routingEngine == .gateway else { return false }
+                        guard !self.gateway.isGatewayEditLocked else { return false }
                         return await self.engine.canExplicitlyAdoptGatewayRoutingState()
                     },
                     confirmExplicitAdoption: {
@@ -3055,9 +2565,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 await self.refreshSnapshot()
             }
-            if startedInGatewayMode,
-               !self.cutoverActive,
-               self.latest.routingEngine == .gateway,
+            if !self.gateway.isGatewayEditLocked,
                self.gateway.snapshot.status == .reachable {
                 self.gatewayUsageAutoRefreshTracker.recordManualRefreshResult(
                     accounts: self.latest.accounts,
@@ -3067,44 +2575,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func rescanAccounts() {
-        Task { await engine.importAccounts(); await refreshSnapshot() }
-    }
-
-    private func addStandaloneAccount() {
-        guard let codex = CodexLauncher.resolveCodexBinary() else {
-            DiagnosticsLog.shared.record(component: .accounts, operation: .configuration, outcome: .failed, level: .error, code: .notFound)
-            presentMessage(CodexLoginLaunchError.binaryNotFound.userMessage)
-            return
-        }
-
-        do {
-            let launch = try CodexLoginLauncher.prepareStandaloneLogin(
-                codexPath: codex,
-                supportDirectory: AppPaths.supportDir()
-            )
-            let opened = NSWorkspace.shared.open(launch.commandFile)
-            CodexLoginLauncher.recordOpenOutcome(opened: opened, correlationID: launch.correlationID)
-            guard opened else {
-                // Keep the exact command file so the user can double-click it if
-                // Launch Services declines to open it automatically.
-                throw CodexLoginLaunchError.terminalOpenFailed(path: launch.commandFile.path)
-            }
-        } catch let error as CodexLoginLaunchError {
-            presentMessage(error.userMessage)
-            return
-        } catch {
-            // `writeCommandFile` classifies its own failures, but retain a safe
-            // fallback if that implementation ever gains another error source.
-            presentMessage("Could not prepare the standalone login command. Try again.")
-            return
-        }
-        presentMessage("Complete the standalone login in Terminal, then select Rescan Accounts.")
-    }
-
     private func openCodexBarForAccount() {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.steipete.codexbar") else {
-            presentMessage("CodexBar is not installed. Use Add Standalone Account instead.")
+            presentMessage("CodexBar is unavailable. Manage this login in its owning app.")
             return
         }
         let configuration = NSWorkspace.OpenConfiguration()
@@ -3113,10 +2586,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 if let error {
                     self?.presentMessage("Could not open CodexBar: \(error.localizedDescription)")
-                } else {
-                    let guidance = "In CodexBar, choose Add Account. CodexSwap will import it automatically."
-                    self?.settingsViewModel?.showMessage(guidance)
-                    self?.notify(title: "Add the account in CodexBar", body: guidance)
                 }
             }
         }
@@ -3255,7 +2724,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await engine.settingsDidChange(from: previousSettings, to: updatedSettings) { @MainActor [weak self] in
                 await self?.refreshSnapshot()
             }
-            Task { await engine.automationTick() }
         }
     }
 
@@ -3353,14 +2821,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func menuStatusPresentation() -> MenuStatusPresentation {
+        let now = Date()
         let activeAccounts = AccountArchiveMenuPresentation.activeAccounts(from: latest.accounts)
-        let activeAliases = Set(activeAccounts.map(\.alias))
-        let pool = UsageAnalytics.poolSummary(
-            accounts: activeAccounts,
-            drainingAliases: latest.drainingAliases.intersection(activeAliases)
-        )
-        // Pool eligibility describes the legacy roster only.
-        let legacy = latest.routingEngine == .legacy
         return MenuStatusPresentation(MenuStatusInput(
             proxyPort: latest.proxyURL?.port,
             routingState: latest.routingState,
@@ -3368,17 +2830,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lastActivityAt: latest.lastActivityAt,
             lastActivityAlias: latest.lastActivityAlias,
             tasksRunning: !latest.runningTaskIDs.isEmpty,
-            engine: latest.routingEngine,
             gatewayEnabled: gateway.configuration.embeddedGatewayEnabled,
             gatewayPhase: gateway.runtime.phase,
             gatewayStatus: gateway.snapshot.status,
-            cutoverActive: cutoverActive,
-            cutoverStatus: gateway.cutoverPlan?.status,
-            settingsLocked: gateway.cutoverSettingsLocked,
+            gatewayBlockedReason: gateway.gatewayStartupBlockReason,
+            settingsLocked: gateway.isGatewayEditLocked,
             localProxyRestoreFailed: gateway.localProxyRestoreError != nil,
-            accountCount: legacy ? pool.accountCount : 0,
-            eligibleAccountCount: legacy ? pool.eligibleCount : 0,
-            now: Date()
+            accountCount: activeAccounts.count,
+            eligibleAccountCount: activeAccounts.filter { account in
+                account.routingEnabled && !account.needsLogin && account.cooldownUntil(now: now) == nil
+            }.count,
+            now: now
         ))
     }
 
@@ -3437,7 +2899,7 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
         if content.categoryIdentifier == GatewayNotification.restoreFailureCategory {
             guard response.actionIdentifier == UNNotificationDefaultActionIdentifier
                 || response.actionIdentifier == GatewayNotification.openGatewaySettingsAction else { return }
-            await openGatewaySettingsFromNotification()
+            await presentGatewayOverview()
             return
         }
         guard let rawTaskID = content.userInfo[TaskNotification.taskIDKey] as? String,

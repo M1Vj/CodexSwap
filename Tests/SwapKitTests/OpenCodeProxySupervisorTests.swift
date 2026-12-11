@@ -4,30 +4,30 @@ import XCTest
 @testable import SwapKit
 
 final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
-    func testStartRequiresOptInAndMatchingCutover() async throws {
+    func testStartRequiresOptInAndMatchingStartContext() async throws {
         let state = try temporaryState()
         let supervisor = OpenCodeProxySupervisor(dataDirectory: state, launch: nil)
         let settings = OpenCodeProxySettings(bundledOpenCodeProxyEnabled: true, port: 49_123)
-        let valid = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true,
+        let valid = LocalProxyStartContext(priorOwnerStopped: true,
                                                           dataDirectory: state, port: settings.port)
         do {
-            try await supervisor.start(.init(), cutover: valid)
+            try await supervisor.start(.init(), context: valid)
             XCTFail("Default configuration enabled the proxy")
         } catch { XCTAssertEqual(error as? OpenCodeProxyError, .disabled) }
-        let invalidCutovers: [OpenCodeProxySupervisor.CutoverContext?] = [
+        let invalidContexts: [LocalProxyStartContext?] = [
             nil,
-            .init(liveInstanceStopped: false, dataDirectory: state, port: settings.port),
-            .init(liveInstanceStopped: true, dataDirectory: state.deletingLastPathComponent(), port: settings.port),
-            .init(liveInstanceStopped: true, dataDirectory: state, port: settings.port + 1),
+            .init(priorOwnerStopped: false, dataDirectory: state, port: settings.port),
+            .init(priorOwnerStopped: true, dataDirectory: state.deletingLastPathComponent(), port: settings.port),
+            .init(priorOwnerStopped: true, dataDirectory: state, port: settings.port + 1),
         ]
-        for mismatch in invalidCutovers {
+        for mismatch in invalidContexts {
             do {
-                try await supervisor.start(settings, cutover: mismatch)
-                XCTFail("Start accepted an incomplete cutover")
-            } catch { XCTAssertEqual(error as? OpenCodeProxyError, .cutoverRequired) }
+                try await supervisor.start(settings, context: mismatch)
+                XCTFail("Start accepted an incomplete start context")
+            } catch { XCTAssertEqual(error as? OpenCodeProxyError, .startContextRequired) }
         }
         do {
-            try await supervisor.start(settings, cutover: valid)
+            try await supervisor.start(settings, context: valid)
             XCTFail("Start accepted a missing local proxy bundle")
         } catch { XCTAssertEqual(error as? OpenCodeProxyError, .launcherUnavailable) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: state.path))
@@ -40,9 +40,9 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(listen(socket, 1), 0)
         let launch = try productionLaunch(state: state, port: port, program: "raise SystemExit(1)")
         let supervisor = OpenCodeProxySupervisor(dataDirectory: state, launch: launch)
-        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
+        let context = LocalProxyStartContext(priorOwnerStopped: true, dataDirectory: state, port: port)
         do {
-            try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true), cutover: cutover)
+            try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true), context: context)
             await supervisor.stop()
             XCTFail("Production start accepted an occupied port")
         } catch { XCTAssertEqual(error as? OpenCodeProxyError, .portUnavailable) }
@@ -64,8 +64,8 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         (state / "records" / "capture").write_text("fixture")
         """)
         let supervisor = OpenCodeProxySupervisor(dataDirectory: state, launch: launch)
-        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
-        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true), cutover: cutover)
+        let context = LocalProxyStartContext(priorOwnerStopped: true, dataDirectory: state, port: port)
+        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true), context: context)
         addTeardownBlock { await supervisor.stop() }
         let directory = state.appendingPathComponent("records")
         let capture = directory.appendingPathComponent("capture")
@@ -90,7 +90,7 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         let port = try freeLoopbackPort()
         do {
             try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port),
-                                       cutover: .init(liveInstanceStopped: true, dataDirectory: state, port: port))
+                                       context: .init(priorOwnerStopped: true, dataDirectory: state, port: port))
             XCTFail("Start accepted a symlink destination")
         } catch { XCTAssertEqual(error as? OpenCodeProxyError, .unsafeDataDirectory) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: state.appendingPathComponent("status.json").path))
@@ -107,7 +107,7 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         do {
             try await OpenCodeProxySupervisor(dataDirectory: throughUserLink, launch: stub)
                 .start(.init(bundledOpenCodeProxyEnabled: true, port: port),
-                       cutover: .init(liveInstanceStopped: true, dataDirectory: throughUserLink, port: port))
+                       context: .init(priorOwnerStopped: true, dataDirectory: throughUserLink, port: port))
             XCTFail("Start accepted a user-owned link in the path")
         } catch { XCTAssertEqual(error as? OpenCodeProxyError, .unsafeDataDirectory) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: real.appendingPathComponent("state").path))
@@ -121,7 +121,7 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: throughSystemLink) }
         let supervisor = OpenCodeProxySupervisor(dataDirectory: throughSystemLink, launch: stub)
         try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port),
-                                   cutover: .init(liveInstanceStopped: true, dataDirectory: throughSystemLink, port: port))
+                                   context: .init(priorOwnerStopped: true, dataDirectory: throughSystemLink, port: port))
         await supervisor.stop()
         XCTAssertTrue(FileManager.default.fileExists(atPath: throughSystemLink.path))
     }
@@ -133,8 +133,8 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
                                                  terminationGrace: .milliseconds(200))
         let port = try freeLoopbackPort()
         let settings = OpenCodeProxySettings(bundledOpenCodeProxyEnabled: true, port: port)
-        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
-        try await supervisor.start(settings, cutover: cutover)
+        let context = LocalProxyStartContext(priorOwnerStopped: true, dataDirectory: state, port: port)
+        try await supervisor.start(settings, context: context)
         addTeardownBlock { await supervisor.stop() }
         let deadline = ContinuousClock.now + .seconds(5)
         while await supervisor.phase != .ready && .now < deadline {
@@ -203,8 +203,8 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
             terminationGrace: .milliseconds(200)
         )
         let settings = OpenCodeProxySettings(bundledOpenCodeProxyEnabled: true, port: port)
-        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
-        try await supervisor.start(settings, cutover: cutover)
+        let context = LocalProxyStartContext(priorOwnerStopped: true, dataDirectory: state, port: port)
+        try await supervisor.start(settings, context: context)
         addTeardownBlock { await supervisor.stop() }
         let deadline = ContinuousClock.now + .seconds(5)
         while await supervisor.phase != .ready && .now < deadline {
@@ -266,8 +266,8 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
             terminationGrace: .milliseconds(200),
             diagnosticsLog: diagLog
         )
-        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
-        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port), cutover: cutover)
+        let context = LocalProxyStartContext(priorOwnerStopped: true, dataDirectory: state, port: port)
+        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port), context: context)
         addTeardownBlock { await supervisor.stop() }
         let deadline = ContinuousClock.now + .seconds(5)
         while await supervisor.phase != .ready && .now < deadline {
@@ -463,8 +463,8 @@ final class OpenCodeProxySupervisorTests: XCTestCase, @unchecked Sendable {
             terminationGrace: .milliseconds(150),
             diagnosticsLog: diagLog
         )
-        let cutover = OpenCodeProxySupervisor.CutoverContext(liveInstanceStopped: true, dataDirectory: state, port: port)
-        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port), cutover: cutover)
+        let context = LocalProxyStartContext(priorOwnerStopped: true, dataDirectory: state, port: port)
+        try await supervisor.start(.init(bundledOpenCodeProxyEnabled: true, port: port), context: context)
         addTeardownBlock { await supervisor.stop() }
         let deadline = ContinuousClock.now + .seconds(5)
         while await supervisor.phase != .ready && .now < deadline {

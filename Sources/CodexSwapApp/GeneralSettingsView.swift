@@ -4,9 +4,6 @@ import SwapKit
 struct GeneralSettingsView: View {
     @ObservedObject var model: SettingsViewModel
     @ObservedObject var gateway: GatewayViewModel
-    @State private var legacyRotationExpanded = false
-
-    private var engine: CodexRoutingEngine { gateway.configuration.engine }
 
     var body: some View {
         Form {
@@ -23,46 +20,30 @@ struct GeneralSettingsView: View {
                 LabeledContent("Engine") {
                     HStack(spacing: 8) {
                         Text(EngineScopePresentation.engineSummary(
-                            engine: engine,
                             gatewayVersion: gateway.runtime.connection.version ?? gateway.upstreamVersion
                         ))
-                        Button("Change…") {
+                        Button("Gateway…") {
                             gateway.requestedGatewayTab = .overview
                             model.requestedPane = .gateway
                         }
                             .controlSize(.small)
-                            .accessibilityLabel("Change routing engine in Gateway settings")
+                            .accessibilityLabel("Open Gateway settings")
                     }
                 }
-                if gateway.cutoverOperation != nil || gateway.cutoverSettingsLocked {
-                    TintedStatusLabel(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason,
+                if gateway.isGatewayEditLocked {
+                    TintedStatusLabel(gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason,
                                       systemImage: "lock.fill", tint: .secondary)
                 }
             }
 
-            if engine == .gateway {
-                SettingsSection(title: "Routing Policy") {
-                    LabeledContent("Gateway policy") {
-                        Text(GatewayRoutingPresentation.summary(gateway.configuration.routing))
-                            .multilineTextAlignment(.trailing)
-                    }
-                    Button("Edit in Gateway…") {
-                        gateway.requestedGatewayTab = .routing
-                        model.requestedPane = .gateway
-                    }
-                    DisclosureGroup("Legacy rotation (inactive — used after rollback)", isExpanded: $legacyRotationExpanded) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            if let banner = EngineScopePresentation.banner(for: .legacyRotation, engine: engine) {
-                                EngineScopeBanner(copy: banner)
-                            }
-                            legacyRotationControls
-                        }
-                        .padding(.top, 6)
-                    }
+            SettingsSection(title: "Routing Policy") {
+                LabeledContent("Gateway policy") {
+                    Text(GatewayRoutingPresentation.summary(gateway.configuration.routing))
+                        .multilineTextAlignment(.trailing)
                 }
-            } else {
-                SettingsSection(title: "Account Rotation") {
-                    legacyRotationControls
+                Button("Edit in Gateway…") {
+                    gateway.requestedGatewayTab = .routing
+                    model.requestedPane = .gateway
                 }
             }
 
@@ -84,21 +65,6 @@ struct GeneralSettingsView: View {
         .formStyle(.grouped)
     }
 
-    @ViewBuilder
-    private var legacyRotationControls: some View {
-        Picker("Rotation order", selection: strategyBinding) {
-            Text("Ranking (top rank first)").tag(RotationStrategy.priority)
-            Text("Round-robin (spread evenly)").tag(RotationStrategy.roundRobin)
-        }
-        Text("Ranking acts as a sticky hold on the highest-ranked eligible account (#1 first), exhausting it completely before moving to the next rank. Double-click an account in the menu to pin a manual override. Round-robin spreads concurrent requests evenly across eligible accounts.")
-            .font(.callout)
-            .foregroundStyle(.secondary)
-        Toggle("Prefer accounts draining from other users", isOn: smartSwitchBinding)
-        Text("When enabled, CodexSwap polls every account each cycle and floats shared accounts whose quota is falling without your own traffic to the front of the rotation, ahead of their ranking position.")
-            .font(.callout)
-            .foregroundStyle(.secondary)
-    }
-
     private var routingBinding: Binding<Bool> {
         Binding(
             get: { model.settings.routeCodexAutomatically },
@@ -110,20 +76,6 @@ struct GeneralSettingsView: View {
         Binding(
             get: { model.settings.launchAtLogin },
             set: { value in model.actions.setLaunchAtLogin(value) }
-        )
-    }
-
-    private var strategyBinding: Binding<RotationStrategy> {
-        Binding(
-            get: { model.settings.rotationStrategy },
-            set: { model.actions.setStrategy($0) }
-        )
-    }
-
-    private var smartSwitchBinding: Binding<Bool> {
-        Binding(
-            get: { model.settings.smartSwitchEnabled },
-            set: { model.actions.setSmartSwitch($0) }
         )
     }
 

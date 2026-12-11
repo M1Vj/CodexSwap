@@ -5,17 +5,11 @@ import Foundation
 public enum GatewayImportError: String, LocalizedError, Sendable {
     case sourceUnavailable
     case destinationUnavailable
-    case cutoverRequired
-    case planChanged
-    case writeFailed
 
     public var errorDescription: String? {
         switch self {
         case .sourceUnavailable: "The import source could not be read."
         case .destinationUnavailable: "The managed gateway auth directory could not be inspected."
-        case .cutoverRequired: "Import requires a cutover with both credential refreshers stopped."
-        case .planChanged: "The source or gateway credentials changed. Generate a new import plan."
-        case .writeFailed: "A credential could not be saved. Generate a new plan before retrying."
         }
     }
 }
@@ -44,18 +38,6 @@ public struct GatewayAccountImporter: Sendable {
         }
     }
 
-    /// The caller supplies this after stopping both the source refresher(s)
-    /// and the embedded gateway and keeps them stopped throughout apply.
-    public struct CutoverContext: Sendable {
-        let stoppedSource: Source
-        let stoppedGatewayDataDirectory: URL
-
-        public init(stoppedSource: Source, stoppedGatewayDataDirectory: URL) {
-            self.stoppedSource = stoppedSource
-            self.stoppedGatewayDataDirectory = stoppedGatewayDataDirectory.standardizedFileURL
-        }
-    }
-
     public struct Plan: Sendable, CustomReflectable {
         public struct Account: Codable, Equatable, Sendable {
             public enum Disposition: String, Codable, Sendable {
@@ -79,24 +61,7 @@ public struct GatewayAccountImporter: Sendable {
         }
 
         public let report: Report
-        fileprivate let source: Source
-        fileprivate let destination: URL
-        fileprivate let signature: [Fingerprint]
-        let cutoverEntries: [CutoverEntry]
         public var customMirror: Mirror { Mirror(self, children: ["report": report]) }
-    }
-
-    struct CutoverEntry: Codable, Equatable, Sendable {
-        let name: String
-        let provider: String
-        let identity: String?
-        let codexID: String?
-        let digest: Data
-    }
-
-    fileprivate struct Fingerprint: Equatable, Sendable {
-        let name: String
-        let digest: SHA256Digest
     }
 
     private struct Candidate {
@@ -138,86 +103,6 @@ public struct GatewayAccountImporter: Sendable {
     }
 
     public func plan(_ source: Source) throws -> Plan {
-        try prepare(source).plan
-    }
-
-    func applyForCutover(_ plan: Plan) throws {
-        try apply(plan, cutover: .init(stoppedSource: plan.source, stoppedGatewayDataDirectory: gatewayDataDirectory))
-    }
-
-    func retireCutoverImports(_ entries: [CutoverEntry], mayHaveRefreshed: Bool, archive: URL) throws {
-        let fd = open(destination.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        if fd < 0, errno == ENOENT { return }
-        guard fd >= 0 else { throw CutoverError.credentialHealth }
-        defer { close(fd) }
-        var info = stat()
-        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o777 == 0o700 else {
-            throw CutoverError.credentialHealth
-        }
-        try CutoverFiles.prepareDirectory(archive)
-        let archiveFD = open(archive.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard archiveFD >= 0 else { throw CutoverError.credentialHealth }
-        defer { close(archiveFD) }
-        for entry in entries {
-            guard GatewayAccountManagement.safeCredentialName(entry.name) == entry.name else { throw CutoverError.unsafeJournal }
-            if fstatat(fd, entry.name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-                if errno == ENOENT { continue }
-                throw CutoverError.credentialHealth
-            }
-            let candidate = externalCandidate(destination.appendingPathComponent(entry.name))
-            guard let data = candidate.data,
-                  Data(SHA256.hash(data: data)) == entry.digest ||
-                    (mayHaveRefreshed && candidate.provider == entry.provider && candidate.identity == entry.identity
-                        && candidate.codexID == entry.codexID && (entry.identity != nil || entry.codexID != nil)) else {
-                throw CutoverError.credentialHealth
-            }
-            guard renameatx_np(fd, entry.name, archiveFD, entry.name, UInt32(RENAME_EXCL)) == 0 else {
-                throw CutoverError.credentialHealth
-            }
-        }
-    }
-
-    /// Publishes each credential atomically at 0600. Existing files are never replaced.
-    /// If interrupted, recalculate the plan; completed credentials become already present.
-    @discardableResult
-    public func apply(_ plan: Plan, cutover: CutoverContext? = nil) throws -> Int {
-        guard let cutover, cutover.stoppedSource == plan.source,
-              cutover.stoppedGatewayDataDirectory == gatewayDataDirectory,
-              plan.destination == destination else { throw GatewayImportError.cutoverRequired }
-        let current = try prepare(plan.source)
-        let currentRows = current.plan.report.accounts
-        let priorRows = plan.report.accounts
-        guard current.plan.signature == plan.signature, currentRows.count == priorRows.count else {
-            throw GatewayImportError.planChanged
-        }
-        for (updated, prior) in zip(currentRows, priorRows) where updated != prior {
-            guard updated.reference == prior.reference, updated.provider == prior.provider, updated.email == prior.email,
-                  updated.disposition == .alreadyPresent, prior.disposition == .ready else {
-                throw GatewayImportError.planChanged
-            }
-        }
-        let ready = zip(current.plan.report.accounts, current.candidates).compactMap { row, entry in
-            row.disposition == .ready ? entry : nil
-        }
-        guard !ready.isEmpty else { return 0 }
-        do {
-            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-        } catch { throw GatewayImportError.destinationUnavailable }
-        let descriptor = open(destination.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else { throw GatewayImportError.destinationUnavailable }
-        defer { close(descriptor) }
-        var directory = stat()
-        guard fstat(descriptor, &directory) == 0, directory.st_uid == geteuid(),
-              directory.st_mode & 0o777 == 0o700 else { throw GatewayImportError.destinationUnavailable }
-        for entry in ready {
-            guard let name = entry.name, let data = entry.data else { throw GatewayImportError.planChanged }
-            try Self.publish(data, name: name, in: descriptor)
-        }
-        return ready.count
-    }
-
-    private func prepare(_ source: Source) throws -> (plan: Plan, candidates: [Candidate]) {
         let candidates: [Candidate]
         switch source {
         case .codexswap:
@@ -274,18 +159,7 @@ public struct GatewayAccountImporter: Sendable {
             return .init(reference: index + 1, provider: entry.provider, email: entry.email,
                          disposition: disposition, reason: reason)
         }
-        let signature: [Fingerprint] = eligible.compactMap {
-            guard let name = $0.name, let data = $0.data else { return nil }
-            return .init(name: name, digest: SHA256.hash(data: data))
-        }
-        let report = Plan.Report(source: source.label, accounts: rows)
-        let entries = zip(rows, candidates).compactMap { row, candidate -> CutoverEntry? in
-            guard row.disposition == .ready || row.disposition == .alreadyPresent,
-                  let data = candidate.data, let name = candidate.name, let provider = candidate.provider else { return nil }
-            return .init(name: name, provider: provider, identity: candidate.identity, codexID: candidate.codexID,
-                         digest: Data(SHA256.hash(data: data)))
-        }
-        return (Plan(report: report, source: source, destination: destination, signature: signature, cutoverEntries: entries), candidates)
+        return Plan(report: .init(source: source.label, accounts: rows))
     }
 
     private func codexCandidate(_ account: Account) -> Candidate {
@@ -431,22 +305,4 @@ public struct GatewayAccountImporter: Sendable {
         return data
     }
 
-    private static func publish(_ data: Data, name: String, in directory: Int32) throws {
-        let temporary = ".import-\(UUID().uuidString)"
-        let descriptor = openat(directory, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { throw GatewayImportError.writeFailed }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer {
-            try? handle.close()
-            unlinkat(directory, temporary, 0)
-        }
-        do {
-            guard fchmod(descriptor, 0o600) == 0 else { throw GatewayImportError.writeFailed }
-            try handle.write(contentsOf: data)
-            try handle.synchronize()
-        } catch { throw GatewayImportError.writeFailed }
-        guard linkat(directory, temporary, directory, name, 0) == 0 else {
-            throw errno == EEXIST ? GatewayImportError.planChanged : GatewayImportError.writeFailed
-        }
-    }
 }

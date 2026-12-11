@@ -1613,7 +1613,7 @@ final class MenuAccountRosterDragTests: XCTestCase {
             "Click to collapse · drag to rank · double-click to pin."
         )
         let snapshot = GatewaySnapshot(status: .reachable, version: "8.1.14", accounts: all)
-        let menuPresentation = GatewayMenuPresentation(snapshot, phase: .running, engine: .gateway)
+        let menuPresentation = GatewayMenuPresentation(snapshot, phase: .running)
         let codexMenuGroup = try XCTUnwrap(menuPresentation.groups.first(where: { $0.provider == "codex" }))
         XCTAssertEqual(
             codexMenuGroup.accounts.map(\.id),

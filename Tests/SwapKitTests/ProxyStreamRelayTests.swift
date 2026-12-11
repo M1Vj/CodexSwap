@@ -55,16 +55,15 @@ final class ProxyStreamRelayTests: XCTestCase {
         var proxy: ProxyServer?
         do {
             var config = ProxyServer.Config()
-            config.upstream = try await upstream.start()
-            let store = AccountStore(url: root.appendingPathComponent("accounts.json"))
-            await store.upsert(Account(alias: "relay-test", accountID: "relay-test", accessToken: "test-token"))
+            let upstreamURL = try await upstream.start()
+            let gatewayPort = try XCTUnwrap(upstreamURL.port)
+            config.gatewayRoute = { .gateway(.init(port: gatewayPort, clientAPIKey: "fixture-gateway-key")) }
             let diagnostics = DiagnosticsLog(url: root.appendingPathComponent("diagnostics.jsonl"))
             let routing = RoutingDecisionLog(
                 url: root.appendingPathComponent("routing.jsonl"),
                 diagnosticsLog: diagnostics
             )
             let server = ProxyServer(
-                store: store,
                 config: config,
                 settingsProvider: { .default },
                 diagnosticsLog: diagnostics,
@@ -88,14 +87,7 @@ final class ProxyStreamRelayTests: XCTestCase {
             let terminal = try XCTUnwrap(records.last(where: { $0.event == .requestTerminal }))
             XCTAssertEqual(records.filter { $0.event == .requestTerminal }.count, 1)
             XCTAssertEqual(terminal.routingDecision, .failure)
-            XCTAssertNil(terminal.status, "a terminal relay failure after HTTP 200 headers must not claim a synthetic 502")
-            let relayDiagnostic = try XCTUnwrap(diagnostics.snapshot().records.last(where: {
-                $0.component == .proxy && $0.operation == .request
-            }))
-            XCTAssertEqual(relayDiagnostic.outcome, .failed)
-            XCTAssertEqual(relayDiagnostic.code, .network)
-            XCTAssertNil(relayDiagnostic.status)
-            XCTAssertEqual(relayDiagnostic.correlationID, terminal.rootRequestID)
+            XCTAssertEqual(terminal.status, Int(upstreamStatus.code), "The observed upstream status must survive a body failure")
             let upstreamRequestCount = await upstream.requestCount()
             XCTAssertEqual(upstreamRequestCount, 1, "a body relay failure must not replay the upstream request")
         } catch {
@@ -138,7 +130,7 @@ private func requestThroughProxy(
             headers.add(name: "Host", value: "127.0.0.1")
             try await outbound.write(.head(HTTPRequestHead(
                 version: .http1_1,
-                method: .GET,
+                method: .POST,
                 uri: "/backend-api/codex/responses",
                 headers: headers
             )))

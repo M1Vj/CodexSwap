@@ -46,7 +46,7 @@ struct GatewayAccountsSection: View {
                 }
             }
             if !gateway.configuration.embeddedGatewayEnabled {
-                EngineScopeBanner(copy: EngineScopePresentation.gatewayOffCallout(.accounts)) { _ in openGateway() }
+                EngineScopeBanner(surface: .accounts, embeddedGatewayEnabled: gateway.configuration.embeddedGatewayEnabled, openGateway: openGateway)
             } else {
                 content
             }
@@ -145,7 +145,7 @@ private struct ProviderScopedGatewayAccounts: View {
 
     private var groupMutationDisabledReason: String? {
         if !gateway.canEditRouting {
-            return gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason
+            return gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason
         }
         if !reachable {
             return "Embedded gateway: \(GatewayMenuPresentation.statusText(gateway.snapshot, phase: gateway.runtime.phase))"
@@ -178,7 +178,7 @@ private struct ProviderScopedGatewayAccounts: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             if !gateway.configuration.embeddedGatewayEnabled {
-                EngineScopeBanner(copy: EngineScopePresentation.gatewayOffCallout(.accounts)) { _ in openGateway() }
+                EngineScopeBanner(surface: .accounts, embeddedGatewayEnabled: gateway.configuration.embeddedGatewayEnabled, openGateway: openGateway)
             } else {
                 ProviderAccountGroupsBar(
                     provider: provider,
@@ -363,7 +363,7 @@ struct GatewayAddAccountMenu: View {
         }
         .fixedSize()
         .disabled(locked || !reachable || gateway.signIn != nil)
-        .help(locked ? (gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason)
+        .help(locked ? (gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason)
               : "Sign in to a provider through the embedded gateway.")
     }
 }
@@ -384,7 +384,7 @@ struct GatewayRefreshAccountsButton: View {
     }
 }
 
-/// Action feedback, cutover lock, in-flight operation and sign-in progress for gateway accounts.
+/// Action feedback, edit lock, in-flight operation and sign-in progress for gateway accounts.
 struct GatewayAccountStatusStrip: View {
     @ObservedObject var gateway: GatewayViewModel
 
@@ -394,7 +394,7 @@ struct GatewayAccountStatusStrip: View {
                 GatewayAccountActionFeedbackBanner(feedback: feedback, dismiss: gateway.dismissAccountActionFeedback)
             }
             if !gateway.canEditRouting {
-                TintedStatusLabel(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason,
+                TintedStatusLabel(gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason,
                                   systemImage: "lock.fill", tint: .secondary, font: .callout)
             }
             if gateway.accountOperationInFlight {
@@ -455,7 +455,7 @@ struct GatewayAccountSettingsRow: View {
 
     private var disabledReason: String? {
         GatewayAccountListPresentation.mutationDisabledReason(
-            account, settingsLocked: !gateway.canEditRouting, lockReason: gateway.cutoverLockReason
+            account, settingsLocked: !gateway.canEditRouting, lockReason: gateway.gatewayEditLockReason
         )
     }
 
@@ -676,7 +676,7 @@ struct GatewayPriorityWeightChip: View {
 
     private var disabledReason: String? {
         GatewayAccountListPresentation.mutationDisabledReason(
-            account, settingsLocked: !gateway.canEditRouting, lockReason: gateway.cutoverLockReason
+            account, settingsLocked: !gateway.canEditRouting, lockReason: gateway.gatewayEditLockReason
         )
     }
 
@@ -773,7 +773,7 @@ private struct GatewayPriorityWeightEditor: View {
                 TintedStatusLabel(message, systemImage: "exclamationmark.triangle.fill", tint: .red, emphasized: true)
             }
             if !gateway.canEditRouting {
-                TintedStatusLabel(gateway.cutoverLockReason ?? CutoverPresentation.switchingLockReason,
+                TintedStatusLabel(gateway.gatewayEditLockReason ?? GatewayEditLock.fallbackReason,
                                   systemImage: "lock.fill", tint: .secondary)
             }
             if let errorMessage {
