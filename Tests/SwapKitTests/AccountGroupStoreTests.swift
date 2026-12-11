@@ -439,6 +439,23 @@ final class AccountGroupStoreTests: XCTestCase {
         }
     }
 
+    func testPersistedAnthropicGroupLoadsAsClaude() throws {
+        try withStoreURL { url in
+            var legacy = AccountGroup(name: "Legacy", provider: "claude", memberKeys: ["a"])
+            legacy.provider = "anthropic"
+            let current = AccountGroup(name: "Current", provider: "claude", memberKeys: ["a", "b"])
+            let data = try JSONEncoder().encode([legacy, current])
+            XCTAssertTrue(String(decoding: data, as: UTF8.self).contains("\"anthropic\""))
+            try data.write(to: url)
+
+            let store = AccountGroupStore(url: url)
+            XCTAssertEqual(store.group(id: legacy.id)?.provider, "claude")
+            XCTAssertEqual(store.groups(forProvider: " Anthropic ").map(\.id), [legacy.id, current.id])
+            XCTAssertEqual(store.groups(forProvider: "claude").map(\.memberKeys), [["a"], ["b"]])
+            XCTAssertEqual(store.group(containingMemberKey: "a", provider: "ANTHROPIC")?.id, legacy.id)
+        }
+    }
+
     func testGatewayGroupKeyPrefersCredentialName() {
         let unmanaged = GatewayAccount(id: "opaque", provider: "codex")
         let managed = GatewayAccount(

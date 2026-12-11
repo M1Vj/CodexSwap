@@ -197,7 +197,7 @@ struct MenuGatewayAccountRow: View {
     static let collapsedMinimumHeight: CGFloat = 26
     static let expandedMinimumHeight: CGFloat = 36
     static let horizontalPadding: CGFloat = 10
-    /// Width of the trailing On/Paused pill hit zone (excluding `horizontalPadding`).
+    /// Width of the trailing Paused pill hit zone (excluding `horizontalPadding`).
     static let routingToggleHitWidth: CGFloat = 56
     /// Height of the top line that hosts the routing pill in expanded mode.
     static let topLineHitHeight: CGFloat = 26
@@ -228,11 +228,23 @@ struct MenuGatewayAccountRow: View {
     var compactPair: (primary: UsageWindow?, secondary: UsageWindow?)? = nil
     var needsLogin: Bool = false
     var quotaNoticeText: String? = nil
+    var isActive: Bool = false
+    var isSticky: Bool = false
+    var selectionLabel: String = "Unpinned"
 
     static let signInGuidance = "Sign-in required · re-authenticate in Providers"
 
-    /// True when the trailing pill is an interactive routing toggle.
+    /// True when routing can be paused/resumed (keyboard shortcut, VoiceOver, or the Paused pill).
     var allowsRoutingToggle: Bool { canManage && isEnabled && !isDisabledByGroup }
+
+    /// True only when a trailing status/routing badge should be drawn (never draws "On" for normal enabled rows).
+    var showsTrailingBadge: Bool { !canManage || isDisabledByGroup || isDisabled }
+
+    /// True only when the trailing badge itself is clickable to toggle routing (e.g., an inline "Paused" pill).
+    var showsClickableRoutingPill: Bool { showsTrailingBadge && allowsRoutingToggle }
+
+    /// True when a double-click can pin or release a manual override for this account.
+    var allowsPinning: Bool { canManage && isEnabled && !isDisabled && !isDisabledByGroup }
 
     var rankLabel: String? { (canManage && isRankable) ? "#\(rank)" : nil }
 
@@ -248,7 +260,11 @@ struct MenuGatewayAccountRow: View {
         }
         .padding(.horizontal, Self.horizontalPadding)
         .padding(.vertical, 4)
-        .background(isDragging ? Color.accentColor.opacity(0.16) : Color.clear)
+        .background(
+            isDragging
+                ? Color.accentColor.opacity(0.16)
+                : (isActive ? Color.accentColor.opacity(0.10) : Color.clear)
+        )
         .overlay {
             if isDragging {
                 RoundedRectangle(cornerRadius: 6)
@@ -286,7 +302,9 @@ struct MenuGatewayAccountRow: View {
                     .frame(width: MenuCompactQuotaLines.barWidth * 2 + 4)
                     .layoutPriority(2)
             }
-            routingPill
+            if showsTrailingBadge {
+                routingPill
+            }
         }
     }
 
@@ -295,7 +313,9 @@ struct MenuGatewayAccountRow: View {
             HStack(spacing: 5) {
                 identityPrefix(compact: false)
                 Spacer(minLength: 4)
-                routingPill
+                if showsTrailingBadge {
+                    routingPill
+                }
             }
             if !windows.isEmpty {
                 usageGrid
@@ -305,10 +325,38 @@ struct MenuGatewayAccountRow: View {
                     .foregroundStyle(Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let notice = visibleQuotaNotice {
+                quotaNoticeLine(notice)
             } else {
                 detailLine
             }
         }
+    }
+
+    private var visibleQuotaNotice: String? {
+        guard let quotaNoticeText, !quotaNoticeText.isEmpty else { return nil }
+        return quotaNoticeText
+    }
+
+    /// Codex-style quiet empty-quota caption; counts and freshness move to the tooltip and VoiceOver.
+    private func quotaNoticeLine(_ notice: String) -> some View {
+        HStack(spacing: 6) {
+            if showsAttentionStatus, !statusText.isEmpty {
+                Text(statusText)
+                    .font(.system(size: 11, weight: statusTone == .critical ? .medium : .regular))
+                    .foregroundStyle(statusTone.color)
+                    .lineLimit(1)
+                    .layoutPriority(2)
+            }
+            Text(notice)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(1)
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// Two columns per row; a single row for up to two windows (Codex parity), wrapped
@@ -369,37 +417,12 @@ struct MenuGatewayAccountRow: View {
                 .fixedSize()
                 .layoutPriority(2)
         }
-        if needsLogin {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11))
-                .foregroundStyle(Color.red)
-                .fixedSize()
-                .layoutPriority(2)
-                .help(Self.signInGuidance)
-                .accessibilityHidden(true)
-        } else if compact {
-            Circle()
-                .fill(statusTone.color)
-                .frame(width: 6, height: 6)
-                .fixedSize()
-                .layoutPriority(2)
-                .help(statusText)
-                .accessibilityHidden(true)
-        } else {
-            Image(systemName: statusSymbol)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(statusTone.color)
-                .fixedSize()
-                .layoutPriority(2)
-                .help(statusText)
-                .accessibilityHidden(true)
-        }
         Text(displayIdentity)
-            .font(.system(size: 13))
+            .font(.system(size: 13, weight: isActive ? .semibold : .regular))
             .lineLimit(1)
             .truncationMode(.middle)
             .layoutPriority(1)
-        if !compact, let planLabel, !planLabel.isEmpty {
+        if let planLabel, !planLabel.isEmpty {
             Text(planLabel)
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(.secondary)
@@ -409,12 +432,34 @@ struct MenuGatewayAccountRow: View {
                 .fixedSize()
                 .layoutPriority(2)
         }
+        if isSticky {
+            Image(systemName: "pin.fill")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color.accentColor)
+                .fixedSize()
+                .layoutPriority(2)
+                .help(allowsPinning ? "Pinned manual override; double-click to release" : "Pinned manual override")
+                .accessibilityLabel("Pinned manual override")
+        }
+        if showsAlertIcon {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(needsLogin || statusTone == .critical ? Color.red : Color.orange)
+                .fixedSize()
+                .layoutPriority(2)
+                .help(needsLogin ? Self.signInGuidance : statusText)
+                .accessibilityHidden(true)
+        }
     }
+
+    /// Healthy rows stay quiet; only sign-in, critical, or warning states draw an alert glyph.
+    private var showsAlertIcon: Bool { needsLogin || showsAttentionStatus }
 
     private var showsAttentionStatus: Bool {
         statusTone == .critical || statusTone == .warning
     }
 
+    /// Used only when no quota notice applies (non-quota providers keep their observed detail line).
     private var detailLine: some View {
         HStack(spacing: 6) {
             if let observedPercent {
@@ -425,20 +470,12 @@ struct MenuGatewayAccountRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
-            if showsAttentionStatus || (quotaNoticeText ?? "").isEmpty, !statusText.isEmpty {
+            if !statusText.isEmpty {
                 Text(statusText)
                     .font(.system(size: 11, weight: statusTone == .critical ? .medium : .regular))
                     .foregroundStyle(showsAttentionStatus ? statusTone.color : Color.secondary)
                     .lineLimit(1)
                     .layoutPriority(showsAttentionStatus ? 2 : 1)
-            }
-            if let quotaNoticeText, !quotaNoticeText.isEmpty {
-                Text(quotaNoticeText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
             }
             if let countsText, !countsText.isEmpty {
                 Text(countsText)
@@ -492,7 +529,13 @@ struct MenuGatewayAccountRow: View {
         if !canManage { return GatewayAccountListPresentation.unmanagedHelp }
         if isDisabledByGroup { return "Routing paused by its group" }
         if !isEnabled { return disabledReason ?? "Unavailable" }
-        return isDisabled ? "Paused · click to resume routing" : "Routing on · click to pause"
+        guard showsClickableRoutingPill else { return "Routing on" }
+        return "Paused · click to resume routing"
+    }
+
+    /// Selection state spoken by VoiceOver; a pinned row never reads as "Unpinned" while idle.
+    var selectionStateLabel: String {
+        isActive ? selectionLabel : (isSticky ? "Pinned" : "Unpinned")
     }
 
     func updating(
@@ -500,7 +543,9 @@ struct MenuGatewayAccountRow: View {
         isDragging: Bool? = nil,
         isCollapsed: Bool? = nil,
         isDisabled: Bool? = nil,
-        isDisabledByGroup: Bool? = nil
+        isDisabledByGroup: Bool? = nil,
+        isActive: Bool? = nil,
+        isSticky: Bool? = nil
     ) -> MenuGatewayAccountRow {
         MenuGatewayAccountRow(
             rank: rank ?? self.rank,
@@ -527,7 +572,10 @@ struct MenuGatewayAccountRow: View {
             resetContext: resetContext,
             compactPair: compactPair,
             needsLogin: needsLogin,
-            quotaNoticeText: quotaNoticeText
+            quotaNoticeText: quotaNoticeText,
+            isActive: isActive ?? self.isActive,
+            isSticky: isSticky ?? self.isSticky,
+            selectionLabel: selectionLabel
         )
     }
 
@@ -535,6 +583,8 @@ struct MenuGatewayAccountRow: View {
         var parts = [rankLabel.map { "\($0) \(displayIdentity)" } ?? displayIdentity]
         if let planLabel, !planLabel.isEmpty { parts.append(planLabel) }
         parts.append(providerName)
+        if isActive { parts.append(selectionLabel) }
+        if isSticky && !isActive { parts.append("Pinned manual override") }
         if !statusText.isEmpty { parts.append(statusText) }
         if !windows.isEmpty {
             parts.append(windowSummaries.joined(separator: " · "))
@@ -544,14 +594,19 @@ struct MenuGatewayAccountRow: View {
         if let quotaAlertText { parts.append(quotaAlertText) }
         if let countsText, !countsText.isEmpty { parts.append(countsText) }
         if let freshnessText, !freshnessText.isEmpty { parts.append(freshnessText) }
-        parts.append(routingPillLabel == "On" ? "Routing on" : routingPillLabel)
+        if showsTrailingBadge { parts.append(routingPillLabel) }
         if !canManage { parts.append(routingHelp) }
         if !isEnabled {
             parts.append(disabledReason ?? "Unavailable")
         } else {
             var hints = [isCollapsed ? "Click to expand" : "Click to collapse"]
+            if allowsPinning {
+                hints.append(isSticky ? "Double-click to release pin" : "Double-click to pin")
+            }
+            if showsClickableRoutingPill && isDisabled {
+                hints.append("Click Paused to resume")
+            }
             if allowsRoutingToggle {
-                hints.append(isDisabled ? "Click Paused to resume" : "Click On to pause")
                 hints.append("Shift+Return or Option+Space to toggle routing")
             }
             if showDragHandle { hints.append("Drag to reorder") }
@@ -565,6 +620,12 @@ struct MenuGatewayAccountRow: View {
         parts += [displayIdentity, providerName]
         if let planLabel, !planLabel.isEmpty { parts.append(planLabel) }
         if isCollapsed { parts.append("Collapsed") }
+        if canManage || isSticky { parts.append(selectionStateLabel) }
+        if isSticky {
+            parts.append(allowsPinning ? "manual override, double-click to release" : "manual override")
+        } else if allowsPinning {
+            parts.append("double-click to pin")
+        }
         if !statusText.isEmpty { parts.append(statusText) }
         if !canManage {
             parts.append(routingHelp)

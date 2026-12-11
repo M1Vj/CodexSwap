@@ -638,12 +638,18 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         case refresh
     }
 
-    private func makeRoutingModel(recording calls: ActionRecorder<RoutingCall>) -> GatewayViewModel {
-        makeModel(actions: GatewayViewModelActions(
+    private func makeRoutingModel(
+        recording calls: ActionRecorder<RoutingCall>, accounts: [GatewayAccount] = []
+    ) -> GatewayViewModel {
+        makeModel(runtime: routingRuntime(accounts), actions: GatewayViewModelActions(
             refreshAccounts: { await calls.record(.refresh) },
             setDisabled: { disabled, account in await calls.record(.setDisabled(account.id, disabled)) },
             setPriority: { priority, account in await calls.record(.setPriority(account.id, priority)) }
         ))
+    }
+
+    private func routingRuntime(_ accounts: [GatewayAccount]) -> GatewayRuntime {
+        GatewayRuntime(.running, connection: GatewaySnapshot(status: .reachable, accounts: accounts))
     }
 
     private func managedRoutingAccount(_ id: String, disabled: Bool = false, priority: Int? = nil) -> GatewayAccount {
@@ -928,11 +934,17 @@ final class GatewaySettingsViewModelTests: XCTestCase {
 
     func testSetGatewayAccountDisabledTogglesManagedAccountAndRefreshesAfterEachWrite() async {
         let calls = ActionRecorder<RoutingCall>()
-        let model = makeRoutingModel(recording: calls)
+        let enabled = managedRoutingAccount("managed")
+        let disabled = managedRoutingAccount("managed", disabled: true)
+        let enableModel = makeRoutingModel(recording: calls, accounts: [disabled])
+        let disableModel = makeRoutingModel(recording: calls, accounts: [enabled])
+        let pinStore = GatewayProviderPinStore(url: nil)
 
-        let disableFailure = await model.setGatewayAccountDisabled(true, for: managedRoutingAccount("managed"))
-        let enableFailure = await model.setGatewayAccountDisabled(
-            false, for: managedRoutingAccount("managed", disabled: true)
+        let disableFailure = await disableModel.disableGatewayAccountRestoringPinIfNeeded(
+            true, for: enabled, pinStore: pinStore, fetchLiveSnapshot: { self.routingRuntime([enabled]).connection }
+        )
+        let enableFailure = await enableModel.disableGatewayAccountRestoringPinIfNeeded(
+            false, for: disabled, pinStore: pinStore, fetchLiveSnapshot: { self.routingRuntime([disabled]).connection }
         )
 
         XCTAssertNil(disableFailure)
@@ -946,15 +958,327 @@ final class GatewaySettingsViewModelTests: XCTestCase {
         let model = makeRoutingModel(recording: calls)
         let external = GatewayAccount(id: "external", provider: "claude", disabled: false)
 
-        let unmanagedFailure = await model.setGatewayAccountDisabled(true, for: external)
-        XCTAssertEqual(unmanagedFailure, GatewayAccountListPresentation.unmanagedHelp)
+        let unmanagedFailure = await model.disableGatewayAccountRestoringPinIfNeeded(true, for: external)
+        XCTAssertEqual(unmanagedFailure?.message, GatewayAccountListPresentation.unmanagedHelp)
+        XCTAssertEqual(unmanagedFailure?.requiresRecovery, false)
 
         model.setTerminating(true)
         XCTAssertFalse(model.canEditRouting)
-        let lockedFailure = await model.setGatewayAccountDisabled(true, for: managedRoutingAccount("managed"))
-        XCTAssertEqual(lockedFailure, "CodexSwap is shutting down.")
+        let lockedFailure = await model.disableGatewayAccountRestoringPinIfNeeded(true, for: managedRoutingAccount("managed"))
+        XCTAssertEqual(lockedFailure?.message, "CodexSwap is shutting down.")
+        XCTAssertEqual(lockedFailure?.requiresRecovery, false)
         let recorded = await calls.values
         XCTAssertTrue(recorded.isEmpty)
+    }
+
+    func testProviderPinReleaseRollbackRestoresLivePriorityWhenDisplayedPriorityIsStale() async throws {
+        let target = managedRoutingAccount("target", priority: 12)
+        let liveTarget = managedRoutingAccount("target", priority: 15)
+        let record = GatewayProviderPinRecord(memberKey: target.stableGroupKey, previousPriority: 4, pinnedPriority: 9)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls, accounts: [target])
+
+        let result = await model.applyGatewayProviderPinToggle(
+            providerID: "claude", memberKey: target.stableGroupKey, existingRecord: record,
+            fetchLiveSnapshot: { self.routingRuntime([liveTarget]).connection }
+        ) { proposed in
+            XCTAssertNil(proposed)
+            return false
+        }
+
+        guard case let .failure(error) = result else { return XCTFail("Expected pin persistence failure") }
+        let recovery = try XCTUnwrap(error.recovery)
+        XCTAssertFalse(error.rollbackFailed)
+        XCTAssertEqual(recovery.expectedPriorities, [target.stableGroupKey: 15])
+        XCTAssertEqual(recovery.expectedPin, .rollback(record))
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [.setPriority("target", 4), .setPriority("target", 15), .refresh])
+    }
+
+    func testProviderPinReplacementRollbackRestoresBothLivePriorities() async throws {
+        let oldPinned = managedRoutingAccount("old", priority: 12)
+        let target = managedRoutingAccount("target", priority: 2)
+        let record = GatewayProviderPinRecord(memberKey: oldPinned.stableGroupKey, previousPriority: 4, pinnedPriority: 9)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls, accounts: [oldPinned, target])
+
+        let result = await model.applyGatewayProviderPinToggle(
+            providerID: "anthropic", memberKey: target.stableGroupKey, existingRecord: record,
+            fetchLiveSnapshot: { self.routingRuntime([oldPinned, target]).connection }
+        ) { _ in false }
+
+        guard case let .failure(error) = result else { return XCTFail("Expected pin persistence failure") }
+        let recovery = try XCTUnwrap(error.recovery)
+        XCTAssertEqual(recovery.expectedPriorities, [oldPinned.stableGroupKey: 12, target.stableGroupKey: 2])
+        XCTAssertEqual(recovery.expectedPin, .rollback(record))
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setPriority("old", 4), .setPriority("target", 5),
+            .setPriority("target", 2), .setPriority("old", 12), .refresh,
+        ])
+    }
+
+    func testRePinPreservesRecordedPrePinPriorityAboveLivePriority() async throws {
+        let target = managedRoutingAccount("target", priority: 3)
+        let peer = managedRoutingAccount("peer", priority: 12)
+        let record = GatewayProviderPinRecord(memberKey: target.stableGroupKey, previousPriority: 8, pinnedPriority: 10)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls, accounts: [target, peer])
+
+        let result = await model.applyGatewayProviderPinToggle(
+            providerID: "claude", memberKey: target.stableGroupKey, existingRecord: record,
+            fetchLiveSnapshot: { self.routingRuntime([target, peer]).connection }
+        ) { proposed in
+            XCTAssertEqual(proposed, GatewayProviderPinRecord(
+                memberKey: target.stableGroupKey, previousPriority: 8, pinnedPriority: 13
+            ))
+            return true
+        }
+
+        let saved = try result.get()
+        XCTAssertEqual(saved, .pinned(providerID: "claude", memberKey: target.stableGroupKey, pinnedPriority: 13))
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [.setPriority("target", 13), .refresh])
+    }
+
+    func testProviderPinFirstWriteConflictOrAuthorizationRejectionDoesNotRequireRecovery() async {
+        let target = managedRoutingAccount("target", priority: 2)
+        for rejection in [GatewayError.accountConflict, .managementKeyRejected, .managementAccessDenied] {
+            let calls = ActionRecorder<RoutingCall>()
+            let model = makeModel(runtime: routingRuntime([target]), actions: GatewayViewModelActions(
+                refreshAccounts: { await calls.record(.refresh) },
+                setPriority: { priority, account in
+                    await calls.record(.setPriority(account.id, priority))
+                    throw rejection
+                }
+            ))
+
+            let result = await model.applyGatewayProviderPinToggle(
+                providerID: "claude", memberKey: target.stableGroupKey, existingRecord: nil,
+                fetchLiveSnapshot: { self.routingRuntime([target]).connection }
+            ) { _ in
+                XCTFail("A rejected write cannot commit a pin")
+                return false
+            }
+
+            guard case let .failure(error) = result else { return XCTFail("Expected \(rejection)") }
+            XCTAssertNil(error.recovery)
+            XCTAssertFalse(error.requiresRecovery)
+            XCTAssertEqual(error.message, rejection.localizedDescription)
+            let recorded = await calls.values
+            XCTAssertEqual(recorded, [.setPriority("target", 2), .refresh])
+        }
+    }
+
+    func testProviderPinWithUnreachableAuthoritativeSnapshotStopsBeforeWriting() async {
+        let target = managedRoutingAccount("target", priority: 2)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls, accounts: [target])
+
+        let result = await model.applyGatewayProviderPinToggle(
+            providerID: "claude", memberKey: target.stableGroupKey, existingRecord: nil,
+            fetchLiveSnapshot: { GatewaySnapshot(status: .unreachable, accounts: [target]) }
+        ) { _ in
+            XCTFail("An unreachable gateway cannot commit a pin")
+            return false
+        }
+
+        guard case let .failure(error) = result else { return XCTFail("Expected unreachable gateway") }
+        XCTAssertNil(error.recovery)
+        let recorded = await calls.values
+        XCTAssertTrue(recorded.isEmpty)
+    }
+
+    func testPausingVerifiedPinRestoresPriorityDisablesAndRemovesRecord() async {
+        let target = managedRoutingAccount("target", priority: 12)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls, accounts: [target])
+        let url = AppPaths.gatewayProviderPinsFile(supportDir: directory)
+        var pinStore = GatewayProviderPinStore(url: url)
+        let record = GatewayProviderPinRecord(memberKey: target.stableGroupKey, previousPriority: 4, pinnedPriority: 9)
+        XCTAssertTrue(pinStore.setRecord(record, forProvider: "anthropic"))
+
+        let failure = await model.disableGatewayAccountRestoringPinIfNeeded(
+            true, for: target, pinStore: pinStore, fetchLiveSnapshot: { self.routingRuntime([target]).connection }
+        )
+
+        XCTAssertNil(failure)
+        XCTAssertNil(GatewayProviderPinStore(url: url).record(forProvider: "claude"))
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [.setPriority("target", 4), .setDisabled("target", true), .refresh])
+    }
+
+    func testPausingOutrankedPinRestoresAppliedBoostAndRemovesRecord() async {
+        let target = managedRoutingAccount("target", priority: 9)
+        let peer = managedRoutingAccount("peer", priority: 12)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls, accounts: [target, peer])
+        let url = AppPaths.gatewayProviderPinsFile(supportDir: directory)
+        var pinStore = GatewayProviderPinStore(url: url)
+        let record = GatewayProviderPinRecord(memberKey: target.stableGroupKey, previousPriority: 4, pinnedPriority: 9)
+        XCTAssertTrue(pinStore.setRecord(record, forProvider: "claude"))
+
+        let failure = await model.disableGatewayAccountRestoringPinIfNeeded(
+            true, for: target, pinStore: pinStore, fetchLiveSnapshot: { self.routingRuntime([target, peer]).connection }
+        )
+
+        XCTAssertNil(failure)
+        XCTAssertNil(GatewayProviderPinStore(url: url).record(forProvider: "claude"))
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [.setPriority("target", 4), .setDisabled("target", true), .refresh])
+    }
+
+    func testPausingPinRollsBackToAuthoritativePriorityWhenDisableFails() async throws {
+        let target = managedRoutingAccount("target", priority: 12)
+        let liveTarget = managedRoutingAccount("target", priority: 15)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeModel(runtime: routingRuntime([target]), actions: GatewayViewModelActions(
+            refreshAccounts: { await calls.record(.refresh) },
+            setDisabled: { disabled, account in
+                await calls.record(.setDisabled(account.id, disabled))
+                if disabled { throw GatewayError.invalidResponse }
+            },
+            setPriority: { priority, account in await calls.record(.setPriority(account.id, priority)) }
+        ))
+        let url = AppPaths.gatewayProviderPinsFile(supportDir: directory)
+        var pinStore = GatewayProviderPinStore(url: url)
+        let record = GatewayProviderPinRecord(memberKey: target.stableGroupKey, previousPriority: 4, pinnedPriority: 9)
+        XCTAssertTrue(pinStore.setRecord(record, forProvider: "claude"))
+
+        let failure = await model.disableGatewayAccountRestoringPinIfNeeded(
+            true, for: target, pinStore: pinStore, fetchLiveSnapshot: { self.routingRuntime([liveTarget]).connection }
+        )
+
+        let error = try XCTUnwrap(failure)
+        let recovery = try XCTUnwrap(error.recovery)
+        XCTAssertFalse(error.rollbackFailed)
+        XCTAssertEqual(recovery.expectedPriorities, [target.stableGroupKey: 15])
+        XCTAssertEqual(recovery.expectedDisabled, [target.stableGroupKey: false])
+        XCTAssertEqual(recovery.expectedPin, .rollback(record))
+        XCTAssertEqual(GatewayProviderPinStore(url: url).record(forProvider: "anthropic"), record)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setPriority("target", 4), .setDisabled("target", true),
+            .setDisabled("target", false), .setPriority("target", 15), .refresh,
+        ])
+    }
+
+    func testReplacingGroupPausedPinRestoresBoostedPrioritySoResumingGroupKeepsNewPinValid() async throws {
+        // Account A was boosted 1 -> 9, then paused by its group while retaining priority 9 and its pin record.
+        let pausedA = managedRoutingAccount("alpha", disabled: true, priority: 9)
+        let activeB = managedRoutingAccount("beta", disabled: false, priority: 8)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls, accounts: [pausedA, activeB])
+        let url = AppPaths.gatewayProviderPinsFile(supportDir: directory)
+        var pinStore = GatewayProviderPinStore(url: url)
+        let recordA = GatewayProviderPinRecord(memberKey: pausedA.stableGroupKey, previousPriority: 1, pinnedPriority: 9)
+        XCTAssertTrue(pinStore.setRecord(recordA, forProvider: "claude"))
+
+        // Pinning B replaces A's record and restores paused A back to 1 before writing B's pin.
+        let result = await model.applyGatewayProviderPinToggle(
+            providerID: "claude",
+            memberKey: activeB.stableGroupKey,
+            existingRecord: recordA,
+            fetchLiveSnapshot: { self.routingRuntime([pausedA, activeB]).connection }
+        ) { proposed in
+            if let proposed {
+                return pinStore.setRecord(proposed, forProvider: "claude")
+            }
+            return pinStore.removeRecord(forProvider: "claude")
+        }
+
+        let toggle = try result.get()
+        XCTAssertEqual(toggle, .pinned(providerID: "claude", memberKey: activeB.stableGroupKey, pinnedPriority: 8))
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setPriority("alpha", 1),
+            .setPriority("beta", 8),
+            .refresh,
+        ])
+
+        // After resuming A's group (A re-enabled at restored priority 1), B's pin still verifies strictly ahead of A.
+        let resumedA = managedRoutingAccount("alpha", disabled: false, priority: 1)
+        let reloadedStore = GatewayProviderPinStore(url: url)
+        XCTAssertEqual(
+            reloadedStore.verifiedPinnedMemberKey(forProvider: "claude", in: [resumedA, activeB]),
+            activeB.stableGroupKey
+        )
+    }
+
+    func testReplacingGroupPausedPinWithTiedBaselineRaisesNewPinAboveRestoredPriority() async throws {
+        // Start with A and B tied at 8. Pinning A raised it to 9, then A's group was paused.
+        let pausedA = managedRoutingAccount("alpha", disabled: true, priority: 9)
+        let activeB = managedRoutingAccount("beta", disabled: false, priority: 8)
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeRoutingModel(recording: calls, accounts: [pausedA, activeB])
+        let url = AppPaths.gatewayProviderPinsFile(supportDir: directory)
+        var pinStore = GatewayProviderPinStore(url: url)
+        let recordA = GatewayProviderPinRecord(memberKey: pausedA.stableGroupKey, previousPriority: 8, pinnedPriority: 9)
+        XCTAssertTrue(pinStore.setRecord(recordA, forProvider: "claude"))
+
+        let result = await model.applyGatewayProviderPinToggle(
+            providerID: "claude",
+            memberKey: activeB.stableGroupKey,
+            existingRecord: recordA,
+            fetchLiveSnapshot: { self.routingRuntime([pausedA, activeB]).connection }
+        ) { proposed in
+            if let proposed {
+                return pinStore.setRecord(proposed, forProvider: "claude")
+            }
+            return pinStore.removeRecord(forProvider: "claude")
+        }
+
+        // B must be raised to 9 (strictly above A's restored 8), not left tied at 8.
+        let toggle = try result.get()
+        XCTAssertEqual(toggle, .pinned(providerID: "claude", memberKey: activeB.stableGroupKey, pinnedPriority: 9))
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [
+            .setPriority("alpha", 8),
+            .setPriority("beta", 9),
+            .refresh,
+        ])
+
+        // Resuming A's group at 8 preserves B's strict lead at 9.
+        let resumedA = managedRoutingAccount("alpha", disabled: false, priority: 8)
+        let pinnedB = managedRoutingAccount("beta", disabled: false, priority: 9)
+        let reloadedStore = GatewayProviderPinStore(url: url)
+        XCTAssertEqual(
+            reloadedStore.verifiedPinnedMemberKey(forProvider: "claude", in: [resumedA, pinnedB]),
+            activeB.stableGroupKey
+        )
+    }
+
+    func testPausingAccountFirstWriteAuthorizationRejectionDoesNotRequireRecovery() async throws {
+        let target = managedRoutingAccount("target")
+        let calls = ActionRecorder<RoutingCall>()
+        let model = makeModel(runtime: routingRuntime([target]), actions: GatewayViewModelActions(
+            refreshAccounts: { await calls.record(.refresh) },
+            setDisabled: { disabled, account in
+                await calls.record(.setDisabled(account.id, disabled))
+                throw GatewayError.managementAccessDenied
+            }
+        ))
+
+        let failure = await model.disableGatewayAccountRestoringPinIfNeeded(
+            true, for: target, pinStore: GatewayProviderPinStore(url: nil),
+            fetchLiveSnapshot: { self.routingRuntime([target]).connection }
+        )
+
+        let error = try XCTUnwrap(failure)
+        XCTAssertNil(error.recovery)
+        XCTAssertEqual(error.message, GatewayError.managementAccessDenied.localizedDescription)
+        let recorded = await calls.values
+        XCTAssertEqual(recorded, [.setDisabled("target", true), .refresh])
+    }
+
+    func testRankingPinRecoveryRequiresAbsenceAndClearsEvenVerifiedPinOnAdoption() {
+        let target = managedRoutingAccount("target", priority: 9)
+        let record = GatewayProviderPinRecord(memberKey: target.stableGroupKey, previousPriority: 4, pinnedPriority: 9)
+        let expectation = GatewayProviderPriorityRecovery.PinExpectation.absent
+
+        XCTAssertFalse(expectation.matches(record))
+        XCTAssertTrue(expectation.matches(nil))
+        XCTAssertTrue(expectation.clearsPinOnAdoption(verifiedMemberKey: target.stableGroupKey))
     }
 
     func testGivenVerificationResultsWhenFormattedThenToneAndNotesMatch() {

@@ -2,6 +2,59 @@ import AppKit
 import SwiftUI
 import SwapKit
 
+struct GatewayProviderPinError: LocalizedError {
+    let message: String
+    var rollbackFailed = false
+    var recovery: GatewayProviderPriorityRecovery?
+
+    var requiresRecovery: Bool { recovery != nil }
+    var errorDescription: String? { message }
+}
+
+struct GatewayProviderPriorityRecovery: Sendable {
+    enum PinExpectation: Equatable, Sendable {
+        case any
+        case rollback(GatewayProviderPinRecord?)
+        case absent
+
+        func matches(_ record: GatewayProviderPinRecord?) -> Bool {
+            switch self {
+            case .any: true
+            case .rollback(let expected): record == expected
+            case .absent: record == nil
+            }
+        }
+
+        func clearsPinOnAdoption(verifiedMemberKey: String?) -> Bool {
+            switch self {
+            case .any: false
+            case .rollback: verifiedMemberKey == nil
+            case .absent: true
+            }
+        }
+    }
+
+    let id = UUID()
+    let providerID: String
+    let expectedPriorities: [String: Int]
+    var expectedDisabled: [String: Bool] = [:]
+    let expectedPin: PinExpectation
+}
+
+private enum GatewayProviderWrite: Sendable {
+    case priority(GatewayAccount, new: Int, original: Int)
+    case disabled(GatewayAccount, new: Bool, original: Bool)
+
+    func apply(using actions: GatewayViewModelActions, restoring: Bool = false) async throws {
+        switch self {
+        case let .priority(account, new, original):
+            try await actions.setPriority(restoring ? original : new, account)
+        case let .disabled(account, new, original):
+            try await actions.setDisabled(restoring ? original : new, account)
+        }
+    }
+}
+
 enum GatewayMenuAccountAction: Equatable {
     case setDisabled(Bool)
     case setPriority
@@ -269,6 +322,21 @@ extension GatewayViewModel {
 
     /// Runs one account command; `confirmRemoval` defaults to the modal alert used by the menu.
     func perform(_ command: GatewayMenuAccountCommand, confirmRemoval: ((String) -> Bool)? = nil) {
+        if case .setDisabled(let disabled) = command.action {
+            // Settings uses the same app-wide mutation and quit tracking as the menu.
+            if let delegate = NSApp?.delegate as? AppDelegate,
+               delegate.setGatewayAccountDisabledFromSettings(disabled, for: command.account, model: self) {
+                return
+            }
+            Task { [weak self] in
+                guard let self else { return }
+                if let error = await self.disableGatewayAccountRestoringPinIfNeeded(disabled, for: command.account),
+                   !Task.isCancelled, !self.isTerminating {
+                    self.showGatewayError(error, title: "Couldn’t manage gateway account")
+                }
+            }
+            return
+        }
         guard canEditRouting else { return }
         guard credentialTask == nil else { return }
         let identity = GatewayAccountListPresentation.identity(command.account)
@@ -284,7 +352,7 @@ extension GatewayViewModel {
                 try await command.run(confirmRemoval: confirmRemoval ?? confirmGatewayRemoval) { action, account in
                     try Task.checkCancellation()
                     switch action {
-                    case .setDisabled(let disabled): try await actions.setDisabled(disabled, account)
+                    case .setDisabled: return // Handled by the tracked routing transaction above.
                     case .setPriority:
                         guard let priority = requestGatewayPriority() else { return }
                         try Task.checkCancellation()
@@ -371,6 +439,202 @@ extension GatewayViewModel {
 
     func applyGatewayProviderRanking(_ orderedAccounts: [GatewayAccount]) async -> String? {
         await applyGatewayGroupMutation("Saving gateway account ranking…", disable: [], enable: [], rankedAccounts: orderedAccounts)
+    }
+
+    func applyGatewayProviderPinToggle(
+        providerID: String,
+        memberKey: String,
+        existingRecord: GatewayProviderPinRecord?,
+        fetchLiveSnapshot: (@MainActor () async -> GatewaySnapshot?)? = nil,
+        onCommitStore: @escaping @MainActor @Sendable (GatewayProviderPinRecord?) async -> Bool
+    ) async -> Result<GatewayProviderPinToggleResult, GatewayProviderPinError> {
+        if let gatewayEditLockReason { return .failure(.init(message: gatewayEditLockReason)) }
+        guard credentialTask == nil else {
+            return .failure(.init(message: "Another account change is still running."))
+        }
+        guard snapshot.status == .reachable else {
+            return .failure(.init(message: "The embedded gateway is unreachable."))
+        }
+        let liveSnapshot = await readAuthoritativeAccountSnapshot(fetchLiveSnapshot: fetchLiveSnapshot)
+        guard !Task.isCancelled else { return .failure(.init(message: "The account update was cancelled.")) }
+        guard let liveSnapshot, liveSnapshot.status == .reachable else {
+            return .failure(.init(message: "The embedded gateway is unreachable."))
+        }
+        let provider = GatewayProviderPinStore.normalizeProviderID(providerID)
+        let providerAccounts = liveSnapshot.accounts.filter {
+            GatewayProviderPinStore.normalizeProviderID($0.provider) == provider
+        }
+        let enabledAccounts = providerAccounts.filter { $0.disabled != true }
+        guard let target = enabledAccounts.first(where: { $0.stableGroupKey == memberKey && $0.canManage }) else {
+            return .failure(.init(message: "That account is no longer available to pin."))
+        }
+
+        var verificationStore = GatewayProviderPinStore(url: nil)
+        if let existingRecord {
+            verificationStore.setRecord(existingRecord, forProvider: provider)
+        }
+        let verifiedKey = verificationStore.verifiedPinnedMemberKey(forProvider: provider, in: providerAccounts)
+        let targetLivePriority = max(0, target.priority ?? 0)
+        var expectedPriorities = [target.stableGroupKey: targetLivePriority]
+        var writes: [GatewayProviderWrite] = []
+        let recordToSave: GatewayProviderPinRecord?
+        let accountsToClear: [GatewayAccount]
+        let result: GatewayProviderPinToggleResult
+        if let existingRecord, verifiedKey == memberKey {
+            writes.append(.priority(target, new: existingRecord.previousPriority, original: targetLivePriority))
+            recordToSave = nil
+            accountsToClear = [target]
+            result = .unpinned(providerID: provider, memberKey: memberKey, restoredPriority: existingRecord.previousPriority)
+        } else {
+            let oldPinned: GatewayAccount?
+            if let existingRecord, existingRecord.memberKey != memberKey,
+               let candidate = providerAccounts.first(where: {
+                   $0.stableGroupKey == existingRecord.memberKey && $0.canManage
+               }) {
+                let candidatePriority = max(0, candidate.priority ?? 0)
+                let carriesBoost = verifiedKey == existingRecord.memberKey
+                    || (candidatePriority == existingRecord.pinnedPriority && candidatePriority != existingRecord.previousPriority)
+                oldPinned = carriesBoost ? candidate : nil
+            } else {
+                oldPinned = nil
+            }
+            let replacedRecord = oldPinned == nil ? nil : existingRecord
+            guard let pinnedPriority = GatewayProviderPinStore.nextPinnedPriority(
+                for: target, in: providerAccounts, replacing: replacedRecord
+            ) else {
+                return .failure(.init(message: "Couldn’t assign a priority above the other enabled accounts."))
+            }
+            let previousPriority = if let existingRecord, existingRecord.memberKey == memberKey {
+                existingRecord.previousPriority
+            } else {
+                targetLivePriority
+            }
+            if let oldPinned, let replacedRecord {
+                let oldLivePriority = max(0, oldPinned.priority ?? 0)
+                expectedPriorities[oldPinned.stableGroupKey] = oldLivePriority
+                writes.append(.priority(oldPinned, new: replacedRecord.previousPriority, original: oldLivePriority))
+            }
+            writes.append(.priority(target, new: pinnedPriority, original: targetLivePriority))
+            recordToSave = GatewayProviderPinRecord(
+                memberKey: memberKey, previousPriority: previousPriority, pinnedPriority: pinnedPriority
+            )
+            accountsToClear = enabledAccounts.filter { $0.stableGroupKey != memberKey }
+            result = .pinned(providerID: provider, memberKey: memberKey, pinnedPriority: pinnedPriority)
+        }
+
+        let recovery = GatewayProviderPriorityRecovery(
+            providerID: provider, expectedPriorities: expectedPriorities, expectedPin: .rollback(existingRecord)
+        )
+        if let failure = await performGatewayProviderMutation(
+            "Updating gateway account pin…", recovery: recovery, writes: writes,
+            clearAffinityFor: accountsToClear, commit: { await onCommitStore(recordToSave) }
+        ) {
+            return .failure(failure)
+        }
+        return .success(result)
+    }
+
+    private func performGatewayProviderMutation(
+        _ summary: String,
+        recovery: GatewayProviderPriorityRecovery,
+        writes: [GatewayProviderWrite],
+        clearAffinityFor accounts: [GatewayAccount] = [],
+        commit: (@MainActor @Sendable () async -> Bool)? = nil
+    ) async -> GatewayProviderPinError? {
+        let failure = await performGatewayRoutingUpdateReportingRollback(summary, refreshAfterCancellation: true) { [weak self] actions in
+            var rollbackWrites: [GatewayProviderWrite] = []
+            var requiresRecovery = false
+            do {
+                for write in writes {
+                    try Task.checkCancellation()
+                    do {
+                        try await write.apply(using: actions)
+                    } catch {
+                        let gatewayError = error as? GatewayError
+                        // A cancelled or lost response can leave the write applied.
+                        if error is CancellationError || gatewayError == .unavailable || gatewayError == .invalidResponse {
+                            rollbackWrites.append(write)
+                        }
+                        switch gatewayError {
+                        case .accountNotFound, .accountConflict, .managementKeyRejected, .managementAccessDenied,
+                             .invalidManagementKey, .invalidEndpoint, .unsupported:
+                            break
+                        default:
+                            requiresRecovery = true
+                        }
+                        throw error
+                    }
+                    requiresRecovery = true
+                    rollbackWrites.append(write)
+                }
+                if let commit {
+                    try Task.checkCancellation()
+                    requiresRecovery = true
+                    guard await commit() else {
+                        throw GatewayProviderPinError(message: "Couldn’t save the gateway account pin.")
+                    }
+                }
+            } catch {
+                let rollbackFailed = await Task.detached { [rollbackWrites] in
+                    var failed = false
+                    for write in rollbackWrites.reversed() {
+                        do {
+                            try await write.apply(using: actions, restoring: true)
+                        } catch {
+                            failed = true
+                        }
+                    }
+                    return failed
+                }.value
+                let message = if let error = error as? GatewayProviderPinError {
+                    error.message
+                } else if error is CancellationError {
+                    "The account update was cancelled."
+                } else {
+                    (error as? GatewayError)?.localizedDescription ?? GatewayAccountActionPresentation.genericFailure
+                }
+                throw GatewayProviderPinError(
+                    message: message, rollbackFailed: rollbackFailed, recovery: requiresRecovery ? recovery : nil
+                )
+            }
+            await Self.clearGatewayPinAffinity(for: accounts, using: actions) { [weak self] in
+                self?.isTerminating ?? true
+            }
+        }
+        guard let failure else { return nil }
+        return .init(message: failure.message, rollbackFailed: failure.rollbackFailed, recovery: failure.recovery)
+    }
+
+    private nonisolated static func clearGatewayPinAffinity(
+        for accounts: [GatewayAccount], using actions: GatewayViewModelActions,
+        isTerminating: @escaping @MainActor @Sendable () -> Bool
+    ) async {
+        guard !accounts.isEmpty, !Task.isCancelled else { return }
+        let (completion, finish) = AsyncStream<Void>.makeStream()
+        let clock = ContinuousClock()
+        let deadline = clock.now + .milliseconds(1_500)
+        let cleanup = Task.detached {
+            defer { finish.finish() }
+            for account in accounts {
+                guard !Task.isCancelled, clock.now < deadline, !(await isTerminating()), !Task.isCancelled else { return }
+                _ = try? await actions.clearSessionAffinity(account)
+            }
+        }
+        let timeout = Task.detached {
+            try? await clock.sleep(until: deadline, tolerance: .zero)
+            finish.finish()
+        }
+        defer {
+            cleanup.cancel()
+            timeout.cancel()
+        }
+        await withTaskCancellationHandler {
+            var iterator = completion.makeAsyncIterator()
+            _ = await iterator.next()
+        } onCancel: {
+            cleanup.cancel()
+            finish.finish()
+        }
     }
 
     func applyGatewayGroupRoutingChanges(disable: [GatewayAccount], enable: [GatewayAccount]) async -> String? {
@@ -484,15 +748,84 @@ extension GatewayViewModel {
         }
     }
 
-    func setGatewayAccountDisabled(_ disabled: Bool, for account: GatewayAccount) async -> String? {
-        let identity = GatewayAccountListPresentation.identity(account)
-        let summary = GatewayMenuAccountAction.setDisabled(disabled).operationSummary(for: identity)
-        return await performGatewayRoutingUpdate(summary, account: account) { actions in
-            if account.disabled != disabled {
-                try Task.checkCancellation()
-                try await actions.setDisabled(disabled, account)
+    func disableGatewayAccountRestoringPinIfNeeded(
+        _ disabled: Bool, for account: GatewayAccount, pinStore: GatewayProviderPinStore? = nil,
+        fetchLiveSnapshot: (@MainActor () async -> GatewaySnapshot?)? = nil
+    ) async -> GatewayProviderPinError? {
+        if let gatewayEditLockReason { return .init(message: gatewayEditLockReason) }
+        guard account.canManage else { return .init(message: GatewayAccountListPresentation.unmanagedHelp) }
+        guard credentialTask == nil else { return .init(message: "Another account change is still running.") }
+        guard snapshot.status == .reachable else { return .init(message: "The embedded gateway is unreachable.") }
+        let liveSnapshot = await readAuthoritativeAccountSnapshot(fetchLiveSnapshot: fetchLiveSnapshot)
+        guard !Task.isCancelled else { return .init(message: "The account update was cancelled.") }
+        guard let liveSnapshot, liveSnapshot.status == .reachable else {
+            return .init(message: "The embedded gateway is unreachable.")
+        }
+
+        let provider = GatewayProviderPinStore.normalizeProviderID(account.provider)
+        let store: GatewayProviderPinStore
+        let checksPin = disabled && provider != "codex"
+        if checksPin {
+            let loaded: GatewayProviderPinStore?
+            if let pinStore {
+                loaded = await pinStore.reloaded()
+            } else {
+                loaded = await Task.detached {
+                    var store = GatewayProviderPinStore()
+                    return store.reload() ? store : nil
+                }.value
+            }
+            guard let loaded else { return .init(message: "Couldn’t read the gateway account pins.") }
+            store = loaded
+        } else {
+            store = GatewayProviderPinStore(url: nil)
+        }
+
+        let providerAccounts = liveSnapshot.accounts.filter {
+            GatewayProviderPinStore.normalizeProviderID($0.provider) == provider
+        }
+        let memberKey = account.stableGroupKey
+        guard let live = providerAccounts.first(where: { $0.stableGroupKey == memberKey && $0.canManage }) else {
+            return .init(message: "That account is no longer available to update.")
+        }
+        let existingRecord = store.record(forProvider: provider)
+        let livePriority = max(0, live.priority ?? 0)
+        let wasDisabled = live.disabled == true
+        var writes: [GatewayProviderWrite] = []
+        var commit: (@MainActor @Sendable () async -> Bool)?
+        if disabled, let existingRecord, existingRecord.memberKey == memberKey {
+            let stillCarriesPinPriority = livePriority == existingRecord.pinnedPriority
+            let isVerifiedPin = store.verifiedPinnedMemberKey(forProvider: provider, in: providerAccounts) == memberKey
+            if existingRecord.previousPriority != livePriority, stillCarriesPinPriority || isVerifiedPin {
+                writes.append(.priority(live, new: existingRecord.previousPriority, original: livePriority))
+            }
+            commit = {
+                await Task.detached {
+                    var updated = store
+                    return updated.replaceRecord(forProvider: provider, expected: existingRecord, with: nil)
+                }.value
             }
         }
+        if wasDisabled != disabled {
+            writes.append(.disabled(live, new: disabled, original: wasDisabled))
+        }
+        let recovery = GatewayProviderPriorityRecovery(
+            providerID: provider, expectedPriorities: [memberKey: livePriority],
+            expectedDisabled: [memberKey: wasDisabled], expectedPin: checksPin ? .rollback(existingRecord) : .any
+        )
+        let identity = GatewayAccountListPresentation.identity(live)
+        let summary = GatewayMenuAccountAction.setDisabled(disabled).operationSummary(for: identity)
+        return await performGatewayProviderMutation(summary, recovery: recovery, writes: writes, commit: commit)
+    }
+
+    private func readAuthoritativeAccountSnapshot(
+        fetchLiveSnapshot: (@MainActor () async -> GatewaySnapshot?)?
+    ) async -> GatewaySnapshot? {
+        guard !Task.isCancelled else { return nil }
+        if let fetchLiveSnapshot { return await fetchLiveSnapshot() }
+        guard await actions.refreshAccountsAuthoritatively() else { return nil }
+        // The supervisor publishes before the view model receives its update stream.
+        return await supervisor.runtime.connection
     }
 
     private func performGatewayRoutingUpdate(
@@ -501,10 +834,21 @@ extension GatewayViewModel {
         refreshAfterCancellation: Bool = false,
         update: @escaping @Sendable (GatewayViewModelActions) async throws -> Void
     ) async -> String? {
-        if let gatewayEditLockReason { return gatewayEditLockReason }
-        if let account, !account.canManage { return GatewayAccountListPresentation.unmanagedHelp }
-        guard credentialTask == nil else { return "Another account change is still running." }
-        guard !Task.isCancelled else { return "The account update was cancelled." }
+        await performGatewayRoutingUpdateReportingRollback(
+            summary, account: account, refreshAfterCancellation: refreshAfterCancellation, update: update
+        )?.message
+    }
+
+    private func performGatewayRoutingUpdateReportingRollback(
+        _ summary: String,
+        account: GatewayAccount? = nil,
+        refreshAfterCancellation: Bool = false,
+        update: @escaping @Sendable (GatewayViewModelActions) async throws -> Void
+    ) async -> (message: String, rollbackFailed: Bool, recovery: GatewayProviderPriorityRecovery?)? {
+        if let gatewayEditLockReason { return (gatewayEditLockReason, false, nil) }
+        if let account, !account.canManage { return (GatewayAccountListPresentation.unmanagedHelp, false, nil) }
+        guard credentialTask == nil else { return ("Another account change is still running.", false, nil) }
+        guard !Task.isCancelled else { return ("The account update was cancelled.", false, nil) }
         updateAccountOperationSummary(summary)
         let work = Task { [actions] () -> (writesCommitted: Bool, failure: (any Error)?) in
             var writesCommitted = false
@@ -548,18 +892,22 @@ extension GatewayViewModel {
 
         let rollbackError = result.failure as? GatewayRoutingRollbackError
         let cause = rollbackError?.cause ?? result.failure
+        let pinError = cause as? GatewayProviderPinError
         var message: String
         if let commitError = cause as? GatewayGroupMetadataCommitError {
             message = commitError.localizedDescription
+        } else if let pinError {
+            message = pinError.message
         } else if work.isCancelled || cause is CancellationError {
             message = gatewayEditLockReason ?? "The account update was cancelled."
         } else {
             message = (cause as? GatewayError)?.localizedDescription ?? GatewayAccountActionPresentation.genericFailure
         }
-        if rollbackError != nil {
+        let rollbackFailed = rollbackError != nil || pinError?.rollbackFailed == true
+        if rollbackFailed {
             message += " Some changes could not be rolled back; refresh accounts to verify state."
         }
-        return message
+        return (message, rollbackFailed, pinError?.recovery)
     }
 
     func refreshGatewayAccounts() {

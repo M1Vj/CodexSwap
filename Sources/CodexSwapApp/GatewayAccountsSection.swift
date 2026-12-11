@@ -27,7 +27,7 @@ struct GatewayAccountsSection: View {
             ProviderScopedGatewayAccounts(
                 gateway: gateway,
                 model: model,
-                provider: lockedProvider.lowercased(),
+                provider: GatewayMenuPresentation.normalizeProviderID(lockedProvider),
                 openGateway: openGateway
             )
         } else {
@@ -136,7 +136,7 @@ private struct ProviderScopedGatewayAccounts: View {
     private var providerAccounts: [GatewayAccount] {
         guard reachable else { return [] }
         return GatewayAccountListPresentation.sortedAccounts(
-            gateway.snapshot.accounts.filter { $0.provider.lowercased() == provider },
+            GatewayAccountListPresentation.accounts(gateway.snapshot.accounts, forProvider: provider),
             forProvider: provider
         )
     }

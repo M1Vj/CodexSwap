@@ -334,4 +334,50 @@ final class GatewayAccountListPresentationTests: XCTestCase {
         XCTAssertEqual(GatewayMenuAccountAction.available(for: account("a", provider: "codex"), showsPriority: true),
                        [.setDisabled(true), .setPriority, .refresh, .remove])
     }
+
+    func testGivenMixedAnthropicAndClaudeAccountsWhenListingThenTheyShareOneClaudeTab() {
+        let accounts = [
+            account("x", provider: "codex"),
+            account("a1", provider: "anthropic", email: "a1@example.test", priority: 1),
+            account("c1", provider: "claude", email: "c1@example.test", priority: 5),
+            account("a2", provider: " Anthropic ", email: "a2@example.test", priority: 3),
+            account("g", provider: "antigravity"),
+        ]
+        XCTAssertEqual(GatewayAccountListPresentation.tabProviders(codexCount: 1, gatewayAccounts: accounts),
+                       ["codex", "claude", "antigravity"])
+        XCTAssertEqual(GatewayAccountListPresentation.providers(in: accounts), ["codex", "claude", "antigravity"])
+        XCTAssertEqual(GatewayAccountListPresentation.accounts(accounts, forProvider: "anthropic").map(\.id),
+                       ["a1", "c1", "a2"])
+        XCTAssertEqual(GatewayAccountListPresentation.accounts(accounts, forProvider: "CLAUDE").count, 3)
+
+        let claude = GatewayAccountListPresentation.groups(accounts, provider: "anthropic")
+        XCTAssertEqual(claude.map(\.provider), ["claude"])
+        XCTAssertEqual(claude.first?.title, "Claude")
+        XCTAssertEqual(claude.first?.accounts.map(\.id), ["c1", "a2", "a1"])
+        XCTAssertEqual(GatewayAccountListPresentation.groups(accounts).map(\.provider),
+                       ["codex", "claude", "antigravity"])
+    }
+
+    func testGivenAnthropicOnlyRosterWhenListingThenTabIsClaude() {
+        let accounts = [account("a1", provider: "anthropic"), account("a2", provider: "ANTHROPIC")]
+        XCTAssertEqual(GatewayAccountListPresentation.tabProviders(codexCount: 0, gatewayAccounts: accounts),
+                       ["codex", "claude"])
+        XCTAssertTrue(
+            GatewayAccountListPresentation.providerSortKey("anthropic")
+                == GatewayAccountListPresentation.providerSortKey("claude")
+        )
+    }
+
+    func testGivenGroupsWhenFilteringForAnthropicThenClaudeGroupsReturnInPriorityOrder() {
+        var legacy = AccountGroup(name: "Legacy", provider: "claude", memberKeys: ["a1"])
+        legacy.provider = "anthropic"
+        let top = AccountGroup(name: "Top", provider: "claude", memberKeys: ["c1"])
+        let codex = AccountGroup(name: "Codex", provider: "codex", memberKeys: ["x"])
+        let groups = [legacy, codex, top]
+        XCTAssertEqual(GatewayAccountListPresentation.accountGroups(groups, forProvider: "anthropic").map(\.id),
+                       [legacy.id, top.id])
+        XCTAssertEqual(GatewayAccountListPresentation.accountGroups(groups, forProvider: " Claude ").map(\.id),
+                       [legacy.id, top.id])
+        XCTAssertEqual(GatewayAccountListPresentation.accountGroups(groups, forProvider: "codex").map(\.id), [codex.id])
+    }
 }

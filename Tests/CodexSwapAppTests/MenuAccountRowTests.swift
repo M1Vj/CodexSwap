@@ -388,6 +388,120 @@ final class MenuAccountRowTests: XCTestCase {
         XCTAssertTrue(signIn.row.accessibilitySummary.contains("Sign-in required"))
     }
 
+    func testEnabledGatewayAccountFitsPinnedAt280PointsWithoutTrailingPill() {
+        let fiveHour = fiveHourWindow(23)
+        let weekly = weeklyWindow(91)
+        var row = MenuGatewayAccountRow(
+            rank: 12, memberKey: "claude", displayIdentity: "deliberately-long-claude-account@example.test",
+            planLabel: "Team", providerName: "Claude", windows: [fiveHour, weekly], showDragHandle: true,
+            isCollapsed: true, compactPair: (fiveHour, weekly), isActive: true, selectionLabel: "Currently in use"
+        )
+        XCTAssertFalse(row.showsTrailingBadge)
+        XCTAssertFalse(row.showsClickableRoutingPill)
+        XCTAssertTrue(row.allowsPinning)
+        for summary in [row.tooltipSummary, row.accessibilitySummary] {
+            XCTAssertTrue(summary.contains("Currently in use"))
+            XCTAssertTrue(summary.localizedCaseInsensitiveContains("Double-click to pin"))
+            XCTAssertFalse(summary.localizedCaseInsensitiveContains("Click On to pause"))
+        }
+
+        row.isSticky = true
+        row.selectionLabel = "Pinned"
+        let container = MenuGatewayRowContainer(row: row, width: 280, rosterEnabled: true)
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(container.frame.width, 280)
+        XCTAssertLessThanOrEqual(container.frame.height, MenuGatewayAccountRow.collapsedMinimumHeight)
+        XCTAssertFalse(row.showsTrailingBadge)
+        XCTAssertFalse(row.showsClickableRoutingPill)
+        XCTAssertTrue(row.allowsPinning)
+        XCTAssertTrue(row.tooltipSummary.contains("Double-click to release pin"))
+        XCTAssertTrue(row.accessibilitySummary.contains("Pinned, manual override, double-click to release"))
+        for summary in [row.tooltipSummary, row.accessibilitySummary] {
+            XCTAssertTrue(summary.localizedCaseInsensitiveContains("Double-click to release"))
+            XCTAssertFalse(summary.localizedCaseInsensitiveContains("Click On to pause"))
+            XCTAssertFalse(summary.contains("Unpinned"))
+        }
+    }
+
+    func testPinnedGatewayRowNeverReadsUnpinnedOrRepeatsPinnedInSummaries() {
+        let base = MenuGatewayAccountRow(
+            rank: 2, memberKey: "claude-b.json", displayIdentity: "b@example.test", providerName: "Claude"
+        )
+        var pinnedIdle = base
+        pinnedIdle.isSticky = true
+        XCTAssertEqual(pinnedIdle.selectionStateLabel, "Pinned")
+        XCTAssertFalse(pinnedIdle.accessibilitySummary.contains("Unpinned"))
+        XCTAssertTrue(pinnedIdle.accessibilitySummary.contains("Pinned, manual override, double-click to release"))
+        XCTAssertTrue(pinnedIdle.tooltipSummary.contains("Claude — Pinned manual override"))
+
+        var pinnedActive = pinnedIdle
+        pinnedActive.isActive = true
+        pinnedActive.selectionLabel = "Pinned"
+        XCTAssertFalse(pinnedActive.tooltipSummary.contains("Pinned — Pinned manual override"))
+        XCTAssertFalse(pinnedActive.tooltipSummary.contains("Pinned manual override"))
+        XCTAssertEqual(pinnedActive.tooltipSummary.components(separatedBy: " — ").filter { $0 == "Pinned" }.count, 1)
+        XCTAssertEqual(pinnedActive.accessibilitySummary.components(separatedBy: ", ").filter { $0 == "Pinned" }.count, 1)
+
+        var lockedPinned = pinnedIdle
+        lockedPinned.isEnabled = false
+        lockedPinned.disabledReason = GatewayEditLock.fallbackReason
+        XCTAssertFalse(lockedPinned.allowsPinning)
+        XCTAssertTrue(lockedPinned.accessibilitySummary.contains("Pinned, manual override"))
+        XCTAssertFalse(lockedPinned.accessibilitySummary.contains("double-click to release"))
+
+        var unmanagedPinned = pinnedIdle
+        unmanagedPinned.canManage = false
+        XCTAssertTrue(unmanagedPinned.accessibilitySummary.contains("Pinned, manual override"))
+        XCTAssertFalse(base.updating(isActive: false).accessibilitySummary.contains("Pinned"))
+        XCTAssertTrue(base.accessibilitySummary.contains("Unpinned, double-click to pin"))
+
+        var unmanagedUnpinned = base
+        unmanagedUnpinned.canManage = false
+        XCTAssertFalse(unmanagedUnpinned.accessibilitySummary.contains("Unpinned"))
+
+        var routed = base
+        routed.isActive = true
+        routed.selectionLabel = "Currently in use"
+        XCTAssertTrue(routed.accessibilitySummary.contains("Currently in use"))
+        XCTAssertFalse(routed.accessibilitySummary.contains("Unpinned"))
+    }
+
+    func testGatewayRoutingHelpOnlyOffersClickWhenThePillIsClickable() {
+        let enabled = MenuGatewayAccountRow(
+            rank: 1, memberKey: "claude-a.json", displayIdentity: "a@example.test", providerName: "Claude"
+        )
+        XCTAssertFalse(enabled.showsClickableRoutingPill)
+        XCTAssertEqual(enabled.routingHelp, "Routing on")
+        XCTAssertFalse(enabled.tooltipSummary.contains("click to pause"))
+
+        let paused = enabled.updating(isDisabled: true)
+        XCTAssertTrue(paused.showsClickableRoutingPill)
+        XCTAssertEqual(paused.routingHelp, "Paused · click to resume routing")
+
+        XCTAssertEqual(enabled.updating(isDisabledByGroup: true).routingHelp, "Routing paused by its group")
+        var unmanaged = enabled
+        unmanaged.canManage = false
+        XCTAssertEqual(unmanaged.routingHelp, GatewayAccountListPresentation.unmanagedHelp)
+        var locked = enabled
+        locked.isEnabled = false
+        locked.disabledReason = GatewayEditLock.fallbackReason
+        XCTAssertEqual(locked.routingHelp, GatewayEditLock.fallbackReason)
+    }
+
+    func testUnmanagedGroupOffAndPausedGatewayAccountsKeepStatusBadgesWithoutPinning() {
+        let rows = [
+            MenuGatewayAccountRow(rank: 1, memberKey: "a", displayIdentity: "a", providerName: "Claude", canManage: false),
+            MenuGatewayAccountRow(rank: 2, memberKey: "b", displayIdentity: "b", providerName: "Claude", isDisabledByGroup: true),
+            MenuGatewayAccountRow(rank: 3, memberKey: "c", displayIdentity: "c", providerName: "Claude", isDisabled: true),
+        ]
+        XCTAssertEqual(rows.map(\.routingPillLabel), ["Unmanaged", "Group Off", "Paused"])
+        for row in rows {
+            XCTAssertTrue(row.showsTrailingBadge)
+            XCTAssertFalse(row.allowsPinning)
+        }
+        XCTAssertEqual(rows.map(\.showsClickableRoutingPill), [false, false, true])
+    }
+
     func testGatewayRowWithLongServerLabelsKeepsShortRowHeightAt280Points() {
         let longPrimary = UsageWindow(
             label: "Claude Opus 4 extended weekly model-scoped limit window", usedPercent: 64,

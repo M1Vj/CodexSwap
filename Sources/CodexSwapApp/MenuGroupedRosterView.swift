@@ -57,7 +57,9 @@ enum MenuRosterEntry {
         isDragging: Bool? = nil,
         isCollapsed: Bool? = nil,
         isDisabled: Bool? = nil,
-        isDisabledByGroup: Bool? = nil
+        isDisabledByGroup: Bool? = nil,
+        isActive: Bool? = nil,
+        isSticky: Bool? = nil
     ) -> MenuRosterEntry {
         switch self {
         case let .codex(alias, row):
@@ -68,7 +70,9 @@ enum MenuRosterEntry {
                 isDragging: isDragging,
                 isCollapsed: isCollapsed,
                 isDisabled: isDisabled,
-                isDisabledByGroup: isDisabledByGroup
+                isDisabledByGroup: isDisabledByGroup,
+                isActive: isActive,
+                isSticky: isSticky
             ))
         }
     }
@@ -77,10 +81,12 @@ enum MenuRosterEntry {
         switch self {
         case let .codex(_, row):
             EntrySignature(rank: row.rank, isCollapsed: row.isCollapsed, isDragging: row.isDragging,
-                           isDisabled: false, isDisabledByGroup: false)
+                           isDisabled: false, isDisabledByGroup: false,
+                           isActive: row.isActive, isSticky: row.isSticky)
         case let .gateway(_, row):
             EntrySignature(rank: row.rank, isCollapsed: row.isCollapsed, isDragging: row.isDragging,
-                           isDisabled: row.isDisabled, isDisabledByGroup: row.isDisabledByGroup)
+                           isDisabled: row.isDisabled, isDisabledByGroup: row.isDisabledByGroup,
+                           isActive: row.isActive, isSticky: row.isSticky)
         }
     }
 }
@@ -91,6 +97,8 @@ fileprivate struct EntrySignature: Equatable {
     let isDragging: Bool
     let isDisabled: Bool
     let isDisabledByGroup: Bool
+    let isActive: Bool
+    let isSticky: Bool
 }
 
 struct MenuRosterGroupSection {
@@ -252,6 +260,7 @@ final class MenuGatewayRowContainer: NSView, MenuWidthSynchronizable, MenuGroupe
     private let rosterEnabled: Bool
     var onToggleCollapse: (() -> Void)?
     var onToggleRouting: (() -> Void)?
+    var onDoubleClick: (() -> Void)?
     var onMoveUp: (() -> Void)?
     var onMoveDown: (() -> Void)?
     private var hovering = false {
@@ -338,6 +347,13 @@ final class MenuGatewayRowContainer: NSView, MenuWidthSynchronizable, MenuGroupe
             target: self,
             selector: #selector(performToggleCollapseAction)
         )]
+        if row.allowsPinning, onDoubleClick != nil {
+            actions.append(NSAccessibilityCustomAction(
+                name: row.isSticky ? "Release manual override" : "Pin manual override",
+                target: self,
+                selector: #selector(performDoubleClickAction)
+            ))
+        }
         if row.allowsRoutingToggle, onToggleRouting != nil {
             actions.append(NSAccessibilityCustomAction(
                 name: row.isDisabled ? "Resume routing" : "Pause routing",
@@ -353,6 +369,9 @@ final class MenuGatewayRowContainer: NSView, MenuWidthSynchronizable, MenuGroupe
         }
         setAccessibilityCustomActions(actions)
         var help = ["Press to \(row.isCollapsed ? "expand" : "collapse") quota details."]
+        if row.allowsPinning, onDoubleClick != nil {
+            help.append("Double-click or use Actions to \(row.isSticky ? "release" : "pin") manual override.")
+        }
         if row.allowsRoutingToggle, onToggleRouting != nil {
             help.append("Press Shift+Return or Option+Space to toggle routing.")
         } else if !row.canManage {
@@ -373,6 +392,12 @@ final class MenuGatewayRowContainer: NSView, MenuWidthSynchronizable, MenuGroupe
     @objc private func performToggleRoutingAction() -> Bool {
         guard rosterEnabled, row.allowsRoutingToggle, let onToggleRouting else { return false }
         onToggleRouting()
+        return true
+    }
+
+    @objc private func performDoubleClickAction() -> Bool {
+        guard rosterEnabled, row.allowsPinning, let onDoubleClick else { return false }
+        onDoubleClick()
         return true
     }
 
@@ -603,19 +628,28 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
     override var isFlipped: Bool { true }
 
     private enum SingleClickAction {
-        case select
+        case select(alias: String)
         case toggleCollapse
     }
 
     private struct PendingSingleClick {
         let key: String
-        let alias: String
         let action: SingleClickAction
+    }
+
+    private enum PinTarget {
+        case codex(alias: String)
+        case gateway(providerID: String, memberKey: String)
     }
 
     private struct PendingPinPress {
         let key: String
-        let alias: String
+        let target: PinTarget
+    }
+
+    /// A repeated click that counts as a double-click gesture; `pin` is nil when no pin handler exists.
+    private struct DoubleClickGesture {
+        let pin: PinTarget?
     }
 
     private enum SlotKind: Equatable {
@@ -690,6 +724,10 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
 
     var onDragStateChanged: ((Bool) -> Void)?
     var onPointerTrackingEnded: (() -> Void)?
+    /// Pins (or releases) a manual override for a managed gateway account: `(providerID, memberKey)`.
+    var onDoubleClickGateway: ((_ providerID: String, _ memberKey: String) -> Void)? {
+        didSet { rewireGatewayDoubleClicks() }
+    }
 
     private var slotViews: [String: NSView] = [:]
     private var appliedSignatures: [String: EntrySignature] = [:]
@@ -734,8 +772,10 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
         onToggleGroupRouting: ((UUID, Bool) -> Void)? = nil,
         onToggleGatewayAccountDisabled: ((String, Bool) -> Void)? = nil,
         onReorderGroups: ((String, [UUID]) -> Void)? = nil,
-        onApplySectionOrder: ((String, [AccountGroupSectionInput]) -> Void)? = nil
+        onApplySectionOrder: ((String, [AccountGroupSectionInput]) -> Void)? = nil,
+        onDoubleClickGateway: ((_ providerID: String, _ memberKey: String) -> Void)? = nil
     ) {
+        self.onDoubleClickGateway = onDoubleClickGateway
         self.panels = panels
         let resolved = panels.first { $0.tab.providerID == selectedProviderID }?.tab.providerID
             ?? panels.first?.tab.providerID
@@ -1039,7 +1079,7 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             appliedSignatures[key] = signature
             addSubview(container)
             return container
-        case let .gateway(_, row):
+        case let .gateway(memberKey, row):
             if let container = slotViews[key] as? MenuGatewayRowContainer {
                 if appliedSignatures[key] != signature {
                     container.updateRow(row, width: width)
@@ -1052,11 +1092,31 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             if onToggleGatewayAccountDisabled != nil {
                 container.onToggleRouting = { [weak self] in self?.toggleGatewayDisabled(key: key) }
             }
+            wireGatewayDoubleClick(container, memberKey: memberKey)
             container.refreshAccessibility()
             slotViews[key] = container
             appliedSignatures[key] = signature
             addSubview(container)
             return container
+        }
+    }
+
+    private func wireGatewayDoubleClick(_ container: MenuGatewayRowContainer, memberKey: String) {
+        if onDoubleClickGateway != nil, let providerID = selectedProviderID {
+            container.onDoubleClick = { [weak self] in self?.onDoubleClickGateway?(providerID, memberKey) }
+        } else {
+            container.onDoubleClick = nil
+        }
+    }
+
+    /// Keeps already-built gateway rows in sync when the pin handler is assigned after init.
+    private func rewireGatewayDoubleClicks() {
+        guard let panel = currentPanel else { return }
+        for entry in panel.sections.flatMap(\.entries) {
+            guard case let .gateway(memberKey, _) = entry,
+                  let container = slotViews[entry.slotKey] as? MenuGatewayRowContainer else { continue }
+            wireGatewayDoubleClick(container, memberKey: memberKey)
+            container.refreshAccessibility()
         }
     }
 
@@ -1508,7 +1568,7 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             return (.header(sectionIndex: si), slot.key, frame, frame)
         case let .entry(si, ei):
             if case let .gateway(_, row) = panel.sections[si].entries[ei],
-               row.allowsRoutingToggle, onToggleGatewayAccountDisabled != nil {
+               row.showsClickableRoutingPill, onToggleGatewayAccountDisabled != nil {
                 let width = MenuGatewayAccountRow.routingToggleHitWidth + MenuGatewayAccountRow.horizontalPadding
                 let height = row.isCollapsed ? frame.height : min(frame.height, MenuGatewayAccountRow.topLineHitHeight)
                 let zone = NSRect(x: frame.maxX - width, y: frame.minY, width: width, height: height)
@@ -1538,15 +1598,15 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
         }
 
         if case let .entry(si, ei) = hit.target,
-           case let .codex(alias, _) = panel.sections[si].entries[ei],
-           event.clickCount >= 2, lastClickKey == hit.key, withinDoubleClickWindow {
+           event.clickCount >= 2, lastClickKey == hit.key, withinDoubleClickWindow,
+           let gesture = doubleClickGesture(for: panel.sections[si].entries[ei], providerID: panel.tab.providerID) {
             let nextCount = consecutiveClicksOnKey + 1
             consecutiveClicksOnKey = nextCount
             lastClickTimestamp = now
             focusedKey = hit.key
             cancelPendingSingleClick()
-            if nextCount == 2, onDoubleClickCodex != nil {
-                pendingPinPress = PendingPinPress(key: hit.key, alias: alias)
+            if nextCount == 2, let pin = gesture.pin {
+                pendingPinPress = PendingPinPress(key: hit.key, target: pin)
                 setHighlight(hit.key)
                 runTrackingLoop()
             } else {
@@ -1675,7 +1735,12 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             pendingPinPress = nil
             let inside = slotViews[pin.key]?.frame.contains(point) == true
             if inside {
-                onDoubleClickCodex?(pin.alias)
+                switch pin.target {
+                case let .codex(alias):
+                    onDoubleClickCodex?(alias)
+                case let .gateway(providerID, memberKey):
+                    onDoubleClickGateway?(providerID, memberKey)
+                }
             } else {
                 resetClickSequence()
             }
@@ -1715,18 +1780,22 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             guard panels[pi].sections.indices.contains(si),
                   panels[pi].sections[si].entries.indices.contains(ei) else { break }
             switch panels[pi].sections[si].entries[ei] {
-            case .gateway:
+            case let .gateway(_, row):
+                if row.allowsPinning, onDoubleClickGateway != nil {
+                    recordFirstClick(key: current.slotKey)
+                    scheduleOrFireSingleClick(key: current.slotKey, action: .toggleCollapse, awaitsDoubleClick: true)
+                    return
+                }
                 toggleEntryCollapse(key: current.slotKey)
             case let .codex(alias, row):
-                lastClickKey = current.slotKey
-                lastClickTimestamp = ProcessInfo.processInfo.systemUptime
-                consecutiveClicksOnKey = 1
+                recordFirstClick(key: current.slotKey)
+                let awaitsDoubleClick = onDoubleClickCodex != nil
                 if onToggleAccountCollapse != nil {
-                    scheduleOrFireSingleClick(key: current.slotKey, alias: alias, action: .toggleCollapse)
+                    scheduleOrFireSingleClick(key: current.slotKey, action: .toggleCollapse, awaitsDoubleClick: awaitsDoubleClick)
                     return
                 }
                 if row.allowsSingleClickSelection, onSelectCodex != nil {
-                    scheduleOrFireSingleClick(key: current.slotKey, alias: alias, action: .select)
+                    scheduleOrFireSingleClick(key: current.slotKey, action: .select(alias: alias), awaitsDoubleClick: awaitsDoubleClick)
                     return
                 }
             }
@@ -1736,16 +1805,34 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
 
     // MARK: Single click / double click
 
-    private func scheduleOrFireSingleClick(key: String, alias: String, action: SingleClickAction) {
+    private func recordFirstClick(key: String) {
+        lastClickKey = key
+        lastClickTimestamp = ProcessInfo.processInfo.systemUptime
+        consecutiveClicksOnKey = 1
+    }
+
+    /// Codex rows always treat a repeated click as a double-click gesture (pinning only with a
+    /// handler); gateway rows do so only when the account can be pinned and a handler exists.
+    private func doubleClickGesture(for entry: MenuRosterEntry, providerID: String) -> DoubleClickGesture? {
+        switch entry {
+        case let .codex(alias, _):
+            return DoubleClickGesture(pin: onDoubleClickCodex == nil ? nil : .codex(alias: alias))
+        case let .gateway(memberKey, row):
+            guard row.allowsPinning, onDoubleClickGateway != nil else { return nil }
+            return DoubleClickGesture(pin: .gateway(providerID: providerID, memberKey: memberKey))
+        }
+    }
+
+    private func scheduleOrFireSingleClick(key: String, action: SingleClickAction, awaitsDoubleClick: Bool) {
         cancelPendingSingleClick()
         let delay = doubleClickGraceInterval
-        guard onDoubleClickCodex != nil, delay > 0 else {
-            performSingleClick(key: key, alias: alias, action: action)
+        guard awaitsDoubleClick, delay > 0 else {
+            performSingleClick(key: key, action: action)
             onPointerTrackingEnded?()
             return
         }
         let generation = singleClickGeneration
-        pendingSingleClick = PendingSingleClick(key: key, alias: alias, action: action)
+        pendingSingleClick = PendingSingleClick(key: key, action: action)
         // Schedule in both `.common` and `.eventTracking` so the grace timer fires while
         // the NSMenu tracking run loop owns the main thread.
         let timer = Timer(timeInterval: max(0, delay), repeats: false) { [weak self] _ in
@@ -1754,7 +1841,7 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
                 self.pendingSingleClickTimer = nil
                 self.pendingSingleClick = nil
                 self.resetClickSequence()
-                self.performSingleClick(key: key, alias: alias, action: action)
+                self.performSingleClick(key: key, action: action)
                 self.onPointerTrackingEnded?()
             }
         }
@@ -1769,12 +1856,12 @@ final class MenuGroupedRosterView: NSView, NSMenuItemValidation, MenuWidthSynchr
             return
         }
         cancelPendingSingleClick()
-        performSingleClick(key: pending.key, alias: pending.alias, action: pending.action)
+        performSingleClick(key: pending.key, action: pending.action)
     }
 
-    private func performSingleClick(key: String, alias: String, action: SingleClickAction) {
+    private func performSingleClick(key: String, action: SingleClickAction) {
         switch action {
-        case .select:
+        case let .select(alias):
             onSelectCodex?(alias)
         case .toggleCollapse:
             toggleEntryCollapse(key: key)
